@@ -1,0 +1,68 @@
+package local.tttrecomp.port;
+
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Environment;
+import android.provider.Settings;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
+import org.libsdl.app.SDLActivity;
+
+// SDLActivity with the port's libraries and arguments. The game data lives in /storage/emulated/0/TTTRecomp,
+// so the first launch asks for "All files access" (the native side explains what is missing if it cannot read it).
+public class TTTActivity extends SDLActivity {
+    @Override
+    protected void onCreate(Bundle state) {
+        if (!Environment.isExternalStorageManager()) {
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + getPackageName())));
+            } catch (Exception e) {
+                startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+            }
+        }
+        super.onCreate(state);
+        hideSystemBars();
+    }
+
+    // full screen game: status and navigation bars hidden (a swipe from the edge shows them for a moment), and the
+    // picture also covers the camera cutout
+    private void hideSystemBars() {
+        Window w = getWindow();
+        WindowManager.LayoutParams lp = w.getAttributes();
+        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        w.setAttributes(lp);
+        w.setDecorFitsSystemWindows(false);
+        WindowInsetsController c = w.getInsetsController();
+        if (c != null) {
+            c.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+            c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        }
+    }
+
+    // SDL restores its own window style on focus changes; the bars are hidden again after it
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) hideSystemBars();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        hideSystemBars();
+    }
+
+    @Override
+    protected String[] getLibraries() {
+        // dependencies first: Termux's libc++ and execinfo travel inside the APK
+        return new String[] { "c++_shared", "android-execinfo", "SDL2", "main" };
+    }
+
+    @Override
+    protected String[] getArguments() {
+        return new String[] { "../../game/EBOOT.OLD", "--window" };
+    }
+}

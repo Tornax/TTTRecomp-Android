@@ -15,6 +15,10 @@
 #include <deque>
 #include <condition_variable>
 #include <functional>
+#ifndef _WIN32
+#include <dirent.h>
+#include <sys/stat.h>
+#endif
 #include "patches/load_smooth.h"
 #include "patches/char_textures.h"
 #include "patches/bt3_chars.h"
@@ -352,16 +356,22 @@ static void list_dir_raw(const std::string& folder, std::vector<DirEntry>& out) 
     FindClose(h);
 }
 #else
+// readdir + one fstatat per entry: std::filesystem asks size and date with two separate stats by full path, and on
+// Android's shared storage (FUSE) every stat is a round trip to the media daemon. Same values (date in ns since 1970)
 static void list_dir_raw(const std::string& folder, std::vector<DirEntry>& out) {
-    std::error_code ec;
-    for (auto& p : std::filesystem::directory_iterator(std::filesystem::u8path(folder), ec)) {
+    DIR* d = opendir(folder.c_str());
+    if (!d) return;
+    int fd = dirfd(d);
+    while (dirent* de = readdir(d)) {
+        if (de->d_name[0] == '.' && (!de->d_name[1] || (de->d_name[1] == '.' && !de->d_name[2]))) continue;
         DirEntry e;
-        e.name = p.path().filename().u8string();
-        e.dir = p.is_directory(ec);
-        e.sz = e.dir ? 0 : (uint64_t)p.file_size(ec);
-        e.date = (int64_t)p.last_write_time(ec).time_since_epoch().count();
+        e.name = de->d_name;
+        struct stat st;
+        if (fstatat(fd, de->d_name, &st, 0) != 0) { e.dir = de->d_type == DT_DIR; e.sz = 0; e.date = 0; }
+        else { e.dir = S_ISDIR(st.st_mode); e.sz = e.dir ? 0 : (uint64_t)st.st_size; e.date = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec; }
         out.push_back(std::move(e));
     }
+    closedir(d);
 }
 #endif
 // startup scan: folder listings kept by lower-case path, the folders mods touch listed ahead on worker threads
@@ -383,24 +393,42 @@ static void list_dir_os(const std::string& folder, std::vector<DirEntry>& out) {
     std::lock_guard<std::mutex> g(ls_mx);
     ls_memo.emplace(k, std::move(v));
 }
-static void ls_prefetch(std::vector<std::string> dirs) {
+// tree: the subfolders of every listed folder are queued too (the whole Packfile/Shared tree, see disc_init)
+static void ls_prefetch(std::vector<std::string> dirs, bool tree = false) {
     const char* e = getenv("TTT_LS_PREFETCH");
-    if (e && *e == '0') return;
+    if ((e && *e == '0') || dirs.empty()) return;
     ls_stop = false;
     ls_memo_on = true;
-    auto list = std::make_shared<std::vector<std::string>>(std::move(dirs));
-    auto next = std::make_shared<std::atomic<size_t>>(0);
+    struct Q { std::mutex mx; std::condition_variable cv; std::deque<std::string> q; int busy = 0; };
+    auto q = std::make_shared<Q>();
+    q->q.assign(dirs.begin(), dirs.end());
     unsigned hw = std::thread::hardware_concurrency(), nt = hw > 3 ? std::min(6u, hw - 2) : 1u;
     for (unsigned t = 0; t < nt; t++)
-        ls_threads.emplace_back([list, next] {
-            for (size_t i; !ls_stop && (i = (*next)++) < list->size();) {
-                std::string k = lower((*list)[i]);
-                { std::lock_guard<std::mutex> g(ls_mx); if (ls_memo.count(k)) continue; }
-                std::vector<DirEntry> v;
-                list_dir_raw((*list)[i], v);
-                dprof[35].n++;
-                std::lock_guard<std::mutex> g(ls_mx);
-                ls_memo.emplace(k, std::move(v));
+        ls_threads.emplace_back([q, tree] {
+            for (;;) {
+                std::string f;
+                {
+                    std::unique_lock<std::mutex> g(q->mx);
+                    q->cv.wait(g, [&] { return ls_stop || !q->q.empty() || !q->busy; });
+                    if (ls_stop || q->q.empty()) { q->cv.notify_all(); return; }
+                    f = std::move(q->q.front()); q->q.pop_front(); q->busy++;
+                }
+                std::string k = lower(f);
+                bool have;
+                { std::lock_guard<std::mutex> g(ls_mx); have = ls_memo.count(k) > 0; }
+                std::vector<std::string> sub;
+                if (!have) {
+                    std::vector<DirEntry> v;
+                    list_dir_raw(f, v);
+                    dprof[35].n++;
+                    if (tree) for (auto& x : v) if (x.dir) sub.push_back(f + "/" + x.name);
+                    std::lock_guard<std::mutex> g(ls_mx);
+                    ls_memo.emplace(k, std::move(v));
+                }
+                std::lock_guard<std::mutex> g(q->mx);
+                for (auto& x : sub) q->q.push_back(std::move(x));
+                q->busy--;
+                q->cv.notify_all();
             }
         });
 }
@@ -2229,6 +2257,13 @@ struct TexPng {
 };
 struct TexHeader { uint64_t sz = 0; int64_t date = 0; int w = 0, h = 0, colors = 0; };
 static std::vector<TexPng> tex_reg;
+// the GE thread reads entries (texture lookups) while the game thread registers new ones: growing the vector moves them,
+// so capacity only grows with the GE thread idle
+void psp_ge_idle();
+static void tex_reg_push(const TexPng& t) {
+    if (tex_reg.size() == tex_reg.capacity()) { psp_ge_idle(); tex_reg.reserve(std::max<size_t>(8192, tex_reg.capacity() * 2)); }
+    tex_reg.push_back(t);
+}
 static std::map<std::string, TexHeader> tex_hdr;
 static bool tex_hdr_dirty = false;
 static std::mutex tex_mutex;
@@ -2911,7 +2946,7 @@ static bool bt3_stage_entry(PkEntry& x, const std::string& fpath, uint64_t fsz) 
         if (pk >= 0 && pk < (int)si.ptcl_src.size() && si.ptcl_src[pk]) t.fpath = s.fxbin;
         t.name = "bt3 stage " + std::to_string(img); t.bt3 = (img >= bt3::PTCL_TEX ? bt3::PTCL_KEY << 8 | (img - bt3::PTCL_TEX) : bt3::STAGE_TEX << 8 | img) + 1; t.colors = 256;
         t.width0 = t.dw = 16; t.height0 = t.dh = 16;
-        tex_reg.push_back(t);
+        tex_reg_push(t);
     }
     Container c; c.type = 1;
     for (int i = 0; i < bt3::STAGE_ENTRIES; i++) { Part q; q.type = 11; q.id = i; q.sz = (uint32_t)(*r)[i].size(); q.fpath = std::to_string(i); c.parts.push_back(q); s.sizes.push_back(q.sz); }
@@ -2965,7 +3000,7 @@ static void ttt_map_fx_entry(const PkEntry& x, const std::string& fpath) {
         int img = bt3::PTCL_TEX + (k < ne ? 0x20 + k : 0x40 + k - ne);
         t.name = "bt3 stage " + std::to_string(img); t.bt3 = (bt3::PTCL_KEY << 8 | (img - bt3::PTCL_TEX)) + 1; t.colors = 256;
         t.width0 = t.dw = 16; t.height0 = t.dh = 16;
-        tex_reg.push_back(t);
+        tex_reg_push(t);
     }
     std::vector<uint8_t> lay;
     bt3::fx_layers((uint32_t)ne, (uint32_t)ns, [&](int k) -> uint32_t { int i = k - bt3::PTCL_TEX; return i >= 0x40 ? id0 + (uint32_t)(ne + i - 0x40) : id0 + (uint32_t)(i - 0x20); }, lay);
@@ -3232,7 +3267,7 @@ static uint32_t tex_dmg1_reg(const std::string& key, const std::string& vpath, c
     if (!png_cabecera(fpath, &w, &h, &cols)) { printf("disc: %s no es un png valido\n", fpath.c_str()); return 0; }
     TexPng t; t.fpath = fpath; t.name = name; t.pak = key; t.scale = esc; t.psp = psp; t.colors = cols; t.mat_tex = true;
     t.width0 = t.dw = std::max(1, w / esc); t.height0 = t.dh = std::max(1, h / esc);
-    tex_reg.push_back(t);
+    tex_reg_push(t);
     return (uint32_t)tex_reg.size();
 }
 static std::set<std::string> lv1_keys;   // colour keys (lower case, up to color_N) with level 1 textures
@@ -3370,7 +3405,7 @@ static bool list_tex(Container& c, const std::string& key, const std::string& fo
         if (rhg) { t.width0 = tw; t.height0 = th; t.dw = (int)tex_align((uint32_t)tw, t.bpp == 4 ? 32 : 16); t.dh = (int)tex_align((uint32_t)th, 8); }
         else { t.dw = t.width0 = tex_pot2(tw); t.dh = t.height0 = tex_pot2(th); }
         t.sz = (uint32_t)t.dw * t.dh * t.bpp / 8;
-        tex_reg.push_back(t);
+        tex_reg_push(t);
         ids.push_back((uint32_t)tex_reg.size());
     }
     if (rhg && !ids.empty()) {   // BT3 HUD portrait: the donor keeps the size, the image comes from the BT3 file (opened: 000_hud.dbt/01.png)
@@ -3431,7 +3466,7 @@ static bool list_tex(Container& c, const std::string& key, const std::string& fo
         if (!png_cabecera(p.fpath, &hdr.w, &hdr.h, &hdr.colors)) { printf("disc: %s no es un png valido\n", p.fpath.c_str()); continue; }
         TexPng t; t.fpath = p.fpath; t.name = p.name; t.pak = key; t.scale = p.esc; t.psp = psp; t.colors = hdr.colors; t.mat_tex = true;
         t.width0 = t.dw = std::max(1, hdr.w / p.esc); t.height0 = t.dh = std::max(1, hdr.h / p.esc);
-        tex_reg.push_back(t);
+        tex_reg_push(t);
         mats.push_back({p.num, (uint32_t)tex_reg.size()});
         mrank.push_back(mod_rank(mod_path(p.fpath)));
     }
@@ -3466,7 +3501,7 @@ static bool list_tex(Container& c, const std::string& key, const std::string& fo
                 if (i < mats.size() && m < 64 && mrank[i] <= src.rank) return;
                 TexPng t; t.fpath = is_png ? png : src.real; t.name = "bt3 " + std::to_string(m); t.pak = key; t.psp = psp; t.mat_tex = true; t.bt3 = is_png ? 0 : (e << 8 | k) + 1; t.colors = cols;
                 t.width0 = t.dw = w; t.height0 = t.dh = h;
-                tex_reg.push_back(t);
+                tex_reg_push(t);
                 if (i < mats.size()) mats[i].second = (uint32_t)tex_reg.size();
                 else { mats.push_back({m, (uint32_t)tex_reg.size()}); mrank.push_back(src.rank); }
                 nb++;
@@ -5344,7 +5379,7 @@ static uint32_t fly_reg(const std::string& f, uint32_t slot) {
         TexPng t; t.fpath = f; t.name = f.substr(f.find_last_of("/\\") + 1); t.pak = o.pak; t.psp = o.psp; t.colors = cols;
         t.width0 = o.width0; t.height0 = o.height0; t.dw = o.dw; t.dh = o.dh; t.bpp = o.bpp; t.pal_size = o.pal_size; t.sz = o.sz;
         t.scale = std::max(1, w / std::max(1, o.width0));
-        tex_reg.push_back(t);
+        tex_reg_push(t);
         id = (uint32_t)tex_reg.size();
     } else printf("menu: %s no es un png valido\n", f.c_str());
     fly_ids[k] = id;
@@ -6224,7 +6259,7 @@ static void closed_hud_entries() {
                 if (!is_file(f)) { std::error_code ec; std::filesystem::create_directories(std::filesystem::u8path(cdir + "/" + NAMES[h]), ec); roster_png(f, sz[t].first, sz[t].second, tx[t].second); }
                 TexPng r; r.fpath = f; r.name = nm; r.pak = base + "/1_p/" + NAMES[h]; r.scale = 1; r.psp = false; r.colors = 0;
                 r.width0 = r.dw = sz[t].first; r.height0 = r.dh = sz[t].second; r.bpp = 8; r.sz = (uint32_t)r.dw * r.dh;
-                tex_reg.push_back(r);
+                tex_reg_push(r);
                 marks.push_back({eo + tx[t].first, (uint32_t)tex_reg.size()});
                 texs++;
                 if (logs++ < 12) printf("disc: %s: retrato %s %dx%d reconocible\n", x.fpath.c_str(), NAMES[h], sz[t].first, sz[t].second);
@@ -6616,14 +6651,22 @@ static bool disc_init() {
     mods_init();
     psp_boot_mark("disco: mods");
     dprof_print("mods");
-    if (mod_enabled) {
+    {
         std::vector<std::string> d;
         std::unordered_set<std::string> seen;
         auto add = [&](const std::string& p) { if (seen.insert(lower(p)).second) d.push_back(p); };
-        for (auto& kv : mod_dirs) add(link_real(disc_dir + "/Packfile" + (kv.first.empty() ? std::string() : "/" + kv.first)));
-        for (auto& kv : mod_files) { size_t c = kv.second.find_last_of("/\\"); if (c != std::string::npos) add(kv.second.substr(0, c)); }
-        printf("disc: %u carpetas para listar por adelantado\n", (unsigned)d.size());
-        ls_prefetch(std::move(d));
+        bool tree = false;
+#ifndef _WIN32
+        // the whole asset tree listed ahead on worker threads: on Android's shared storage each listing waits on the
+        // media daemon (one thread: ~9 s at startup; six: ~2 s). TTT_LS_TREE=0 lists only what mods touch, as before
+        { const char* e = getenv("TTT_LS_TREE"); if (!(e && *e == '0')) { tree = true; add(disc_dir + "/Packfile"); add(disc_dir + "/Shared"); } }
+#endif
+        if (mod_enabled) {
+            for (auto& kv : mod_dirs) add(link_real(disc_dir + "/Packfile" + (kv.first.empty() ? std::string() : "/" + kv.first)));
+            for (auto& kv : mod_files) { size_t c = kv.second.find_last_of("/\\"); if (c != std::string::npos) add(kv.second.substr(0, c)); }
+        }
+        if (!d.empty()) printf("disc: %u carpetas para listar por adelantado%s\n", (unsigned)d.size(), tree ? " (con sus subcarpetas)" : "");
+        ls_prefetch(std::move(d), tree);
     }
     scan_memo = true;
     col_found.assign(disc_pk.size(), 0);
@@ -6643,6 +6686,18 @@ static bool disc_init() {
         std::string fpath = disc_dir + "/Packfile/" + disc_pk[k].fpath;
         uint64_t t = 0;
         col_found[k] = !donor_try;
+        // the ISO keeps placeholders for the colours a character does not have (color_4.pak of 64 bytes, a pak with no
+        // data, or 0 bytes): counted as a colour, the selector offered it and the fighter loaded without a model
+        // (invisible, and the pause move list asked the heap for ever larger blocks until it hung)
+        if (col_found[k] && disc_pk[k].size0 <= 64) {
+            std::string l = lower(disc_pk[k].fpath);
+            size_t sl = l.find_last_of('/');
+            if (sl != std::string::npos && !l.compare(sl + 1, 6, "color_") && ends_with(l, ".pak")) {
+                std::error_code ec;
+                auto n = std::filesystem::file_size(std::filesystem::u8path(fpath), ec);
+                if (!ec && n <= 64) col_found[k] = 0;
+            }
+        }
         if (!is_file(fpath, &t)) {
             int type = container_type(disc_pk[k].fpath);
             if (type && pak_folder(disc_pk[k], fpath, disc_pk[k].fpath, type)) { opened++; distinct++; continue; }
@@ -6839,6 +6894,7 @@ static void disc_map_check(int idx) {
     static int done = -1;
     if (idx == done) return;
     done = idx;
+    psp_ge_idle();   // the render reads the map state below: the GE thread must not be in the middle of a frame
     psp_map_water = 0; psp_map_wimm = 0; psp_map_fx_tok = 0;
     std::vector<uint8_t> own, *v = &own;
     if (disc_pk[idx].folder) v = disc_build(idx);

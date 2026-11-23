@@ -1366,7 +1366,15 @@ int net_avatar(const char* name, uint8_t* rgba) {
 
 #else
 #include "net/online.h"
+// stb_image implementation (used by boot.cpp for PNG/JPEG) lives with the avatar code on Win32
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_PNG
+#define STBI_NO_STDIO
+#define STBI_NO_FAILURE_STRINGS
+#include "third_party/stb_image.h"
 bool net_online_on() { return false; }
+void net_online_set_players(int) {}
 void net_online_start() {}
 void net_online_send(const void*, int) {}
 int net_online_recv(void*, int) { return -1; }

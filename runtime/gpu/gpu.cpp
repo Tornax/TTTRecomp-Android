@@ -1,4 +1,5 @@
 #include "psp.h"
+#include "platform.h"
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -22,6 +23,7 @@
 #include <atomic>
 #include <memory>
 #include <set>
+#include <functional>
 
 // Software GE executor. Direct mode (sprites, triangles, points) and 3D mode:
 // bone skinning, world/view/projection matrices, diffuse lighting, near clipping,
@@ -85,7 +87,11 @@ static int split_pass = 0, split_now = 0, split_views = 2, split_hud = 0;
 // per-player HUD passes (0xFB 5..8): clipped to the view; the guest already placed their 2D
 // 2 views: left edge of the part of the full render each view shows (120 = centred), follows its fighter
 static float sp_crop[3] = {120.0f, 120.0f, 120.0f};
-void psp_gpu_split_crop(int v, float start) { if (v >= 1 && v <= 2) sp_crop[v] = start; }
+bool psp_ge_offload(std::function<void()> f);   // ge.cpp: posts to the GE thread (false: none, or already on it)
+struct GeRam { uint32_t cam_p, cam[16], sun_b, sun[3], b688; };   // ge.cpp: game RAM the render reads, copied by the game thread with each chunk
+extern GeRam psp_ge_ram;
+static inline bool psp_ge_ram_b688() { return (psp_ge_ram.b688 & 0xFF) != 0; }
+void psp_gpu_split_crop(int v, float start) { if (psp_ge_offload([=] { psp_gpu_split_crop(v, start); })) return; if (v >= 1 && v <= 2) sp_crop[v] = start; }
 // per-player HUD piece being drawn (0xFD view | ring << 3, box from 0xFE/0xFF). Pieces of the left half move as one
 // block to the view's left edge (right-column views: right edge), those of the right half the other way; the block
 // is the combo counter's span (48..107) so pieces keep their layout. Centred pieces: 2 views centred, shrunk to fit
@@ -136,7 +142,7 @@ static inline void pnl_apply(float* o) {
 // bh of it from the top) that every 3D vertex is then zoomed into, the largest rect of the big render's aspect on the screen;
 // at 0xEC that rect is read back with the game's own cel, outline and antialiasing (that one frame of the menu is lost)
 static bool cap_map = false;   // EB arg 1: a map's render, the whole 300:152 rect of the screen, opaque
-static bool cap_on = false, cap_fresh = false, cap_zdone = false, cap_pt_done = false, cap_ready = false, cap_zoom = false, cap_face_prim = false;
+static bool cap_on = false, cap_pt_done = false, cap_ready = false, cap_zoom = false, cap_face_prim = false;
 static float cap_face[4] = {1e9f, 1e9f, -1e9f, -1e9f};   // screen box of the face parts (part flag 6) drawn in the capture
 static float pnl_face[4] = {1e9f, 1e9f, -1e9f, -1e9f}, pnl_face_last[4] = {0, 0, -1, -1};   // the same in each panel frame, the last good one
 static int pnl_face_age = 99;
@@ -229,7 +235,7 @@ static inline bool dual2() { return dual_on && split_views == 2; }
 static int dual_side = 0, dual_logged = 0, twin_n = 0;
 static uint32_t disp_dir[2] = {0, 0}, twin_set[8];
 static uint64_t twin_drawn = 0, battle_seen = 0;
-void psp_gpu_battle_frame() { battle_seen = alt_frame; }
+void psp_gpu_battle_frame() { if (psp_ge_offload([] { psp_gpu_battle_frame(); })) return; battle_seen = alt_frame; }
 static inline bool dual_full() { return dual2() && patch_dual_full.val && glr_enabled(); }
 static inline uint32_t twin_dir(uint32_t d) { return d | 0x80000000u; }
 static inline bool is_twin(uint32_t d) { return (d & 0x80000000u) != 0; }
@@ -246,7 +252,7 @@ static int icon_force = -1;
 void psp_gpu_icon_player(int k) { icon_force = k; }
 int psp_local_view_player(int v);
 int psp_gpu_hud_player() { return icon_force >= 0 ? icon_force : split_hud && split_pass >= 1 ? psp_local_view_player(split_pass - 1) : 0; }
-void psp_gpu_split_views(int n) { split_views = n == 4 ? 4 : 2; }
+void psp_gpu_split_views(int n) { if (psp_ge_offload([=] { psp_gpu_split_views(n); })) return; split_views = n == 4 ? 4 : 2; }
 
 static void split_params(int p) {
     if (split_views == 2) {
@@ -277,6 +283,8 @@ int psp_scale() {
 #ifdef _WIN32
         mw = GetSystemMetrics(SM_CXSCREEN);
         mh = GetSystemMetrics(SM_CYSCREEN);
+#elif TTT_HAS_GL
+        { SDL_DisplayMode dm; if (SDL_GetCurrentDisplayMode(0, &dm) == 0 && dm.w > 0) { mw = dm.w > dm.h ? dm.w : dm.h; mh = dm.w > dm.h ? dm.h : dm.w; } }
 #endif
         int nx = (mw + 479) / 480, ny = (mh + 271) / 272;
         n = nx > ny ? nx : ny;
@@ -1432,7 +1440,11 @@ struct SmEnt { uint32_t src, occ, stamp; float c[4]; };
 static const uint32_t SM_N = 1u << 17;
 static SmEnt* sm_tab[2] = {nullptr, nullptr};
 static uint32_t sm_fno = 2, sm_occ = 0;
-static bool sm_on = false, sm_rec = false;
+static bool sm_on = false, sm_rec = false;   // decode side
+static bool gl_sm_on = false;                 // GL side: sm_on of the frame its flushes belong to (set at that frame's start)
+// decode side frame counter: toon_fno is the GL side's (toon_frame), which with the asynchronous present may still be a frame
+// behind; both count the same frame ends, each at its own point of the stream
+static uint32_t dec_fno = 0;
 static float tc_pc[4]; static uint8_t tc_pk = 0;
 static uint64_t sm_look = 0, sm_hit = 0;
 struct SmOcc { uint32_t a, b, stamp, n; };
@@ -2020,6 +2032,7 @@ struct TexState {
     uint32_t mrgb, ma; bool no_mask, early_z;
     uint32_t wrap, clutf, stst; int clut_n, pal; uint32_t palv;
     unsigned gltex, glpal; int gltex_clut, gltex_rtfmt, gltex_w, gltex_h;
+    int ch_nn, ch_aw, ch_ah; uint32_t ch_avg;   // the chain as the GL side needs it, set when the flush is packed (the entry may be reused before it draws)
 };
 
 // per triangle or sprite state: avoids rereading GE registers on every pixel
@@ -2040,6 +2053,7 @@ static void apply_sampling(const TexState& e) {
 }
 
 static void prepare_tex_state(TexState& e, bool texture, bool cleared, bool gouraud) {
+    e.ch_nn = e.ch_aw = e.ch_ah = 0; e.ch_avg = 0;
     memset(&e, 0, sizeof(e));
     e.f = fb(); e.t = tex(); e.z = zb();
     int ke = scale_int();
@@ -2513,6 +2527,10 @@ struct LjT { uint64_t t0, ex = 0; LjT(bool on) : t0(on ? perf_clock() : 0) {} ~L
 struct CpJob { uint64_t t0; int k; CpJob(int c) : t0(cp_on() ? perf_clock() : 0), k(c < 0 || c > 3 ? 3 : c) {} ~CpJob() { if (t0) { cp_job[k][0] += perf_clock() - t0; cp_job[k][1]++; } } };
 static uint64_t gv_t[8];   // cycles: skinned 3D prims, other 3D prims, cel scene, cel normals, whole GL flush, upload, job loop, last batch
 struct GvTime { uint64_t t0; int k; GvTime(int i) : t0(perf_clock()), k(i) {} ~GvTime() { if (k >= 0) gv_t[k] += perf_clock() - t0; } };
+// scene cameras voted by the main-view 3D draws (atm_note on the decode side; atm_pick reads the copy in each flush packet)
+struct AtCam { uint32_t dir, vh, ph; int n; float v[12], p[16], vp[6], off[2], asp[2], ke; };
+static AtCam at_vc[8], at_vp[8]; static int at_nvc = 0, at_nvp = 0; static uint32_t at_cf = 0xFFFFFFFFu;
+static bool cap_new_ev = false;   // capture started (EB): the next flush packet tells the GL side to clear the screen copy
 #include "gpu/gpu_gl.h"
 
 static void gv_defer_run();
@@ -2530,7 +2548,11 @@ void psp_gpu_flush_by(int reason) {
     PERF(PZ_RAST);
     if (glr_enabled()) {
         PERF_N(PC_FLUSH, 1);
-        glr_flush_queue();
+        for (const Job& j : queue) { const FB& f = states[j.st_tex].f; dest_reg(f.dir, f.width, f.fmt); }   // targets in the order the flush meets them
+        glr_tex_apply();   // finished mipmaps and filtered copies: into their entries, uploads handed over before this flush
+        for (TexState& e : states) if (e.chain) { e.ch_nn = e.chain->nn; e.ch_aw = e.chain->aw[0]; e.ch_ah = e.chain->ah[0]; e.ch_avg = e.texture && !e.avg ? chain_avg(e.chain) : 0; }
+        gl_flush_post(pk_pack());
+        gv_tn_fit();   // the vectors the decode side got back: per-triangle normals sized for their capacity
         tl_wrap = g_wrap; tl_clutf = g_clutf; tl_pal_seq = g_seq; tl_clut_bytes = g_bytes;
         memcpy(tl_clut, g_clut, 1024);
         queue.clear(); states.clear(); st_copy.clear();
@@ -3280,8 +3302,8 @@ static void note_clear(uint32_t col) {
     if (bo_n < 8) { bo_mode[bo_n] = R[0xD3]; bo_col[bo_n] = col; bo_cnt[bo_n++] = 1; }
 }
 
-static uint64_t prims_frame = 0, prims_last = 0;
-int psp_gpu_load() { return (int)prims_last; }
+static uint64_t prims_frame = 0; static std::atomic<uint64_t> prims_last{0};   // read by the game thread (pacing)
+int psp_gpu_load() { return (int)prims_last.load(std::memory_order_relaxed); }
 static int pk_tex = 0, pk_flat = 0, pk_clr = 0, pk_l[3];
 static uint64_t pk_n = 0;
 static float pk_lum = -1.0f;
@@ -3773,8 +3795,8 @@ static void list_trace(const Fmt& fm, int n, bool d3) {
     if (!on || n < 2 || n > 64) return;
     Tex t = tex();
     static std::vector<LtQ> cur, prev; static uint32_t fno = 0xFFFFFFFFu; static int still = 0, shown = 0; static size_t seen[4];
-    if (fno != toon_fno) {
-        fno = toon_fno;
+    if (fno != dec_fno) {
+        fno = dec_fno;
         bool same = cur.size() == prev.size() && !cur.empty() && !memcmp(cur.data(), prev.data(), cur.size() * sizeof(LtQ));
         still = same ? still + 1 : 0;
         if (still == 20 && shown < 4) {
@@ -3837,10 +3859,8 @@ bool psp_bt3_face(int side, uint32_t have, uint32_t* gen, uint32_t* seq, int* di
     return true;
 }
 
-struct AtCam { uint32_t dir, vh, ph; int n; float v[12], p[16], vp[6], off[2], asp[2], ke; };
-static AtCam at_vc[8], at_vp[8]; static int at_nvc = 0, at_nvp = 0; static uint32_t at_cf = 0xFFFFFFFFu;
 static void atm_note(int nv) {   // every main-view 3D draw votes for its camera; the camera with most vertices per target is the scene camera
-    if (at_cf != toon_fno) { at_cf = toon_fno; memcpy(at_vp, at_vc, sizeof(at_vc)); at_nvp = at_nvc; at_nvc = 0; }
+    if (at_cf != dec_fno) { at_cf = dec_fno; memcpy(at_vp, at_vc, sizeof(at_vc)); at_nvp = at_nvc; at_nvc = 0; }
     uint32_t dir = fb().dir & 0x0FFFFFFFu, ph = 2166136261u;
     for (int i = 0; i < 16; i++) { uint32_t u; memcpy(&u, &m_proj[i], 4); ph = (ph ^ u) * 16777619u; }
     for (int i = 0; i < at_nvc; i++) if (at_vc[i].dir == dir && at_vc[i].vh == view_hash && at_vc[i].ph == ph) { at_vc[i].n += nv; return; }
@@ -3852,7 +3872,7 @@ static void atm_note(int nv) {   // every main-view 3D draw votes for its camera
     c.off[0] = (R[0x4C] & 0xFFFF) / 16.0f; c.off[1] = (R[0x4D] & 0xFFFF) / 16.0f; c.asp[0] = asp_x; c.asp[1] = asp_y; c.ke = (float)scale_int();
 }
 static void atm_pick(uint32_t dir) {   // sun position A of the map on screen (BT3 StgGlare_Update), camera height and GE depth -> view depth
-    const AtCam* t = at_nvc ? at_vc : at_vp; int nt = at_nvc ? at_nvc : at_nvp;
+    const AtCam* t; int nt; at_cams(&t, &nt);
     int k = -1, ka = -1;
     for (int i = 0; i < nt; i++) {
         if (t[i].dir == dir && (k < 0 || t[i].n > t[k].n)) k = i;
@@ -3868,8 +3888,8 @@ static void atm_pick(uint32_t dir) {   // sun position A of the map on screen (B
     }
     const AtCam& c = t[k];
     float C[16]; bool cam = false;
-    uint32_t cp = psp_l32(0x08A7E25Cu);   // the GE view is only the Y/Z flip: the world matrix carries the camera, [[0x08A7E25C]+0x40] is the real one (EBOOT_TTT 68.2)
-    if (cp >= 0x08800000u && cp < (patch_cam_heap.val ? 0x10000000u : 0x0A000000u)) { for (int i = 0; i < 16; i++) { uint32_t u = psp_l32(cp + 0x40u + 4u * i); memcpy(&C[i], &u, 4); } cam = C[15] == C[15] && std::fabs(C[15] - 1.0f) < 1e-3f; }   // the camera can live in the port heap (heap_spill)
+    uint32_t cp = psp_ge_ram.cam_p;   // the GE view is only the Y/Z flip: the world matrix carries the camera, [[0x08A7E25C]+0x40] is the real one (EBOOT_TTT 68.2)
+    if (cp >= 0x08800000u && cp < (patch_cam_heap.val ? 0x10000000u : 0x0A000000u)) { for (int i = 0; i < 16; i++) { uint32_t u = psp_ge_ram.cam[i]; memcpy(&C[i], &u, 4); } cam = C[15] == C[15] && std::fabs(C[15] - 1.0f) < 1e-3f; }   // the camera can live in the port heap (heap_spill)
     { static int cl = 0; static bool cw = true; if (cam != cw && cl < 6) { cl++; cw = cam; printf("atm: camara del juego 0x%08X %s (w %.3f)\n", cp, cam ? "leida" : "no valida", C[15]); } }
     auto proj = [&](float x, float y, float z, float* sp) {   // world -> eye (row vectors) -> GE flip -> projection -> screen
         float e[3], vi[3], o[4];
@@ -3981,8 +4001,7 @@ void psp_gpu_olbox_toggle() {
     atb_var = atb_on() ? 0 : 1;
     printf("gpu: carga sola sin copia y en caja %s (Pausa)\n", atb_var ? "encendida" : "apagada"); fflush(stdout);
 }
-#ifdef _WIN32
-#include <cpuid.h>
+#if TTT_HAS_GL
 static const int GV_MAXCH = 16;
 struct GvJob {
     VtxC C; Fmt fm; const uint32_t* adr; VtxGL* ov; GvX* ox; float* sk;
@@ -4071,7 +4090,7 @@ static void gv_worker() {
                 P->sleepers++;
                 P->cv.wait(lk, [&] { return P->gen.load() != seen; });
                 P->sleepers--;
-            } else _mm_pause();
+            } else ttt_cpu_relax();
         }
         seen = g;
         int c;
@@ -4082,8 +4101,7 @@ static bool gv_mt_init() {
     if (gv_mt_ready >= 0) return gv_mt_ready > 0;
     gv_mt_ready = 0;
     char brand[49] = {0};
-    unsigned r[4];
-    for (unsigned i = 0; i < 3; i++) { __get_cpuid(0x80000002 + i, &r[0], &r[1], &r[2], &r[3]); memcpy(brand + 16 * i, r, 16); }
+    ttt_cpu_brand(brand);
     unsigned hc = std::thread::hardware_concurrency();
     int total = hc >= 8 ? 4 : hc >= 4 ? 3 : hc >= 2 ? 2 : 1;
     const char* e = getenv("TTT_GPU_MT_N");
@@ -4114,7 +4132,7 @@ static void gv_mt_dispatch(int nch) {
     int c;
     while (gv_claim(g, &c)) { gv_run_fn(c); P->done.fetch_add(1); }
     uint64_t w0 = perf_clock();
-    for (int sp = 0; P->done.load() < (uint32_t)nch; sp++) { if (sp < 2000) _mm_pause(); else std::this_thread::yield(); }
+    for (int sp = 0; P->done.load() < (uint32_t)nch; sp++) { if (sp < 2000) ttt_cpu_relax(); else std::this_thread::yield(); }
     uint64_t t1 = perf_clock();
     gv_mt_t[0] += w0 - t0; gv_mt_t[1] += t1 - w0;
     gv_mt_active.store(0);
@@ -4132,7 +4150,13 @@ static const uint32_t GVD_N = 16384, GVC_N = 4096, GVA_N = 1u << 20;
 static GvD* gv_dq = nullptr; static VtxC* gv_dc = nullptr; static uint32_t* gv_da = nullptr;
 static uint32_t gv_dqn = 0, gv_dcn = 0, gv_dan = 0, gv_wake = 0;
 static VtxC gv_kc;
-static std::atomic<uint32_t> gv_pub{0}, gv_clm{0}, gv_dn{0};
+// published and claimed counters carry the batch number in the high half: a worker that read the claim index of one
+// batch and was held up must not claim that index in the next one before it is filled (it processed stale data and the
+// real item was never computed: garbage or missing triangles for one frame)
+static std::atomic<uint64_t> gv_pub{0}, gv_clm{0};
+static std::atomic<uint32_t> gv_dn{0};
+static uint64_t gv_gen = 0;
+static inline bool gv_avail() { uint64_t c = gv_clm.load(std::memory_order_acquire), p = gv_pub.load(std::memory_order_acquire); return (c >> 32) == (p >> 32) && (uint32_t)c < (uint32_t)p; }
 static std::atomic<int> gv_slp{0};
 static std::mutex* gv_am = nullptr; static std::condition_variable* gv_acv = nullptr;   // never destroyed: waiters at exit
 static int gv_dk_var = -1, gv_dk_cnt = 0, gv_aw = -1;
@@ -4217,10 +4241,10 @@ static void gv_dproc(GvD& D, const VtxC& C, const uint32_t* adr, VtxGL* ov, GvX*
     }
 }
 static int gv_take() {
-    uint32_t i = gv_clm.load(std::memory_order_relaxed);
-    if (i >= gv_pub.load(std::memory_order_acquire)) return 0;
-    if (!gv_clm.compare_exchange_weak(i, i + 1)) return 1;
-    GvD& D = gv_dq[i];
+    uint64_t c = gv_clm.load(std::memory_order_acquire), p = gv_pub.load(std::memory_order_acquire);
+    if ((c >> 32) != (p >> 32) || (uint32_t)c >= (uint32_t)p) return 0;
+    if (!gv_clm.compare_exchange_weak(c, c + 1)) return 1;
+    GvD& D = gv_dq[(uint32_t)c];
     gv_dproc(D, gv_dc[D.ci], gv_da + D.a0, D.ov, D.ox);
     gv_dn.fetch_add(1, std::memory_order_release);
     return 2;
@@ -4229,10 +4253,10 @@ static void gv_aworker() {
     uint64_t t0 = perf_clock();
     for (;;) {
         while (gv_take()) t0 = perf_clock();
-        if (perf_clock() - t0 < 150000) { _mm_pause(); continue; }
+        if (perf_clock() - t0 < 150000) { ttt_cpu_relax(); continue; }
         std::unique_lock<std::mutex> lk(*gv_am);
         gv_slp++;
-        gv_acv->wait(lk, [] { return gv_clm.load() < gv_pub.load(); });
+        gv_acv->wait(lk, [] { return gv_avail(); });
         gv_slp--;
         t0 = perf_clock();
     }
@@ -4266,8 +4290,10 @@ static void gv_defer_run() {
     struct GsT { uint64_t t = gs_on() ? perf_clock() : 0; ~GsT() { if (t) perf_sub_add(gs_id, perf_clock() - t); } } gs_t_;
     uint64_t t0 = perf_clock();
     uint32_t mine = 0;
-    while (gv_clm.load() < gv_dqn) if (gv_take() == 2) mine++;
-    for (int sp = 0; gv_dn.load(std::memory_order_acquire) < gv_dqn; sp++) { if (sp < 4000) _mm_pause(); else std::this_thread::yield(); }
+    while ((uint32_t)gv_clm.load() < gv_dqn) if (gv_take() == 2) mine++;
+    for (int sp = 0; gv_dn.load(std::memory_order_acquire) < gv_dqn; sp++) {
+        if (sp < 4000) ttt_cpu_relax(); else std::this_thread::yield();
+    }
     uint64_t t1 = perf_clock();
     gc_st[gc_mode()][7] += t1 - t0;
     uint32_t tot = 0;
@@ -4281,7 +4307,7 @@ static void gv_defer_run() {
         if (D.ag) { queue[D.qi].ag = (int)gv_agv.size(); gv_agv.push_back(D.g); }
     }
     gv_df_n[0] += gv_dqn; gv_df_n[1] += tot; gv_df_n[2]++; gv_df_n[5] += mine;
-    gv_pub.store(0); gv_clm.store(0); gv_dn.store(0);
+    gv_gen++; gv_dn.store(0); gv_clm.store(gv_gen << 32); gv_pub.store(gv_gen << 32);
     gv_dqn = gv_dcn = gv_dan = 0; gv_wake = 0;
     gv_mt_active.store(0);
     gv_df_t[0] += t1 - t0; gv_df_t[1] += perf_clock() - t1;
@@ -4320,6 +4346,7 @@ static int tsm_mode() {
     return m;
 }
 static void prepare_tex_state_gv(TexState& e, bool texture) {
+    e.ch_nn = e.ch_aw = e.ch_ah = 0; e.ch_avg = 0;
     struct In { uint32_t r1[13], r2[112]; int g[24]; uint32_t ep; };
     static In last; static TexState last_e; static bool have = false; static uint64_t last_key = 0;
     int m = tsm_mode();
@@ -4446,7 +4473,7 @@ static void gv_consts(float* A, float* B, int& x0, int& y0, int& x1, int& y1, in
 static bool gq_chk() { static int v = -1; if (v < 0) { const char* e = getenv("TTT_GV_FASTQ_CHECK"); v = e && *e == '1'; } return v > 0; }
 static bool gv_prim(const Fmt& fm, int type, int n, bool texture) {
     gv_why_last = 8;
-#ifdef _WIN32
+#if TTT_HAS_GL
     gv_n[0]++;
     if (!gv_on()) return false;
     static int gskin = -1;
@@ -4760,7 +4787,7 @@ static bool gv_prim(const Fmt& fm, int type, int n, bool texture) {
         queue.push_back(t);
         gv_mt_active.store(1, std::memory_order_relaxed);
         gv_dqn++;
-        gv_pub.store(gv_dqn);
+        gv_pub.store(gv_gen << 32 | gv_dqn, std::memory_order_release);
         if (gv_dqn - gv_wake >= 16u && gv_slp.load() > 0) { gv_wake = gv_dqn; gv_acv->notify_all(); gc_st[gm][6]++; if (cpe) cp_vq[11]++; }
         gc_st[gm][3] += perf_clock() - gq7;
     } else queue.push_back(t);
@@ -4782,7 +4809,7 @@ static bool gv_prim(const Fmt& fm, int type, int n, bool texture) {
 static void gv_report() {
     static int frames = 0, lines = 0;
     if (lines >= 60) return;
-#ifdef _WIN32
+#if TTT_HAS_GL
     if (gv_rep_reset) {
         gv_rep_reset = false; frames = 0; gv_draws = 0;
         for (auto& x : gv_n) x = 0;
@@ -4797,7 +4824,7 @@ static void gv_report() {
     }
 #endif
     if (++frames < 300) return;
-#ifdef _WIN32
+#if TTT_HAS_GL
     double d = frames;
     printf("vtx: GPU %s | prims 3D %.0f, por GPU %.0f (fuera por caja %.0f, descartadas %.0f) | vertices %.0f, triangulos %.0f, dibujos %.0f por cuadro | vertices al camino viejo: piel %.0f, cara trasera %.0f, plano %.0f, cel %.0f, suave %.0f, agua %.0f, menus %.0f, otros %.0f\n",
            gv_on() ? "si" : "no", gv_n[0] / d, gv_n[1] / d + gv_n[5] / d, gv_n[5] / d, gv_n[4] / d, gv_n[2] / d, gv_n[3] / d, gv_draws / d,
@@ -4858,7 +4885,7 @@ static void gv_report() {
     for (auto& x : gv_n) x = 0;
     for (auto& x : gv_old) x = 0;
     for (auto& x : gv_t) x = 0;
-#ifdef _WIN32
+#if TTT_HAS_GL
     for (auto& x : gv_mt_n) x = 0;
     for (auto& x : gv_mt_t) x = 0;
     for (auto& x : gv_p) x = 0;
@@ -4963,9 +4990,9 @@ static void primitive_one(uint32_t arg) {
     pqk(3);
     if (d3 && fm.wt && (!fm.nrm || toon_who) && texture && !(R[0x17] & 1) && glr_enabled() && fb().width >= 480 && (toon_all() || toon_force || (toon_only_nrm && !toon_none && toon_who && fm.nrm))) {   // BT3 models carry normals
         float sx = -0.146f, sy = -0.862f, sz = 0.485f; int sun_src = 0;
-        uint32_t b = psp_l32(0x08A7E278u);
+        uint32_t b = psp_ge_ram.sun_b;
         if (b && b < 0x10000000u) {
-            FReg x, y, z; x.u = psp_l32(b + 0xDF280u); y.u = psp_l32(b + 0xDF284u); z.u = psp_l32(b + 0xDF288u);
+            FReg x, y, z; x.u = psp_ge_ram.sun[0]; y.u = psp_ge_ram.sun[1]; z.u = psp_ge_ram.sun[2];
             float l = std::sqrt(x.f * x.f + y.f * y.f + z.f * z.f);
             if (l > 0.5f && l < 1.5f) { sx = x.f / l; sy = y.f / l; sz = z.f / l; sun_src = 1; } else sun_src = 0;
         } else sun_src = 0;
@@ -5035,7 +5062,7 @@ static void primitive_one(uint32_t arg) {
                   !(texture && is_vram((R[0xA0] & 0xFFFFFF) | ((R[0xA8] & 0xFF0000) << 8)));
     // full-screen overlays keep covering the widened window: untextured ones (fades) always, textured blended ones only in a
     // battle (attack darkening; byte "battle active" 0x08B4E688): menu backgrounds keep their shape
-    if (corr2d && patch_fit_full.val && n >= 2 && n <= 4096 && (!texture || ((R[0x21] & 1) && psp_l8(0x08B4E688u))) && full_screen_2d(fm, n)) corr2d = false;
+    if (corr2d && patch_fit_full.val && n >= 2 && n <= 4096 && (!texture || ((R[0x21] & 1) && psp_ge_ram_b688())) && full_screen_2d(fm, n)) corr2d = false;
     view2d_on = !d3 && split_now && !split_hud && !hud_code && !(n >= 2 && n <= 4096 && full_screen_2d(fm, n));
     bool touch2d = !d3 && (corr2d || ke2 != 1.0f || (hud_code && split_now) || view2d_on);
     if (type == 6) {
@@ -5189,7 +5216,8 @@ static void alt_paste() {
     alt_pasted = alt_frame;
 }
 
-int psp_gpu_split_alt_ok() { return glr_enabled() ? 1 : 0; }
+// asked by the game thread: must not take a GL context there (glr_enabled gives one to every thread that calls it)
+int psp_gpu_split_alt_ok() { if (glr_var < 0) { const char* e = getenv("TTT_GLRAST"); return e && atoi(e) != 0 && gl_ready() ? 1 : 0; } return glr_var > 0 ? 1 : 0; }
 
 // black dividers between the views, drawn when the last view ends and before the HUD
 static void split_bar(float x0, float y0, float x1, float y1) {
@@ -6279,13 +6307,13 @@ static int ptcl_build(const LyBlk& b, uint32_t base, uint32_t end) {
         }
         bool rne = rn_enh && !(split_now >= 1 && split_views > 1);
         if (rne) {   // Enhanced rain: the atmosphere pass draws it; BT3 lines only until it does
-            rn_fno = toon_fno + 1;
+            rn_fno = dec_fno + 1;
             float fl = 0.0f;
             for (auto& t : S.bt) if (t.kind == 0 && t.life && !t.wait && t.lifeMax) fl = std::max(fl, (float)t.life / t.lifeMax);
             rn_flash = fl;
             for (int k = 0; k < 2; k++) rn_wind[k] = std::max(-0.4f, std::min(0.4f, S.wnow[k * 2] / 19.6f + (k ? 0.04f : 0.12f)));
         }
-        if (rne && rn_drawn && toon_fno + 1 - rn_drawn <= 2u) rl.clear();
+        if (rne && rn_drawn && dec_fno + 1 - rn_drawn <= 2u) rl.clear();
         if (!rl.empty()) { put(rl.data(), (uint32_t)rl.size(), PT_NOTEX, 0, 0, 1); n_r = (int)rl.size() / 2; }
         for (auto& t : S.bt) {
             if (!t.life || t.wait) continue;
@@ -6385,11 +6413,11 @@ static int ptcl_build(const LyBlk& b, uint32_t base, uint32_t end) {
             put(v, (uint32_t)n, nw + (uint32_t)tex, layer, (int)zt, prim, aref);
             n_wv += n;
         };
-        bool wse = wat_enh && psp_map_wimm && !(split_now >= 1 && split_views > 1) && toon_fno - wat_enh_ok <= 2u;   // Enhanced splashes while the water shader runs
+        bool wse = wat_enh && psp_map_wimm && !(split_now >= 1 && split_views > 1) && dec_fno - wat_enh_ok <= 2u;   // Enhanced splashes while the water shader runs
         if (!tf && wse) {
             int nr = 0; float rip[4 * WSR_N];
             wtr_draw_enh(S.wt, cam, vx, vy, fw, wlev, wemit, rip, nr, WSR_N);
-            if (view == 0) { memcpy(wsr_q, rip, sizeof(float) * 4 * nr); for (int k = nr; k < WSR_N; k++) wsr_q[4 * k + 3] = 0.0f; wsr_f = toon_fno + 1; }
+            if (view == 0) { memcpy(wsr_q, rip, sizeof(float) * 4 * nr); for (int k = nr; k < WSR_N; k++) wsr_q[4 * k + 3] = 0.0f; wsr_f = dec_fno + 1; }
             static int sl = 0;
             if (nr && sl < 3) { sl++; printf("salpicaduras: Enhanced, %d ondas, la primera en (%.1f %.1f) radio %.1f, camara (%.1f %.1f)\n", nr, rip[0], rip[1], rip[2], cam[0], cam[2]); }
         } else if (!tf) wtr_draw(S.wt, cam, vx, vy, fw, wlev, wemit);
@@ -6605,7 +6633,7 @@ static void psp_gpu_cmd_(int c, uint32_t arg) {
             toon_forget(); toon_hn = 0;
         }
         else if (tag == 0xEB) {
-            psp_gpu_flush_by(PC_VDEST); cap_dir = fb().dir; cap_on = glr_enabled(); cap_fresh = true; cap_zdone = false; cap_pt_done = false; cap_zoom = false;
+            psp_gpu_flush_by(PC_VDEST); cap_dir = fb().dir; cap_on = glr_enabled(); cap_new_ev = true; cap_pt_done = false; cap_zoom = false;
             cap_map = (arg & 1) != 0;
             if (cap_dg) { cap_dg_n = 0; cap_dg_post = -1; printf("render: diag inicio de la captura, pantalla %08X, GPU %d\n", cap_dir, (int)cap_on); }
             else cap_dg_post = -1;
@@ -6762,9 +6790,11 @@ static int capt_auto() {
     return capt_auto_var;
 }
 
-// smooth motion: end of a presented frame (tables advance, next frame decides whether it records)
-static void sm_frame_end() {
-    sm_mv.clear(); sm_mvsum = 0;
+// smooth motion: end of a presented frame (tables advance, next frame decides whether it records). Decode side: the
+// recording tables and whether the next frame records; wat_stale is the GL side's (at most a frame late with the
+// asynchronous present, as the decision always was for the frame after)
+struct SmEndD { bool on; uint64_t look, hit; };
+static SmEndD sm_frame_dec() {
     sm_fno++; if (sm_fno < 2) sm_fno = 2;
     int mode = glr_enabled() ? sm_mode() : 0;
     bool battle = wat_stale < 30;
@@ -6773,12 +6803,24 @@ static void sm_frame_end() {
     sm_rec = false;
     static int sl = 0;
     if (sm_on != was_on && sl < 20) { sl++; printf("suave: %s (modo %d, batalla %d, espera %d vblanks)\n", sm_on ? "activo" : "inactivo", mode, (int)battle, psp_present_nvb()); fflush(stdout); }
+    SmEndD r = {sm_on, sm_look, sm_hit};
+    sm_look = sm_hit = 0;
+    return r;
+}
+// GL side, after the frame's present: the motion list empties and the next frame's flushes see the decode side's decision
+static uint64_t gl_sm_look = 0, gl_sm_hit = 0;
+static void sm_frame_end(SmEndD e) {
+    sm_mv.clear(); sm_mvsum = 0;
+    gl_sm_on = e.on; gl_sm_look += e.look; gl_sm_hit += e.hit;
+    int mode = glr_enabled() ? sm_mode() : 0;
+    bool battle = wat_stale < 30;
+    uint64_t sm_look = gl_sm_look, sm_hit = gl_sm_hit;
     static auto t0 = std::chrono::steady_clock::now(); static int lines = 0; static bool was = false;
     double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (el < 1.0) return;
     t0 = std::chrono::steady_clock::now();
     static int dl = 0;
-    if (mode && !sm_on && dl < 12) { dl++; printf("suave: sin activar: modo %d, GPU %d, batalla %d (agua estancada %d), espera %d vblanks\n", mode, (int)glr_enabled(), (int)battle, (int)wat_stale, psp_present_nvb()); fflush(stdout); }
+    if (mode && !gl_sm_on && dl < 12) { dl++; printf("suave: sin activar: modo %d, GPU %d, batalla %d (agua estancada %d), espera %d vblanks\n", mode, (int)glr_enabled(), (int)battle, (int)wat_stale, psp_present_nvb()); fflush(stdout); }
     int wn = 0; double wa = 0, wm = 0;
     psp_window_mid_stats(&wn, &wa, &wm);
     if ((sm_st_f || sm_st_few) && lines < 200) {
@@ -6790,7 +6832,7 @@ static void sm_frame_end() {
         fflush(stdout);
         was = true;
     } else if (was && !sm_st_f && mode) { was = false; printf("suave: sin intermedias (batalla %d, espera %d vblanks)\n", (int)battle, psp_present_nvb()); fflush(stdout); }
-    sm_st_f = sm_st_mid = sm_st_cut = sm_st_hud = sm_st_few = 0; sm_st_us = sm_st_kn = sm_st_mv = 0; sm_look = sm_hit = 0;
+    sm_st_f = sm_st_mid = sm_st_cut = sm_st_hud = sm_st_few = 0; sm_st_us = sm_st_kn = sm_st_mv = 0; gl_sm_look = gl_sm_hit = 0;
 }
 
 // TTT_MENU_PROBE=1: mean brightness of every presented frame; a frame under half the last bright one is saved as negro_NN.png
@@ -6834,23 +6876,70 @@ static void pk_measure(uint32_t dir, int width, int fmt) {
 }
 
 static int gpu_black = 0;
-void psp_gpu_blackout(bool on) { gpu_black = on ? 10 : 0; }   // lasts 10 presents unless renewed
+void psp_gpu_blackout(bool on) { if (psp_ge_offload([=] { psp_gpu_blackout(on); })) return; gpu_black = on ? 10 : 0; }   // lasts 10 presents unless renewed
 static void glr_blank(uint32_t dir);
+
+// B5 (android/PLAN_HILO_GE.md): asynchronous present. With the split (TTT_GE_SPLIT=1) the frame end and the present are
+// posted to the GL thread and SetFrameBuf no longer waits for them: the GL work of frame N overlaps the game's frame N+1.
+// One present in flight at most (the next SetFrameBuf waits for the previous one: backpressure). The GL thread then tells
+// the window the frame is ready (psp_window_frame_ready) and hands it over through the window's mailbox. TTT_GL_ASYNC=0:
+// the present waits as before.
+static int gpa_var = -1;
+static std::atomic<bool> gpa_now{false};       // this frame's present went to the GL thread (it signals the window)
+static std::atomic<uint32_t> gpa_done{0};      // presents the GL thread finished
+static uint32_t gpa_posted = 0;                // decode side
+static std::mutex gpa_mx; static std::condition_variable gpa_cv;
+static bool gl_pres_async() {   // read every frame (graphics menu, TTT_AB); either mode follows the other cleanly
+    if (gpa_var < 0) {
+        gpa_var = gl_split_on() && gl_split_v == 1 && psp_window_async_ok() ? 1 : 0;
+        const char* e = getenv("TTT_GL_ASYNC");
+        printf("gl: presentacion asincrona (SetFrameBuf no espera al hilo GL): %s\n", gpa_var && !(e && *e == '0') ? "si" : "no");
+        fflush(stdout);
+    }
+    if (!gpa_var) return false;
+    const char* e = getenv("TTT_GL_ASYNC");
+    return !(e && *e == '0');
+}
+bool psp_gpu_present_async() { return gpa_now.load(std::memory_order_acquire); }
+bool psp_gpu_gl_thread() { return gl_split_v > 0; }
+static void gpa_wait() {   // decode side: the previous present has run
+    if (gpa_done.load(std::memory_order_acquire) == gpa_posted) return;
+    PERF(PZ_GEW);
+    uint64_t t0 = wq_ns();
+    while (wq_ns() - t0 < 30000) { if (gpa_done.load(std::memory_order_acquire) == gpa_posted) return; ttt_cpu_relax(); }
+    std::unique_lock<std::mutex> lk(gpa_mx);
+    gpa_cv.wait(lk, [] { return gpa_done.load(std::memory_order_acquire) == gpa_posted; });
+}
+static void gpa_mark() { { std::lock_guard<std::mutex> g(gpa_mx); gpa_done.fetch_add(1, std::memory_order_release); } gpa_cv.notify_all(); }   // GL side
+static bool dest_known(uint32_t dir) {   // decode side: a target the GL side has (or will have, in order) for this address
+#if TTT_HAS_GL
+    for (int i = 0; i < glr_dest_n; i++) if (glr_dest[i].dir == dir) return true;
+#endif
+    (void)dir; return false;
+}
 
 bool psp_gpu_to_window(uint32_t dir, int width, int fmt) {
     psp_gpu_flush();
-    if (gpu_black > 0) {
-        gpu_black--;
+    // the GL side of the frame end runs on the GL thread with the split, in order after this frame's flushes (gl_post with
+    // the asynchronous present, gl_sync otherwise); the decode side's own frame end runs here
+    bool black = gpu_black > 0;
+    if (black) gpu_black--;
+    const bool gl = glr_enabled();
+    if (black && !gl) {
         uint32_t hd = high_map(dir);
-        if (glr_enabled()) { glr_blank(hd); glr_blank(twin_dir(norm_dir(hd))); }
-        else {
-            int ke = scale_int();
-            FB f; f.dir = hd; f.width = (width ? width : 512) * ke; f.fmt = fmt & 3;
-            for (int y = 0; y < 272 * ke; y++) for (int x = 0; x < 480 * ke; x++) write_pix(f, x, y, 0xFF000000u);
-        }
+        int ke = scale_int();
+        FB f; f.dir = hd; f.width = (width ? width : 512) * ke; f.fmt = fmt & 3;
+        for (int y = 0; y < 272 * ke; y++) for (int x = 0; x < 480 * ke; x++) write_pix(f, x, y, 0xFF000000u);
     }
-    struct SmEnd { ~SmEnd() { sm_frame_end(); } } sm_end_;
-    toon_frame();
+    const bool as = gl && gl_pres_async();
+    gpa_now.store(false, std::memory_order_relaxed);
+    if (as) gpa_wait();   // one frame in flight on the GL thread
+    {
+        auto fe = [black, gl, hd = high_map(dir)] { if (black && gl) { glr_blank(hd); glr_blank(twin_dir(norm_dir(hd))); } toon_frame(); };
+        if (as) gl_post(fe); else gl_sync(fe);
+    }
+    dec_fno++;
+    struct SmEnd { SmEndD d; bool as, done = false; ~SmEnd() { if (done) return; SmEndD e = d; if (as) gl_post([e] { sm_frame_end(e); }); else gl_sync([e] { sm_frame_end(e); }); } } sm_end_{sm_frame_dec(), as};
     prims_last = prims_frame; prims_frame = 0;
     pk_l[0] = pk_tex; pk_l[1] = pk_flat; pk_l[2] = pk_clr; pk_tex = pk_flat = pk_clr = 0; pk_n++;
     pk_measure(dir, width, fmt);
@@ -6883,14 +6972,29 @@ bool psp_gpu_to_window(uint32_t dir, int width, int fmt) {
         static uint64_t last_3d = 0; static int frames_3d = 0, made = 0;
         if (prims_3d_ok != last_3d) { last_3d = prims_3d_ok; frames_3d++; if (frames_3d % 240 == 60 && made < 4) { made++; psp_gpu_capture(dir, width, fmt); } }
     }
-    if (glr_enabled()) {
+    if (gl) {
         uint32_t hd = high_map(dir), nd = norm_dir(hd);
         if (nd != disp_dir[0]) { disp_dir[1] = disp_dir[0]; disp_dir[0] = nd; }
-        int tw = 0, th = 0;
-        unsigned t2 = dual_full() && twin_drawn + 1 == alt_frame ? glr_twin_tex(twin_dir(nd), &tw, &th) : 0;
-        if (t2 && !dual_logged) { dual_logged = 1; printf("dual: pantalla 2 a resolucion completa, destino propio %dx%d (lienzo %dx%d por pantalla)\n", tw, th, 480 * scale_int(), 272 * scale_int()); fflush(stdout); }
-        psp_window_texture_dual(t2);
-        if (glr_present(hd)) return true;
+        bool want2 = dual_full() && twin_drawn + 1 == alt_frame;
+        if (!as || dest_known(hd)) {
+        bool shown = false, *shp = as ? nullptr : &shown;
+        SmEndD smd = sm_end_.d;
+        int64_t t_sfb = psp_steady_ns();
+        auto pres = [=] {
+            int tw = 0, th = 0;
+            unsigned t2 = want2 ? glr_twin_tex(twin_dir(nd), &tw, &th) : 0;
+            if (t2 && !dual_logged) { dual_logged = 1; printf("dual: pantalla 2 a resolucion completa, destino propio %dx%d (lienzo %dx%d por pantalla)\n", tw, th, 480 * scale_int(), 272 * scale_int()); fflush(stdout); }
+            psp_window_texture_dual(t2);
+            bool s = glr_present(hd);
+            sm_frame_end(smd);
+            if (shp) *shp = s;
+            if (as) { if (s) psp_window_frame_ready_lag(t_sfb); gpa_mark(); }
+        };
+        sm_end_.done = true;
+        if (as) { gpa_posted++; gpa_now.store(true, std::memory_order_release); gl_post(pres); return true; }
+        gl_sync(pres);
+        if (shown) return true;
+        }
     }
     int ke = scale_int(), aw = 480 * ke, ah = 272 * ke;
     uint32_t* px = psp_window_canvas(aw, ah);
@@ -6910,7 +7014,8 @@ void psp_gpu_frame(uint32_t dir, int width, int fmt) {
     PERF(PZ_PRES);
     // called from sceDisplaySetFrameBuf; dumps one frame in 60 (30 files at most)
     frames_drawn++;
-    toon_frame();
+    gl_sync([] { toon_frame(); });
+    dec_fno++;
     if (!capt_auto()) return;
     if (frames_drawn % 60 != 1 || frames_drawn / 60 >= 80) return;
     int ke = scale_int(), aw = 480 * ke, ah = 272 * ke;

@@ -1,0 +1,35 @@
+--- a/runtime/gpu/gpu_gl.h	2026-11-22 00:22:45.844878110 -0400
++++ b/runtime/gpu/gpu_gl.h	2026-11-22 00:22:45.892878110 -0400
+@@ -1756,7 +1756,7 @@
+ }
+ static void vcl_add(float cx, float cy, float cz, const float* tc, const float* vc, double w, uint32_t vh) {
+     float az = std::fabs(cz);
+-    if (az < 4.0f || (fz_prev > 0 && az > 2.0f * fz_prev + 20.0f)) return;   // camera overlays and far scenery
++    if (az < 4.0f || az > (fz_prev > 0 ? 2.0f * fz_prev + 20.0f : 1500.0f)) return;   // camera overlays and far scenery (no fighter drawn: a fixed limit)
+     float R = 0.5f * az + 1e-3f, bd = 1e30f; int b = -1;
+     for (int j = 0; j < vcl_n; j++) {
+         const VfxCl& q = vcl_cur[j];
+@@ -3401,7 +3401,10 @@
+             }
+         }
+     }
+-    if (!any) return;
++    if (!any) {   // no cel: still the fighters' farthest depth, the map's ki light ignores far scenery by it (vcl_add)
++        for (const Job& t : queue) if (t.fig && !t.cls) for (int k = 0; k < 3; k++) fz_cur = std::max(fz_cur, std::fabs(t.v[k].vp[2]));
++        return;
++    }
+     int its = std::min((int)std::ceil(TOON_SMOOTH - 1e-3f), 4);
+     float frac = TOON_SMOOTH - (float)(its - 1);
+     if (its > 0) {   // neighbour smoothing over the vertex identity graph: rounder terminator on low-poly parts
+@@ -3588,7 +3591,10 @@
+ static void toon_normals_gv() {
+     bool any = false;
+     for (const Job& t : queue) if (t.cls == 2 && t.toon) { any = true; break; }
+-    if (!any) return;
++    if (!any) {   // no cel: the fighters' farthest depth (see toon_normals)
++        for (const Job& t : queue) if (t.cls == 2 && t.fig) for (int v = t.x0; v < t.x0 + t.x1; v++) fz_cur = std::max(fz_cur, std::fabs(gv_vtx[v].pz));
++        return;
++    }
+     static int fnv = -1, fnn = 0;
+     static float b3fx = 0.6f;
+     if ((fnn++ & 63) == 0) { const char* e = getenv("TTT_CEL_BT3NRM"); fnv = !(e && *e == '0'); b3fx = toon_env("TTT_CEL_BT3FX", 1) > 0.5f ? toon_env("TTT_CEL_BT3FXK", 0.6f) : 0.0f; }

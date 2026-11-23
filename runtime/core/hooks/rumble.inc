@@ -213,10 +213,10 @@ static void events_rumble(const Ctx& c, uint32_t target) {
 
 // screen effects from animation events (gpu_gl.h fx_frame): bit 12 VFX4 turns the rush blur on, bit 13 VFX5 turns it off
 // (BT3 EftFollow_UpdateLight); bit 46 camera shake and bit 33 rush damage are heavy impacts
-extern float psp_fx_ev[8];
+extern float psp_fx_ev_g[8];
 // the rush ends with the attacker: blur off when the victim left its animations or nobody else is in that skill's attack animations
 static void rush_end_check() {
-    int c = (int)psp_fx_ev[0] - 1;
+    int c = (int)psp_fx_ev_g[0] - 1;
     if (c < 0 || c > 3) return;
     uint32_t t = psp_l32(0x08B61178u + c * 4);
     int e = t ? psp_l16(t + 0xB68) - rumble_shift : -1, b = -1;
@@ -238,7 +238,7 @@ static void rush_end_check() {
         }
     }
     if (b >= 0 && atk) return;
-    psp_fx_ev[0] = 0;
+    psp_fx_ev_g[0] = 0;
     static int logs = 0;
     if (logs < 40) { logs++; printf("fx: fin de la acometida contra el luchador %d (%s): fin del blur\n", c, b < 0 ? "salio de la animacion" : "el atacante termino"); }
 }
@@ -288,15 +288,15 @@ static void events_fx(const Ctx& c, uint32_t target) {
         static int slogs = 0;
         if (fl && (moving != was[slot] || fresh) && slogs < 40) { slogs++; printf("fx: luchador %d en animacion de vuelo %d, avance %.3f de %.3f (%.3f): %s\n", slot, id0, step, dist, dist > 0 ? step / dist : 0.0f, moving ? "blur" : "quieto, sin blur"); }
         was[slot] = fl && moving;
-        int m = (int)psp_fx_ev[4];
+        int m = (int)psp_fx_ev_g[4];
         m = d ? m | 1 << slot : m & ~(1 << slot);
-        psp_fx_ev[4] = (float)m;
+        psp_fx_ev_g[4] = (float)m;
     }
     // the rush victim's animations (skill_003/004/005_enemy_1..5 and _assault): the only ones whose VFX4/VFX5 drive the rush blur
     int e = id0 - rumble_shift;
     bool enemy = (e >= 289 && e <= 294) || (e >= 323 && e <= 328) || (e >= 357 && e <= 362);
-    if (enemy && fresh && (int)psp_fx_ev[0] != slot + 1) {   // the rush starts with the victim's animation, VFX4 or not
-        psp_fx_ev[0] = (float)(slot + 1); psp_fx_ev[1] += 1.0f;
+    if (enemy && fresh && (int)psp_fx_ev_g[0] != slot + 1) {   // the rush starts with the victim's animation, VFX4 or not
+        psp_fx_ev_g[0] = (float)(slot + 1); psp_fx_ev_g[1] += 1.0f;
         if (logs < 40) { logs++; printf("fx: acometida contra el luchador %d (animacion %d): blur de acometida\n", slot, id0); }
     }
     float cur, prev; uint32_t u;
@@ -312,13 +312,13 @@ static void events_fx(const Ctx& c, uint32_t target) {
         int fr = psp_l16(ev + 8);
         if (fr <= s2 || fr > s4) continue;
         uint64_t f = (uint64_t)psp_l32(ev) | ((uint64_t)psp_l32(ev + 4) << 32);
-        if ((f >> 12 & 1) && enemy) { psp_fx_ev[0] = (float)(slot + 1); psp_fx_ev[1] += 1.0f; if (logs < 40) { logs++; printf("fx: VFX4 en el luchador %d, animacion %d cuadro %d: blur de acometida\n", slot, id0, fr); } }
-        if ((f >> 13 & 1) && enemy) { psp_fx_ev[0] = 0; if (logs < 40) { logs++; printf("fx: VFX5 en el luchador %d, animacion %d cuadro %d: fin del blur\n", slot, id0, fr); } }
+        if ((f >> 12 & 1) && enemy) { psp_fx_ev_g[0] = (float)(slot + 1); psp_fx_ev_g[1] += 1.0f; if (logs < 40) { logs++; printf("fx: VFX4 en el luchador %d, animacion %d cuadro %d: blur de acometida\n", slot, id0, fr); } }
+        if ((f >> 13 & 1) && enemy) { psp_fx_ev_g[0] = 0; if (logs < 40) { logs++; printf("fx: VFX5 en el luchador %d, animacion %d cuadro %d: fin del blur\n", slot, id0, fr); } }
         if (f >> 46 & 1) shake = 0.8f;
         if ((f >> 1 & 1) && !thr) hit = std::max(hit, 0.5f);   // combo hit
         if ((f >> 33 & 1) && !thr) hit = 1.0f;                  // rush hit
     }
-    if (shake > 0) { psp_fx_ev[6] += 1.0f; psp_fx_ev[7] = shake; }
+    if (shake > 0) { psp_fx_ev_g[6] += 1.0f; psp_fx_ev_g[7] = shake; }
     // a hit counts when both happen within 0.4 s, in any order: a hit event in the animation of a human fighter and a life
     // loss of a fighter of the other team (ki blasts, throws and the CPU partner's hits do not count)
     struct Drop { uint64_t t = 0; int vs = -1, team = -1, dmg = 0, was = 0, life = 0; };
@@ -335,7 +335,7 @@ static void events_fx(const Ctx& c, uint32_t target) {
     auto team_of = [&](int es, bool* human) { for (int j = 0; j < nc; j++) { uint32_t a = base + 0x1A90u * j; if ((int)psp_l32(a + 0x2C) == es) { if (human) *human = psp_l32(a + 0x1690) == 0; return (int)psp_l32(a + 4); } } return -1; };
     auto fire = [&](int att, const Drop& d, float k0) {
         float k = k0 >= 1.0f ? 1.0f : std::min(std::max(d.dmg / 900.0f, 0.5f), 1.0f);
-        psp_fx_ev[2] += 1.0f; psp_fx_ev[3] = k; psp_fx_ev[5] = (float)(d.vs + 1);
+        psp_fx_ev_g[2] += 1.0f; psp_fx_ev_g[3] = k; psp_fx_ev_g[5] = (float)(d.vs + 1);
         bool rb = false;
         if (k0 < 1.0f) for (int r = 0; r < rumble_n; r++) if (rumble_table[r].bit == 1) {   // rush hits keep their own rumble (bit 33)
             float p = rumble_table[r].pct / 100.0f;

@@ -1,0 +1,94 @@
+--- a/runtime/gpu/gpu_gl.h
++++ b/runtime/gpu/gpu_gl.h
+@@ -3324,6 +3324,16 @@
+     return q(x) | q(y) << 8 | q(z) << 16;
+ }
+ struct ToonGrp { double s[3], c[6]; int n; float cx, cy, cz, k; };
++// the same fit for the fighters transformed on the CPU (also outside the cel normals, see ol_fit_gv)
++static void ol_fit_cpu() {
++    double n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
++    for (const Job& t : queue) {
++        if (!t.fig || t.cls) continue;
++        for (int k = 0; k < 3; k++) { float vz = t.v[k].vp[2]; if (std::fabs(vz) < 1e-4f) continue; double x = 1.0 / vz, y = t.v[k].z; n++; sx += x; sy += y; sxx += x * x; sxy += x * y; }
++    }
++    double dn = n * sxx - sx * sx;
++    if (n > 30 && std::fabs(dn) > 1e-12 * n * n) { ol_B = (float)((n * sxy - sx * sy) / dn); ol_A = (float)((sy - ol_B * sx) / n); ol_fit = true; }
++}
+ static void toon_normals() {
+     static int fnv = -1, fnn = 0;
+     static float b3fx = 0.6f;
+@@ -3383,7 +3393,7 @@
+             }
+         }
+     }
+-    if (!any) return;
++    if (!any) { ol_fit_cpu(); return; }
+     int its = std::min((int)std::ceil(TOON_SMOOTH - 1e-3f), 4);
+     float frac = TOON_SMOOTH - (float)(its - 1);
+     if (its > 0) {   // neighbour smoothing over the vertex identity graph: rounder terminator on low-poly parts
+@@ -3486,15 +3496,7 @@
+         vR = 0.6f * std::fabs(vL[2]) + 1e-3f; vE = (float)std::min(1.0, vw * 8.0) * TOON_VFX;
+     }
+     if (b3 && b3fx > 0 && vE > 0.05f) { static int n = 0; static uint32_t lf = 0; if (n < 8 && toon_fno - lf > 120) { n++; lf = toon_fno; printf("cel: luz de VFX en Cel BT3, color (%.2f %.2f %.2f), energia %.2f, fuerza %.2f\n", vC[0], vC[1], vC[2], vE, b3fx); } }
+-    {   // GE depth vs view depth of the fighters (z = A + B / vz): linear depth for the absolute outline
+-        double n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+-        for (const Job& t : queue) {
+-            if (!t.fig || t.cls) continue;
+-            for (int k = 0; k < 3; k++) { float vz = t.v[k].vp[2]; if (std::fabs(vz) < 1e-4f) continue; double x = 1.0 / vz, y = t.v[k].z; n++; sx += x; sy += y; sxx += x * x; sxy += x * y; }
+-        }
+-        double dn = n * sxx - sx * sx;
+-        if (n > 30 && std::fabs(dn) > 1e-12 * n * n) { ol_B = (float)((n * sxy - sx * sy) / dn); ol_A = (float)((sy - ol_B * sx) / n); ol_fit = true; }
+-    }
++    ol_fit_cpu();
+     for (size_t i = 0; i < queue.size(); i++) {
+         const Job& t = queue[i];
+         if (!t.toon || t.cls) continue;
+@@ -3567,10 +3569,26 @@
+     }
+ };
+ struct TnH32 { size_t operator()(uint32_t a) const { return (size_t)(a * 2654435761u); } };
++// GE depth vs view depth of the fighters drawn by the GPU vertex path (z = A + B / vz), for the absolute outline. Kept out
++// of the cel normals: with cel shading off (the default) no fighter is marked toon, toon_normals_gv returned before this,
++// ol_fit stayed false and the outline pass, which stands in for the game's own outline, never ran: no outline at all
++static void ol_fit_gv() {
++    double n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
++    for (const Job& t : queue) {
++        if (t.cls != 2 || !t.fig) continue;
++        for (int v = t.x0; v < t.x0 + t.x1; v++) {
++            const VtxGL& g = gv_vtx[v]; float vz = g.pz;
++            if (std::fabs(vz) < 1e-4f || !(g.w > 1e-4f)) continue;
++            double x = 1.0 / vz, y = (g.z / g.w + 1.0) * 0.5 * 65535.0; n++; sx += x; sy += y; sxx += x * x; sxy += x * y;
++        }
++    }
++    double dn = n * sxx - sx * sx;
++    if (n > 30 && std::fabs(dn) > 1e-12 * n * n) { ol_B = (float)((n * sxy - sx * sy) / dn); ol_A = (float)((sy - ol_B * sx) / n); ol_fit = true; }
++}
+ static void toon_normals_gv() {
+     bool any = false;
+     for (const Job& t : queue) if (t.cls == 2 && t.toon) { any = true; break; }
+-    if (!any) return;
++    if (!any) { ol_fit_gv(); return; }
+     static int fnv = -1, fnn = 0;
+     static float b3fx = 0.6f;
+     if ((fnn++ & 63) == 0) { const char* e = getenv("TTT_CEL_BT3NRM"); fnv = !(e && *e == '0'); b3fx = toon_env("TTT_CEL_BT3FX", 1) > 0.5f ? toon_env("TTT_CEL_BT3FXK", 0.6f) : 0.0f; }
+@@ -3719,19 +3737,7 @@
+         for (int j = 0; j < 3; j++) { vL[j] = (float)(vfx_prev.p[j] / vw); vC[j] = (float)(vfx_prev.c[j] / vw); }
+         vR = 0.6f * std::fabs(vL[2]) + 1e-3f; vE = (float)std::min(1.0, vw * 8.0) * TOON_VFX;
+     }
+-    {
+-        double n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+-        for (const Job& t : queue) {
+-            if (t.cls != 2 || !t.fig) continue;
+-            for (int v = t.x0; v < t.x0 + t.x1; v++) {
+-                const VtxGL& g = gv_vtx[v]; float vz = g.pz;
+-                if (std::fabs(vz) < 1e-4f || !(g.w > 1e-4f)) continue;
+-                double x = 1.0 / vz, y = (g.z / g.w + 1.0) * 0.5 * 65535.0; n++; sx += x; sy += y; sxx += x * x; sxy += x * y;
+-            }
+-        }
+-        double dn = n * sxx - sx * sx;
+-        if (n > 30 && std::fabs(dn) > 1e-12 * n * n) { ol_B = (float)((n * sxy - sx * sy) / dn); ol_A = (float)((sy - ol_B * sx) / n); ol_fit = true; }
+-    }
++    ol_fit_gv();
+     for (const Job& t : queue) {
+         if (t.cls != 2 || !t.toon) continue;
+         const ToonGrp* g = nullptr;

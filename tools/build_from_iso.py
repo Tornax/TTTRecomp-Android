@@ -85,7 +85,7 @@ def stage(root):
     os.makedirs(os.path.join(root, 'generated', 'src'), exist_ok=True)
 
 
-def read_iso(iso, root):
+def read_iso(iso, root, eboot_path=None):
     sys.path.insert(0, os.path.join(root, 'tools'))
     import extract_assets as ea
     f = open(iso, 'rb')
@@ -102,11 +102,25 @@ def read_iso(iso, root):
     disc = sfo_id(get('PSP_GAME/PARAM.SFO') or b'')
     if disc != DISC_ID:
         fail('iso_juego', 'la ISO es %s y el port necesita %s (Dragon Ball Z: Tenkaichi Tag Team, EE. UU.)' % (disc or 'desconocida', DISC_ID))
-    eboot = get('PSP_GAME/SYSDIR/EBOOT.OLD')
-    if eboot is None or eboot[:4] != b'\x7fELF':
-        eboot = get('PSP_GAME/SYSDIR/EBOOT.BIN')
+    if eboot_path:
+        eboot = open(eboot_path, 'rb').read()
+        if eboot[:4] != b'\x7fELF':
+            fail('iso_eboot', '%s no es un ELF descifrado (empieza por %r)' % (eboot_path, eboot[:4]))
+        # PPSSPP dumps keep the encrypted file's length: the ELF ends after its section header table
+        shoff, = struct.unpack_from('<I', eboot, 0x20)
+        shentsize, shnum = struct.unpack_from('<HH', eboot, 0x2E)
+        end = shoff + shentsize * shnum
+        if shnum and end < len(eboot):
+            say('iso: EBOOT externo recortado a %d bytes (%d de relleno del volcado)' % (end, len(eboot) - end))
+            eboot = eboot[:end]
+    else:
+        eboot = get('PSP_GAME/SYSDIR/EBOOT.OLD')
+        if eboot is None or eboot[:4] != b'\x7fELF':
+            eboot = get('PSP_GAME/SYSDIR/EBOOT.BIN')
+        if eboot is not None and eboot[:4] == b'~PSP':
+            fail('iso_eboot', 'el EBOOT de la ISO esta cifrado (~PSP): vuelcalo descifrado con PPSSPP y pasalo con --eboot')
     if eboot is None or eboot[:4] != b'\x7fELF' or not hashlib.sha1(eboot).hexdigest().startswith(EBOOT_SHA):
-        fail('iso_eboot', 'el EBOOT de la ISO no es el original reconocido (version 1.00)')
+        fail('iso_eboot', 'el EBOOT no es el original reconocido (version 1.00, sha1 %s)' % (hashlib.sha1(eboot).hexdigest() if eboot else '-'))
     pk = files.get('PSP_GAME/USRDIR/PACKFILE.BIN')
     if not pk:
         fail('iso_packfile', 'la ISO no tiene PSP_GAME/USRDIR/PACKFILE.BIN')
@@ -164,6 +178,7 @@ def main():
     ap.add_argument('--force', action='store_true')
     ap.add_argument('--no-unlock', action='store_true')
     ap.add_argument('--resume', action='store_true')
+    ap.add_argument('--eboot', help='EBOOT descifrado (ELF) a usar en lugar del de la ISO, p. ej. el volcado de PPSSPP')
     a = ap.parse_args()
     root, iso = os.path.abspath(a.root), os.path.abspath(a.iso)
     last = STEPS.index(a.until) + 1
@@ -231,7 +246,9 @@ def main():
         aver = int(open(ok_mark).read().strip() or 1)
     except Exception:
         aver = 1 if os.path.isfile(os.path.join(root, 'assets', 'shared.txt')) else 0   # finished before the marker existed: shared.txt is the last step's
-    dev = not os.path.isdir(os.path.join(root, 'toolchain'))   # his own work folder: assets are his, never redone here
+    # his own work folder (Windows without the bundled toolchain): assets are his, never redone here; on Linux / Termux
+    # there is never a toolchain folder, so that test would keep half-made assets forever
+    dev = os.name == 'nt' and not os.path.isdir(os.path.join(root, 'toolchain'))
     if os.path.isdir(packfile) and (dev or aver >= ASSETS_VERSION):
         if aver and st.get('assets') != ha:
             say('assets: parches de assets nuevos, se aplican sin reextraer')
@@ -283,7 +300,7 @@ def clean_backups(root):
 
 def game_and_patches(a, root, iso, py, last):
     step(1, 'iso')
-    eboot, ovl = read_iso(iso, root)
+    eboot, ovl = read_iso(iso, root, a.eboot)
     if last == 1:
         return
     step(2, 'juego')
@@ -328,6 +345,25 @@ def build(a, root):
             done[0] += 1
             say('@avance %d %d' % (min(done[0], total), total))
     make = shutil.which('make') or shutil.which('mingw32-make') or fail('compilar', 'no encuentro make ni mingw32-make')
+    if os.name != 'nt':
+        # Linux / Termux / Android: SDL2 platform layer (window, GL, input, audio)
+        def pc(flag):
+            try:
+                return subprocess.check_output(['pkg-config', flag, 'sdl2'], text=True).strip()
+            except Exception:
+                fail('compilar', 'no encuentro SDL2 (pkg-config sdl2); en Termux: pkg install x11-repo && pkg install sdl2')
+        flags = CXXFLAGS + ' -DTTT_SDL=1 ' + pc('--cflags')
+        libs = pc('--libs') + ' -lpthread'
+        # Android's bionic (Termux) has no backtrace(): it comes from libandroid-execinfo
+        prefix = os.environ.get('PREFIX', '')
+        if prefix and os.path.exists(os.path.join(prefix, 'lib', 'libandroid-execinfo.so')):
+            libs += ' -landroid-execinfo'
+        # Android (Termux): native thread_local instead of the emulated one (a function call per access); Android 10+
+        if 'android' in subprocess.run(['clang', '-dumpmachine'], capture_output=True, text=True).stdout:
+            flags += ' -fno-emulated-tls'
+        run([make, '-C', src, 'tttrecomp', 'CXXFLAGS=' + flags, 'RTFLAGS=' + flags, 'LIBS=' + libs, '-j%d' % a.jobs], root, 'compilar', count)
+        say('@avance %d %d' % (total, total))
+        return
     run([make, '-C', src, 'tttrecomp', 'CXXFLAGS=' + CXXFLAGS, '-j%d' % a.jobs], root, 'compilar', count)
     res = []
     if os.path.isfile(os.path.join(root, 'games', 'ttt', 'icons', 'tttrecomp.ico')):

@@ -55,7 +55,8 @@ def iso_entry(iso, sd, sector, size):
         if not key:
             raise SystemExit('PACKFILE.BIN not found in the ISO')
         f.seek((files[key][0] + sd + sector) * SECTOR)
-        return f.read(size)
+        import extract_assets as ea
+        return ea.desenvolver_gzip(f.read(size))
 
 
 def delta(target, sources):
@@ -345,6 +346,9 @@ def apply(write, iso=None, force=False):
                     print('%s: original not readable from the ISO (%s)' % (path, ex))
         o = originals[path]
         return o[num - 1] if o and num <= len(o) else None
+    # port skip list (android/asset_patch_skip.txt, 'pak#entry' per line): entries kept as the ISO has them
+    skip_path = os.path.join(BASE, 'android', 'asset_patch_skip.txt')
+    skip = set(l.split('#', 2)[0] + '#' + l.split('#', 2)[1] for l in (x.strip() for x in open(skip_path, encoding='utf-8')) if l and not l.startswith('#') and l.count('#') >= 1) if os.path.isfile(skip_path) else set()
     for pf in patches:
         name = os.path.basename(pf)[:-4]
         for pak in parse(pf):
@@ -358,6 +362,9 @@ def apply(write, iso=None, force=False):
             files = entry_files(folder)
             for e in pak['entries']:
                 label = '%s: %s entry %d' % (name, pak['path'], e['num'])
+                if '%s#%d' % (pak['path'], e['num']) in skip:
+                    print('%s: kept as the ISO has it (android/asset_patch_skip.txt)' % label)
+                    continue
                 srcs, ok = {}, True
                 for num, h in e['need'].items():
                     p = files.get(num)

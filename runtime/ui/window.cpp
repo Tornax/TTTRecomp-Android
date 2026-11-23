@@ -1190,6 +1190,9 @@ void psp_window_texture(unsigned t, int tw, int th, int uw, int uh, void* valla)
 }
 
 void psp_window_texture_dual(unsigned t) { tex_dual = (GLuint)t; }
+void* psp_window_present_begin() { return nullptr; }
+void psp_window_present_end() {}
+bool psp_window_async_ok() { return false; }   // the Win32 window reads tex_ext without the SDL window's mailbox
 
 // short message for the player (network refusals); shown by the window between frames
 static std::mutex notice_mtx;
@@ -1238,12 +1241,21 @@ bool psp_window_rate_requested() { bool p = ritmo_pedido; ritmo_pedido = false; 
 bool psp_window_pos_requested() { bool p = pos_pedida; pos_pedida = false; return p; }
 
 void psp_window_sleep(int ms) { if (ms > 0) Sleep(ms); }
+void psp_window_sleep_wake(int ms) { psp_window_sleep(ms); }
+bool psp_window_frame_pending() { return false; }   // frames are signalled on the game thread here
+void psp_window_frame_ready_lag(int64_t) { psp_window_frame_ready(); }
+int64_t psp_steady_ns() { return (int64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 unsigned psp_window_ms() { return (unsigned)GetTickCount(); }
 
 double psp_window_clock() {
     return (pause_n > 0 ? pause_t0 : raw_clock()) - pause_total;
 }
+
+#elif defined(TTT_SDL) && TTT_SDL
+
+void psp_request_stop();
+#include "ui/window_sdl.inc"
 
 #else
 
@@ -1256,6 +1268,9 @@ bool psp_window_hook_due() { return false; }
 void psp_window_texture(unsigned, int, int, int, int, void*) {}
 void psp_window_texture_dual(unsigned) {}
 void psp_window_texture_mid(unsigned, int) {}
+void* psp_window_present_begin() { return nullptr; }
+void psp_window_present_end() {}
+bool psp_window_async_ok() { return false; }
 void psp_window_mid_stats(int* n, double* avg, double* mx) { *n = 0; *avg = *mx = 0; }
 double psp_window_mid_due() { return 0.0; }
 void psp_window_mid_paint() {}
@@ -1289,6 +1304,10 @@ bool psp_window_clock_requested() { return false; }
 bool psp_window_rate_requested() { return false; }
 bool psp_window_pos_requested() { return false; }
 void psp_window_sleep(int ms) { (void)ms; }
+void psp_window_sleep_wake(int ms) { (void)ms; }
+bool psp_window_frame_pending() { return false; }
+void psp_window_frame_ready_lag(int64_t) {}
+int64_t psp_steady_ns() { return (int64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 unsigned psp_window_ms() { return 0; }
 double psp_window_clock() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();

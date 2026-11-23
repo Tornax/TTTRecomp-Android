@@ -2,6 +2,13 @@
 #include "psp.h"
 #include <cmath>
 #include <cstdio>
+// No fused multiply-add: clang on ARM64 (and x86 with FMA) would turn s*t + acc into one rounding instead of two, so
+// dot products, cross products and matrices differed in the last bit from the PC build (no FMA in baseline x86-64), and a
+// sign near zero (which side, which direction) could flip. Applies to the rest of every file that includes this header
+// (GCC on baseline x86-64 has no FMA to fuse into; with -mfma it would need -ffp-contract=off on the command line)
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
 #define VFX_AI inline __attribute__((always_inline))
 void psp_vfpu(Ctx& c, uint32_t pc, uint32_t w);
 inline int psp_vfx_on = 1;

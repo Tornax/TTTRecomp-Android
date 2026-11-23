@@ -9,7 +9,7 @@
 #define TTT_PERF 1
 #endif
 
-enum { PZ_GEN, PZ_RES, PZ_HLE, PZ_GE, PZ_RAST, PZ_TEX, PZ_PRES, PZ_SCHED, PZ_WAIT, PZ_SWAP, PZ_N };
+enum { PZ_GEN, PZ_RES, PZ_HLE, PZ_GE, PZ_RAST, PZ_TEX, PZ_PRES, PZ_SCHED, PZ_WAIT, PZ_SWAP, PZ_GEW, PZ_N };
 enum { PC_JALR, PC_IMPORT, PC_HLE, PC_CMD, PC_PRIM, PC_PIX, PC_ZFAIL, PC_PIXA, PC_PIXNZ, PC_PIXST, PC_FLUSH, PC_VDEST, PC_VPAL, PC_VTEX, PC_VVRAM, PC_VBLANK, PC_SWITCH, PC_TEXSUB, PC_TEXPX, PC_HOOK, PC_TRIOUT, PC_TRICULL, PC_N };
 
 #if TTT_PERF
@@ -18,9 +18,20 @@ enum { PC_JALR, PC_IMPORT, PC_HLE, PC_CMD, PC_PRIM, PC_PIX, PC_ZFAIL, PC_PIXA, P
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
+#include <time.h>
+#include <pthread.h>
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
 #include <x86intrin.h>
 static inline uint64_t perf_clock() { return __rdtsc(); }
+#elif defined(__aarch64__)
+// ARM64: the architected timer, one instruction (std::chrono went through clock_gettime and took 10-14% of the
+// emulation thread on Android, called for every GE command and primitive). Scaled to nanoseconds like the fallback
+static inline uint64_t perf_clock() {
+    static const uint64_t mul = [] { uint64_t f; asm volatile("mrs %0, cntfrq_el0" : "=r"(f)); return f ? (uint64_t)((1000000000ull << 24) / f) : (1ull << 24); }();
+    uint64_t v;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return (uint64_t)(((unsigned __int128)v * mul) >> 24);
+}
 #else
 static inline uint64_t perf_clock() {
     return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -32,7 +43,26 @@ inline uint64_t perf_cycles[PZ_N];
 inline uint64_t perf_count[PC_N];
 inline uint64_t perf_last = 0;
 inline int perf_zone = PZ_GEN;
+// the GE thread (gpu/ge_thread.h) keeps its own zones: the game thread's sum stays its wall time
+inline uint64_t perf_ge_cycles[PZ_N];
+inline uint64_t perf_ge_last = 0;
+inline int perf_ge_zone = PZ_WAIT;
+inline bool perf_ge_set = false;   // no thread_local: the Termux objects go into the APK's shared library, whose TLS model they lack
+inline pthread_t perf_ge_tid;
+static inline bool perf_on_ge() { return perf_ge_set && pthread_equal(pthread_self(), perf_ge_tid); }
+// the GL thread (phase 2, gpu/gpu_gl.h) likewise
+inline uint64_t perf_gl_cycles[PZ_N];
+inline uint64_t perf_gl_last = 0;
+inline int perf_gl_zone = PZ_WAIT;
+inline bool perf_gl_set = false;
+inline pthread_t perf_gl_tid;
+static inline bool perf_on_gl() { return perf_gl_set && pthread_equal(pthread_self(), perf_gl_tid); }
+// the game thread, known from its first presented frame: zones from any other thread (window, workers) are ignored, they
+// used to land in the game thread's account and push its cycles per frame past the frame time
+inline bool perf_main_set = false;
+inline pthread_t perf_main_tid;
 inline uint64_t perf_frames = 0;
+inline uint64_t perf_swap_par = 0, perf_swap_par_n = 0;   // window swaps done while the game thread already went on (not in the zones)
 inline uint64_t perf_frames_base = 0;
 inline double perf_t0 = 0;
 inline int perf_period = 0;
@@ -49,6 +79,21 @@ inline uint64_t perf_cmd_prev, perf_prim_prev, perf_tex_prev, perf_hle_prev;
 
 static inline int perf_mark(int z) {
     uint64_t t = perf_clock();
+    if (perf_on_ge()) {
+        if (perf_ge_last) perf_ge_cycles[perf_ge_zone] += t - perf_ge_last;
+        perf_ge_last = t;
+        int g = perf_ge_zone;
+        perf_ge_zone = z;
+        return g;
+    }
+    if (perf_on_gl()) {
+        if (perf_gl_last) perf_gl_cycles[perf_gl_zone] += t - perf_gl_last;
+        perf_gl_last = t;
+        int g = perf_gl_zone;
+        perf_gl_zone = z;
+        return g;
+    }
+    if (perf_main_set && !pthread_equal(pthread_self(), perf_main_tid)) return z;
     if (perf_last) perf_cycles[perf_zone] += t - perf_last;
     perf_last = t;
     int v = perf_zone;
@@ -86,7 +131,7 @@ static inline double perf_seconds() {
 inline void (*perf_block_hook)(const char*) = nullptr;
 inline void perf_report(const char* label) {
     perf_mark(perf_zone);
-    static const char* NOM[PZ_N] = {"generado", "resolucion", "hle", "ge", "raster", "texturas", "presenta", "planif", "espera", "intercambio"};
+    static const char* NOM[PZ_N] = {"generado", "resolucion", "hle", "ge", "raster", "texturas", "presenta", "planif", "espera", "intercambio", "espera GE"};
     uint64_t tot = 0;
     for (int i = 0; i < PZ_N; i++) tot += perf_cycles[i];
     if (!tot) return;
@@ -101,6 +146,22 @@ inline void perf_report(const char* label) {
     for (int i = 0; i < PZ_N; i++)
         printf("perf %s:   %-11s %6.2f%%  %8.2f M/cuadro\n", label, NOM[i],
                100.0 * perf_cycles[i] / tot, perf_cycles[i] / 1e6 / nc);
+    {   // GE thread: its zones per frame (wait = idle, the margin it has left)
+        uint64_t gt = 0;
+        for (int i = 0; i < PZ_N; i++) gt += perf_ge_cycles[i];
+        if (gt) {
+            printf("perf %s: hilo GE (M/cuadro): ocupado %.2f (%.0f%%) | ge %.2f raster %.2f texturas %.2f presenta %.2f espera GL %.2f | libre %.2f\n", label,
+                   (gt - perf_ge_cycles[PZ_WAIT]) / 1e6 / nc, 100.0 * (gt - perf_ge_cycles[PZ_WAIT]) / gt, perf_ge_cycles[PZ_GE] / 1e6 / nc,
+                   perf_ge_cycles[PZ_RAST] / 1e6 / nc, perf_ge_cycles[PZ_TEX] / 1e6 / nc, perf_ge_cycles[PZ_PRES] / 1e6 / nc, perf_ge_cycles[PZ_GEW] / 1e6 / nc, perf_ge_cycles[PZ_WAIT] / 1e6 / nc);
+        }
+        uint64_t lt = 0;
+        for (int i = 0; i < PZ_N; i++) lt += perf_gl_cycles[i];
+        if (lt) {
+            printf("perf %s: hilo GL (M/cuadro): ocupado %.2f (%.0f%%) | vaciado %.2f texturas %.2f presenta %.2f | libre %.2f\n", label,
+                   (lt - perf_gl_cycles[PZ_WAIT]) / 1e6 / nc, 100.0 * (lt - perf_gl_cycles[PZ_WAIT]) / lt, perf_gl_cycles[PZ_RAST] / 1e6 / nc,
+                   perf_gl_cycles[PZ_TEX] / 1e6 / nc, perf_gl_cycles[PZ_PRES] / 1e6 / nc, perf_gl_cycles[PZ_WAIT] / 1e6 / nc);
+        }
+    }
     printf("perf %s: por cuadro jalr %.0f (import %.0f) hle %.0f cmd %.0f prim %.0f pix %.0f zfalla %.0f cambios %.0f\n",
            label, (double)perf_count[PC_JALR] / nc, (double)perf_count[PC_IMPORT] / nc,
            (double)perf_count[PC_HLE] / nc, (double)perf_count[PC_CMD] / nc,
@@ -118,6 +179,7 @@ inline void perf_report(const char* label) {
            perf_count[PC_FLUSH] ? (double)perf_count[PC_PIX] / (double)perf_count[PC_FLUSH] : 0.0,
            (double)perf_count[PC_VDEST] / nc, (double)perf_count[PC_VPAL] / nc,
            (double)perf_count[PC_VTEX] / nc, (double)perf_count[PC_VVRAM] / nc);
+    if (perf_swap_par_n) { printf("perf %s: intercambio en paralelo con el juego %.2f ms de media (%llu)\n", label, perf_swap_par / 1e6 / perf_swap_par_n, (unsigned long long)perf_swap_par_n); perf_swap_par = perf_swap_par_n = 0; }
     printf("perf %s: %.2f esperas de vblank por cuadro presentado\n", label,
            (double)perf_count[PC_VBLANK] / nc);
     printf("perf %s: por cuadro triangulos 3D descartados: %.0f por plano cercano, %.0f por cara trasera\n", label,
@@ -140,6 +202,35 @@ inline void perf_report(const char* label) {
                label, (unsigned long long)p.frame, p.ms, NOM[a], 100.0 * p.z[a] / t, NOM[b], 100.0 * p.z[b] / t,
                (unsigned long long)p.cmd, (unsigned long long)p.prim, (unsigned long long)p.tex, (unsigned long long)p.hle);
     }
+#if defined(__linux__)
+    {   // clocks and temperature (Android/Qualcomm sysfs; lines missing elsewhere): tells a slower period from thermal throttling
+        auto rd = [](const char* f) -> long long { FILE* h = fopen(f, "r"); if (!h) return -1; long long v = -1; if (fscanf(h, "%lld", &v) != 1) v = -1; fclose(h); return v; };
+        long long gc = rd("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq"), gm = rd("/sys/class/kgsl/kgsl-3d0/devfreq/max_freq"), gt = rd("/sys/class/kgsl/kgsl-3d0/temp");
+        long long c7 = rd("/sys/devices/system/cpu/cpu7/cpufreq/scaling_cur_freq"), c7m = rd("/sys/devices/system/cpu/cpu7/cpufreq/scaling_max_freq");
+        long long c0 = rd("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"), c0m = rd("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq");
+        if (gc > 0 || c7 > 0)
+            printf("perf %s: relojes GPU %lld/%lld MHz %.1f C | CPU grande %lld/%lld MHz | CPU 0 %lld/%lld MHz\n", label,
+                   gc / 1000000, gm / 1000000, gt / 1000.0, c7 / 1000, c7m / 1000, c0 / 1000, c0m / 1000);
+        // GPU work in cycles (busy microseconds at each clock level x its MHz): unlike ms it does not change when the clock is capped
+        static long long gs_prev[32]; static int gs_mhz[32], gs_n = -1; static double gs_t = 0;
+        if (gs_n < 0) { gs_n = 0; FILE* h = fopen("/sys/class/kgsl/kgsl-3d0/freq_table_mhz", "r"); if (h) { while (gs_n < 32 && fscanf(h, "%d", &gs_mhz[gs_n]) == 1) gs_n++; fclose(h); } }
+        if (gs_n > 0) {
+            long long cur[32]; int k = 0; FILE* h = fopen("/sys/class/kgsl/kgsl-3d0/gpu_clock_stats", "r");
+            if (h) { while (k < gs_n && fscanf(h, "%lld", &cur[k]) == 1) k++; fclose(h); }
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); double t = ts.tv_sec + ts.tv_nsec / 1e9;
+            if (k == gs_n) {
+                if (gs_t > 0 && t > gs_t) {
+                    double cyc = 0, busy = 0;
+                    for (int i = 0; i < k; i++) { double d = (double)(cur[i] - gs_prev[i]); busy += d; cyc += d * gs_mhz[i]; }
+                    printf("perf %s: GPU ocupada %.0f%% del tiempo, %.1f M ciclos por cuadro (%.1f ms a %d MHz)\n", label, 100.0 * busy / 1e6 / (t - gs_t),
+                           cyc / 1e6 / nc, cyc / nc / gs_mhz[0] / 1000.0, gs_mhz[0]);
+                }
+                for (int i = 0; i < k; i++) gs_prev[i] = cur[i];
+                gs_t = t;
+            }
+        }
+    }
+#endif
     if (perf_block_hook) perf_block_hook(label);
     fflush(stdout);
 }
@@ -150,6 +241,8 @@ inline void perf_reset() {
     for (int i = 0; i < PZ_N; i++) perf_z_prev[i] = 0;
     perf_cmd_prev = perf_prim_prev = perf_tex_prev = perf_hle_prev = 0;
     for (int i = 0; i < PZ_N; i++) perf_cycles[i] = 0;
+    for (int i = 0; i < PZ_N; i++) perf_ge_cycles[i] = 0;
+    for (int i = 0; i < PZ_N; i++) perf_gl_cycles[i] = 0;
     for (int i = 0; i < PC_N; i++) perf_count[i] = 0;
     perf_frames_base = perf_frames;
     perf_t0 = perf_seconds();
@@ -173,7 +266,7 @@ inline void perf_note_peak() {
             if (perf_pico_lines < 30) perf_pico_lines++; else perf_pico_big++;
             uint64_t tot = 0; for (int k = 0; k < PZ_N; k++) tot += p.z[k];
             double mpc = tot ? p.ms / (double)tot : 0;
-            static const char* NZ[PZ_N] = {"generado", "resolucion", "hle", "ge", "raster", "texturas", "presenta", "planif", "espera", "intercambio"};
+            static const char* NZ[PZ_N] = {"generado", "resolucion", "hle", "ge", "raster", "texturas", "presenta", "planif", "espera", "intercambio", "espera GE"};
             printf("pico: cuadro %llu %.1f ms | zonas:", (unsigned long long)p.frame, p.ms);
             for (int k = 0; k < PZ_N; k++) if (p.z[k] * mpc >= 0.5) printf(" %s %.1f", NZ[k], p.z[k] * mpc);
             printf(" | partes:");
@@ -200,6 +293,7 @@ inline void perf_note_peak() {
 }
 
 inline void perf_frame() {
+    if (!perf_main_set) { perf_main_tid = pthread_self(); perf_main_set = true; }
     perf_frames++;
     if (!perf_every) { const char* e = getenv("TTT_PERF_N"); perf_every = e ? (uint64_t)atoll(e) : 300; }
     if (!perf_t0) { perf_reset(); return; }

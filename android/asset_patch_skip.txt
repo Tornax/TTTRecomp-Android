@@ -1,0 +1,8 @@
+# Entries of games/ttt/asset_patches that tools/asset_patches.py --apply leaves as the ISO has them (one 'pak#entry' per line,
+# entry numbered from 1 as in the patch files). Lines starting with # are comments.
+#
+# Target ring (131_target.ags): the hud_bt3 patch adds a track to the lock-on animation so the yellow ring only flashes when
+# a target is taken (BT3 style); it is applied whatever the HUD, so with the classic HUD the ring vanishes during the
+# battle (PPSSPP and the original game keep it). Found 2026-11-20, see android/NOTAS.md.
+Battle_UI/battle_ui_en.pak#131
+Battle_UI/battle_ui_es.pak#131

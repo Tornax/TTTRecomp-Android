@@ -1,11 +1,16 @@
 #pragma once
 // Input: actions per context (menus, battle, story) bound to controller and keyboard/mouse, translated to the PSP pad.
 // Included from ui/window.cpp.
-#define DIRECTINPUT_VERSION 0x0800
 #include <algorithm>
+#include <cwchar>
+#ifdef _WIN32
+#define DIRECTINPUT_VERSION 0x0800
 #include <initguid.h>
 #include <dinput.h>
-#include <cwchar>
+#else
+#include <vector>
+#include "input/sdl_compat.h"   // SDL builds: the Win32 names below served from SDL (devices_sdl.inc)
+#endif
 #include "patches/all.h"
 
 int psp_input_context();
@@ -237,9 +242,12 @@ static int inst_id = -1;
 static volatile bool pad_live = false;
 static volatile int pad_src = 0;              // 1 XInput, 2 DirectInput
 static int pad_family = 1;                    // 1 Xbox, 2 PlayStation, 3 generic
-static int input_mode = 0;                    // last device used: 0 keyboard and mouse, 1 controller
+static int input_mode = 0;                    // last device used: 0 keyboard and mouse, 1 controller, 2 touch screen (SDL)
 static volatile LONG pad_press_n = 0;         // controller presses, for the cursor hide
 
+#ifndef _WIN32
+#include "input/devices_sdl.inc"
+#else
 static int inst_claim() {
     if (inst_id >= 0) return inst_id;
     for (int i = 0; i < 4 && inst_id < 0; i++) {
@@ -450,18 +458,23 @@ static bool di_read() {
     if (FAILED(h)) { di_close(); return false; }
     return true;
 }
+#endif
 
 // mouse: the wheel arrives by message and is held 90 ms so the game sees it
 static unsigned wheel_until[2] = {0, 0};
 static volatile LONG wheel_acc = 0;
 static void input_wheel(int delta) { wheel_until[delta > 0 ? 0 : 1] = GetTickCount() + 90; InterlockedAdd(&wheel_acc, delta > 0 ? 1 : -1); }
 
+#ifndef _WIN32
+static bool cursor_in(HWND) { return in_cursor_ok.load(std::memory_order_relaxed); }
+#else
 static bool cursor_in(HWND h) {
     POINT p;
     RECT r;
     if (!GetCursorPos(&p) || !ScreenToClient(h, &p) || !GetClientRect(h, &r)) return false;
     return p.x >= r.left && p.y >= r.top && p.x < r.right && p.y < r.bottom;
 }
+#endif
 
 static float deadzone(float v) {
     const float dz = 0.25f;
@@ -476,6 +489,24 @@ static void pad_axes(float lx, float ly, float rx, float ry) {
     padv[P_LSU] = deadzone(ly); padv[P_LSD] = deadzone(-ly); padv[P_LSL] = deadzone(-lx); padv[P_LSR] = deadzone(lx);
     padv[P_RSU] = deadzone(ry); padv[P_RSD] = deadzone(-ry); padv[P_RSL] = deadzone(-rx); padv[P_RSR] = deadzone(rx);
 }
+
+#ifndef _WIN32
+// slot s of the SDL copy into padv (under input_cs)
+static void pad_from_sdl(int s) {
+    memcpy(padv, sdl_pv[s], sizeof(sdl_pv[s]));
+    pad_axes(sdl_axes[s][0], sdl_axes[s][1], sdl_axes[s][2], sdl_axes[s][3]);
+}
+// the first connected controller (with focus, or always with the pad_background patch)
+static void pad_update(bool focused) {
+    memset(padv_main, 0, sizeof(padv_main));
+    int k = -1;
+    if (focused || patch_pad_background.val)
+        for (int s = 0; s < 4 && k < 0; s++) if (xi_present >> s & 1) k = s;
+    if (k >= 0) { pad_from_sdl(k); pad_family = sdl_fam[k]; }
+    pad_src = k >= 0 ? 1 : 0;
+    pad_live = k >= 0;
+}
+#else
 
 static void pad_from_xi(const XiState& s) {
     static const int map[16] = {P_DUP, P_DDOWN, P_DLEFT, P_DRIGHT, P_START, P_SELECT, P_L3, P_R3, P_L1, P_R1, -1, -1, P_SOUTH, P_EAST, P_WEST, P_NORTH};
@@ -519,6 +550,7 @@ static void pad_update(bool focused) {
     pad_live = ok;
 }
 
+#endif
 static void pad_update_locked(bool focused) { EnterCriticalSection(&input_cs); pad_update(focused); LeaveCriticalSection(&input_cs); }
 
 static float code_strength(uint32_t code, bool focused, bool mouse_ok) {
@@ -548,11 +580,16 @@ struct Engine {
 static Engine eng_st[4];
 static Engine* eng = &eng_st[0];
 static double eng_ms() {
+#ifndef _WIN32
+    static const double k = 1000.0 / (double)SDL_GetPerformanceFrequency();
+    return (double)SDL_GetPerformanceCounter() * k;
+#else
     static LARGE_INTEGER f = {};
     LARGE_INTEGER t;
     if (!f.QuadPart) QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&t);
     return (double)t.QuadPart * 1000.0 / (double)f.QuadPart;
+#endif
 }
 
 static void macro_raw(const Macro& m) {
@@ -853,6 +890,13 @@ int input_charge_held() {
     return (e.act_v[A_B_CHARGE][0] >= 0.25f && !e.charge_eaten[0]) || (e.act_v[A_B_CHARGE][1] >= 0.25f && !e.charge_eaten[1]) ? 1 : 0;
 }
 
+#ifndef _WIN32
+static void input_init() {
+    cfg_cargar();
+    InitializeCriticalSection(&input_cs);
+    inst_claim();
+}
+#else
 // Shift, Ctrl and similar keys held or tapped as game controls open the sticky/filter/toggle keys prompts:
 // their shortcuts are turned off while the game runs (only when the feature itself is off) and restored at exit
 static STICKYKEYS sk_saved = {sizeof(STICKYKEYS), 0};
@@ -901,6 +945,7 @@ static void input_init() {
     HANDLE h = CreateThread(nullptr, 0, input_dev_thread, nullptr, 0, nullptr);
     if (h) { SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL); CloseHandle(h); }
 }
+#endif
 
 static void icons_update(int ctx);
 
@@ -941,6 +986,23 @@ void psp_local_join(int on) {
     LeaveCriticalSection(&input_cs);
 }
 
+#ifndef _WIN32
+static void local_devices_read(bool focused) {
+    LONG bits = xi_present;
+    for (int s = 0; s < 4; s++) {
+        int d = DEV_XI0 + s;
+        dev_ok[d] = (bits >> s & 1) != 0;
+        memset(dev_padv[d], 0, sizeof(dev_padv[d]));
+        if (!dev_ok[d]) continue;
+        padv = dev_padv[d]; pad_from_sdl(s);
+        dev_family[d] = sdl_fam[s];
+    }
+    dev_ok[DEV_DI] = false;
+    memset(dev_padv[DEV_DI], 0, sizeof(dev_padv[DEV_DI]));
+    padv = padv_main;
+    dev_ok[DEV_KB] = focused;
+}
+#else
 static void local_devices_read(bool focused) {
     LONG bits = xi_present;
     for (int s = 0; s < 4; s++) {
@@ -961,6 +1023,7 @@ static void local_devices_read(bool focused) {
     padv = padv_main;
     dev_ok[DEV_KB] = focused;
 }
+#endif
 
 // two screens: L1+R1+L3 (Xbox LB+RB+LS) held on any controller
 bool input_dual_combo() {
@@ -1171,10 +1234,27 @@ static void code_name(uint32_t code, wchar_t* s, int n, bool brief = false) {
             case VK_BACK: wcsncpy(s, L"Backspace", n); return;
             case VK_ESCAPE: wcsncpy(s, L"Esc", n); return;
         }
+#ifndef _WIN32
+        SDL_Scancode ssc = vk_scancode((int)v);
+        const char* kn = ssc != SDL_SCANCODE_UNKNOWN ? SDL_GetKeyName(SDL_GetKeyFromScancode(ssc)) : "";
+        if (!kn || !*kn) kn = ssc != SDL_SCANCODE_UNKNOWN ? SDL_GetScancodeName(ssc) : "";
+        if (!kn || !*kn) { swprintf(s, n, L"Key %u", v); return; }
+        int o = 0;
+        for (const unsigned char* p = (const unsigned char*)kn; *p && o < n - 1;) {   // UTF-8 to wchar_t
+            uint32_t c = *p++;
+            int more = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+            c &= more == 3 ? 0x07 : more == 2 ? 0x0F : more == 1 ? 0x1F : 0x7F;
+            while (more-- > 0 && (*p & 0xC0) == 0x80) c = c << 6 | (*p++ & 0x3F);
+            s[o++] = (wchar_t)c;
+        }
+        s[o] = 0;
+        return;
+#else
         UINT sc = MapVirtualKeyW(v, MAPVK_VK_TO_VSC);
         bool ext = (v >= VK_PRIOR && v <= VK_HELP) || v == VK_DIVIDE || v == VK_NUMLOCK;
         if (!GetKeyNameTextW((LONG)((sc << 16) | (ext ? 1 << 24 : 0)), s, n)) swprintf(s, n, L"Key %u", v);
         return;
+#endif
     }
     if (t == 2) {
         static const wchar_t* r[8] = {L"?", L"Left click", L"Right click", L"Wheel click", L"Side button 1", L"Side button 2", L"Wheel up", L"Wheel down"};

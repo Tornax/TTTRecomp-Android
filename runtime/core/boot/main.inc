@@ -133,7 +133,34 @@ void psp_boot_mark(const char* what) {
 }
 
 void psp_link_queue(const char* s);
+#if defined(TTT_APK) && TTT_APK
+// APK: SDLActivity calls SDL_main on its own thread. The data stays out of the APK, in shared storage with the repo's
+// layout (game/, assets/), and the working folder is generated/src inside it, as for the PC build.
+// TTT_DATA_DIR changes the folder (default /storage/emulated/0/TTTRecomp); the log goes to run_android.log there.
+#include <SDL.h>
+#include <SDL_main.h>
+#include <unistd.h>
+static bool apk_enter_data_dir() {
+    const char* e = getenv("TTT_DATA_DIR");
+    std::string base = e && *e ? e : "/storage/emulated/0/TTTRecomp", work = base + "/generated/src";
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::u8path(work), ec);
+    if (access((base + "/game/EBOOT.OLD").c_str(), R_OK) != 0 || chdir(work.c_str()) != 0) {
+        std::string msg = "No encuentro los datos del juego en\n" + base + "\n\n1. Da a la app el permiso \"Acceso a todos los archivos\".\n"
+                          "2. Copia ahi las carpetas game/ y assets/ que arma tools/build_from_iso.py (o usa android/install_data.sh).";
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "TTTRecomp", msg.c_str(), nullptr);
+        return false;
+    }
+    if (freopen((base + "/run_android.log").c_str(), "w", stdout)) dup2(fileno(stdout), 2);
+    if (access((base + "/games/ttt").c_str(), R_OK) != 0)   // fonts (fighter names), button icons, renders: the game runs without them
+        printf("aviso: falta %s/games (fuentes de los nombres, iconos): copialo con android/install_data.sh\n", base.c_str());
+    return true;
+}
+#endif
 int main(int argc, char** argv) {
+#if defined(TTT_APK) && TTT_APK
+    if (!apk_enter_data_dir()) return 1;
+#endif
     setvbuf(stdout, nullptr, _IONBF, 0);
     psp_boot_mark("main");
     env_migrate();

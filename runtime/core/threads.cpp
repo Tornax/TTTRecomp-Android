@@ -14,6 +14,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
+#include "core/fiber_asm.h"
 
 // Cooperative scheduler: a single guest thread runs at a time.
 // Every guest thread is a std::thread waiting for its turn; the scheduler
@@ -67,19 +68,23 @@ uint32_t psp_thread_entry(int id) { return (id >= 0 && id < (int)threads.size())
 
 // TTT_FIBERS (default 1): every guest thread is a fiber of one OS thread; a turn change is a user mode switch (~100 ns) instead
 // of two OS thread wakeups (~70 us measured on a mid PC); the window thread runs the hook only when it has work
-#ifdef _WIN32
+#if defined(_WIN32) || TTT_FIBER_ASM
+#define TTT_FIBERS_OK 1
 static bool fb_on = false;
-static void* fb_sched = nullptr;
 static std::mutex FM;
 static std::condition_variable FCV;
 static int fb_req = 0;
 static const char* fb_end = nullptr;
 static double fb_last_hook = 0;
 static long fb_hops = 0;
+static bool fb_in_hook = false, fb_released = false;
 bool psp_window_hook_due();
 static double fb_now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-static void fb_back() { SwitchToFiber(fb_sched); }
 static void body(GuestThread* h);
+// platform part: make a fiber, enter it from the scheduler, go back to the scheduler, free it
+#ifdef _WIN32
+static void* fb_sched = nullptr;
+static void fb_back() { SwitchToFiber(fb_sched); }
 static void WINAPI fb_proc(void* p) {
     GuestThread* h = (GuestThread*)p;
     body(h);
@@ -89,12 +94,39 @@ static void fb_make(GuestThread* h) {
     if (!h->fiber) h->fiber = CreateFiberEx(64 * 1024, 16u << 20, FIBER_FLAG_FLOAT_SWITCH, fb_proc, h);
     if (!h->fiber) printf("hilos: no pude crear la fibra del hilo %d (error %lu)\n", h->id, (unsigned long)GetLastError());
 }
+static bool fb_sched_init() { fb_sched = ConvertThreadToFiber(nullptr); return fb_sched != nullptr; }
+static void fb_enter(GuestThread* g) { SwitchToFiber(g->fiber); }
+static void fb_free(GuestThread* g) { DeleteFiber(g->fiber); g->fiber = nullptr; }
+static unsigned long fb_os_tid() { return GetCurrentThreadId(); }
+#else
+// core/fiber_asm.h: 16 MB stacks like the Windows reserve (the generated code nests guest calls as native calls)
+static void* fb_sched_sp = nullptr;
+static TttFiber* fb_cur = nullptr;
+static void fb_back() { TttFiber* f = fb_cur; ttt_fiber_switch(&f->sp, fb_sched_sp); }
+static void fb_proc(void* p) {
+    body((GuestThread*)p);
+    for (;;) fb_back();
+}
+static void fb_make(GuestThread* h) {
+    if (!h->fiber) h->fiber = ttt_fiber_create(16u << 20, fb_proc, h);
+    if (!h->fiber) printf("hilos: no pude crear la fibra del hilo %d\n", h->id);
+}
+static bool fb_sched_init() { return true; }
+static void fb_enter(GuestThread* g) {
+    fb_cur = (TttFiber*)g->fiber;
+    ttt_fiber_switch(&fb_sched_sp, fb_cur->sp);
+    fb_cur = nullptr;
+}
+static void fb_free(GuestThread* g) { ttt_fiber_free((TttFiber*)g->fiber); g->fiber = nullptr; }
+static unsigned long fb_os_tid() { return (unsigned long)gettid(); }
+#endif
 static bool fb_wanted() {
     static int v = -1;
     if (v < 0) { const char* e = getenv("TTT_FIBERS"); v = e ? atoi(e) : 1; }
     return v != 0;
 }
 #else
+#define TTT_FIBERS_OK 0
 static const bool fb_on = false;
 static void fb_back() {}
 static bool fb_wanted() { return false; }
@@ -191,7 +223,7 @@ void psp_thread_start(int id, uint32_t arg_len, uint32_t arg_ptr) {
         h->stack = sp - 0x40;
     }
     h->state = 1;
-#ifdef _WIN32
+#if TTT_FIBERS_OK
     if (fb_wanted()) fb_make(h);
     else
 #endif
@@ -221,7 +253,7 @@ static uint64_t next_wake() {
     return t;
 }
 
-#ifdef _WIN32
+#if TTT_FIBERS_OK
 static const char* fb_pick() {
     if (stop_requested) return "ventana cerrada";
     if (switches > switch_cap_v) return "tope de cambios de contexto";
@@ -237,9 +269,8 @@ static void fb_hook() {
 static unsigned long fb_tid = 0;
 unsigned long psp_game_os_tid() { return fb_tid; }
 static void fb_loop() {
-    fb_tid = GetCurrentThreadId();
-    fb_sched = ConvertThreadToFiber(nullptr);
-    if (!fb_sched) { std::lock_guard<std::mutex> g(FM); fb_end = "no se pudo crear la fibra del planificador"; FCV.notify_all(); return; }
+    fb_tid = fb_os_tid();
+    if (!fb_sched_init()) { std::lock_guard<std::mutex> g(FM); fb_end = "no se pudo crear la fibra del planificador"; FCV.notify_all(); return; }
     for (GuestThread* h : threads) if (h->state == 1 && !h->fiber) fb_make(h);
     const char* end = nullptr;
     while (!end) {
@@ -264,9 +295,9 @@ static void fb_loop() {
         if (!g->fiber) fb_make(g);
         if (!g->fiber) { g->state = 3; continue; }
         actual = sig;
-        SwitchToFiber(g->fiber);
+        fb_enter(g);
         actual = -1;
-        if (g->state == 3 && g->fiber) { DeleteFiber(g->fiber); g->fiber = nullptr; }
+        if (g->state == 3 && g->fiber) fb_free(g);
     }
     std::lock_guard<std::mutex> lk(FM);
     fb_end = end;
@@ -274,8 +305,25 @@ static void fb_loop() {
 }
 #endif
 
+// the window calls it after its GL work for the frame is submitted and before the swap: on Android the swap waits for the
+// display or the GPU, and with fibers the game thread used to wait for it too (off by default: the game thread then draws into targets the window has not shown yet, black flashes on Adreno; TTT_EARLY_RELEASE=1 turns it on)
+bool psp_hook_release() {
+#if TTT_FIBERS_OK
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("TTT_EARLY_RELEASE"); on = e && *e == '1'; printf("hilos: el juego sigue durante el intercambio de la ventana: %s\n", on ? "si" : "no"); }
+    if (!on || !fb_on) return false;
+    std::lock_guard<std::mutex> lk(FM);
+    if (!fb_in_hook || fb_released) return false;
+    fb_released = true; fb_req = 0;
+    FCV.notify_all();
+    return true;
+#else
+    return false;
+#endif
+}
+
 const char* psp_schedule() {
-#ifdef _WIN32
+#if TTT_FIBERS_OK
     if (fb_wanted()) {
         fb_on = true;
         printf("hilos: fibras (un hilo del sistema para el juego)\n"); fflush(stdout);
@@ -284,10 +332,12 @@ const char* psp_schedule() {
             std::unique_lock<std::mutex> lk(FM);
             FCV.wait(lk, [] { return fb_req == 1 || fb_end; });
             if (fb_end) { printf("hilos: %ld visitas a la ventana, %ld cambios\n", fb_hops, switches); return fb_end; }
+            fb_in_hook = true; fb_released = false;
             lk.unlock();
             if (sched_hook) sched_hook();
             lk.lock();
-            fb_req = 0;
+            fb_in_hook = false;
+            if (!fb_released) fb_req = 0;   // released early: a 1 now is the game's next request, kept for the next turn of the loop
             FCV.notify_all();
         }
     }

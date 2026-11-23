@@ -17,6 +17,19 @@ NUEVO_MODELO_INI, NUEVO_VOZ_INI, VANILLA = 14098, 14553, 14097
 NUMERADAS = {'Extra_Characters', 'Maps', 'Maps/SFX', 'Story_Mode/Characters', 'Story_Mode/HUDs',
              'Story_Mode/Objects', 'Story_Mode/Renders', 'Story_Mode/Title_Backgrounds'}
 
+# compressed PACKFILE entries: the index 'alternate' field holds the gzip size (c ^ CLAVE_SECTOR, 0 = stored) and the
+# game inflates them into a buffer of the entry size; the rest of the entry is junk. The tools work on the inflated
+# bytes (checked against the asset patch hashes) and the manifest marks those entries as stored.
+def desenvolver_gzip(datos):
+    if datos[:3] != b'\x1f\x8b\x08':
+        return datos
+    try:
+        o = zlib.decompressobj(31)
+        d = o.decompress(datos)
+    except zlib.error:
+        return datos
+    return d if o.eof and len(d) == len(datos) else datos
+
 
 # ISO 9660
 def iso_listar(f):
@@ -202,6 +215,7 @@ def comparar(f, pk_lba, sd, n, entradas, rutas, dir_pk):
         orig = f.read(t)
         if len(orig) < t:
             orig += b'\x00' * (t - len(orig))
+        orig = desenvolver_gzip(orig)
         ruta = os.path.join(dir_pk, rutas[i])
         carpeta = os.path.splitext(ruta)[0]
         if os.path.isfile(ruta):
@@ -282,7 +296,7 @@ def main():
         m.write('# packfile entradas %d sector_datos %d tamano %d cabecera %s\n' % (n, sd, pk_tam, CABECERA.hex()))
         m.write('# clave base 0\n')
         m.write('# indice\tsector\ttamano\talterno\tcola\tcrc32\truta\n')
-        total = 0
+        total = gzip_n = 0
         for i in range(1, n + 1):
             s, t, alt, cola = entradas[i]
             crc = 0
@@ -292,6 +306,11 @@ def main():
                 if len(datos) < t:
                     avisos.append('entrada %d: el ISO se acaba antes, faltan %d bytes rellenados con ceros' % (i, t - len(datos)))
                     datos += b'\x00' * (t - len(datos))
+                d2 = desenvolver_gzip(datos)
+                if d2 is not datos:
+                    gzip_n += 1
+                    datos = d2
+                    alt = CLAVE_SECTOR ^ CLAVE_ALT   # the index then tells the game the entry is stored uncompressed
                 crc = zlib.crc32(datos)
                 destino = os.path.join(dir_pk, rutas[i])
                 os.makedirs(os.path.dirname(destino), exist_ok=True)
@@ -320,6 +339,8 @@ def main():
     with open(os.path.join(a.salida, 'avisos_nombres.txt'), 'w', encoding='utf-8', newline='\n') as w:
         w.write('\n'.join(avisos) + ('\n' if avisos else ''))
     print('extraidas %d entradas y %d archivos del disco; %d avisos de nombres en avisos_nombres.txt' % (0 if a.solo_manifiesto else n, otros, len(avisos)))
+    if gzip_n:
+        print('%d entradas venian envueltas en gzip en este ISO y se guardaron descomprimidas (contenido original)' % gzip_n)
 
     if a.verificar and not a.solo_manifiesto:
         verificar(f, pk_lba, pk_tam, n, sd, entradas, indice, rutas, dir_pk)
@@ -405,7 +426,7 @@ def verificar(f, pk_lba, pk_tam, n, sd, entradas, indice, rutas, dir_pk):
         with open(os.path.join(dir_pk, rutas[i]), 'rb') as a:
             local = a.read()
         f.seek((pk_lba + sd + s) * SECTOR)
-        if local != f.read(t):
+        if local != desenvolver_gzip(f.read(t)):
             fallos_datos += 1
         ocupado.append((s * SECTOR, s * SECTOR + t))
     ocupado.sort()

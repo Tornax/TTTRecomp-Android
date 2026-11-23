@@ -3,6 +3,9 @@
 void psp_gpu_flush();
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
+#include <algorithm>
+#include "gpu/ge_thread.h"
 
 // Walks the GE display lists and takes the command census.
 // Format: one 32-bit word per command, 8 bits of opcode and 24 of argument.
@@ -90,7 +93,7 @@ static long split_p3 = 0, split_p2 = 0, split_d3 = 0, split_d2 = 0;
 static uint32_t split_vt = 0;
 static bool split_dbg_on() { static int v = -1; if (v < 0) { const char* e = getenv("TTT_SPLIT_LOG"); v = e && *e == '1'; } return v != 0; }
 
-void psp_ge_split_range(int slot, int pass, uint32_t lo, uint32_t hi) {
+static void split_range_now(int slot, int pass, uint32_t lo, uint32_t hi) {
     if (slot < 0 || slot > 1 || pass < 0 || pass > 12) return;
     if (split_dbg_on() && pass == 1 && ++split_regs == 300) split_dbg_lists = 3;
     if (split_dbg_lists > 0 && split_dbg_lines < 600) { split_dbg_lines++; printf("GE split: pasada %d rango 0x%08X-0x%08X ranura %d\n", pass, lo, hi, slot); }
@@ -98,7 +101,7 @@ void psp_ge_split_range(int slot, int pass, uint32_t lo, uint32_t hi) {
 }
 
 static int split_skip[2] = {0, 0}, split_slot = -1;
-void psp_ge_split_skip(int slot, int mask) { if (slot >= 0 && slot < 2) split_skip[slot] = mask; }
+void psp_ge_split_skip(int slot, int mask) { gt_do([=] { if (slot >= 0 && slot < 2) split_skip[slot] = mask; }); }
 
 static int split_of(uint32_t a) {
     for (int p = 12; p >= 5; p--)
@@ -129,10 +132,10 @@ static HudNode hud_nodes[2][64];
 static int hud_nn[2];
 static bool hud_on = false;
 static uint32_t hud_lo = 0, hud_hi = 0;
-void psp_ge_hud_node(int slot, uint32_t lo, uint32_t hi, int code) {
+static void hud_node_now(int slot, uint32_t lo, uint32_t hi, int code) {
     if (slot < 0 || slot > 1) return;
     if (code < 0) { hud_nn[slot] = 0; return; }
-    if (hi > lo && hud_nn[slot] < 64) hud_nodes[slot][hud_nn[slot]++] = {lo & 0x0FFFFFFC, hi & 0x0FFFFFFC, code, lists};
+    if (hi > lo && hud_nn[slot] < 64) hud_nodes[slot][hud_nn[slot]++] = {lo & 0x0FFFFFFC, hi & 0x0FFFFFFC, code, (long)lists};
 }
 
 static void hud_scan(uint32_t lo, uint32_t hi, uint32_t base, float* bb) {
@@ -185,14 +188,19 @@ static IconRange ic_rng[8];
 static int ic_n = 0;
 static bool ic_on = false;
 static uint32_t ic_lo = 0, ic_hi = 0;
-void psp_ge_icon_range(uint32_t lo, uint32_t hi, int k) {
+static void icon_range_now(uint32_t lo, uint32_t hi, int k) {
     lo &= 0x0FFFFFFC; hi &= 0x0FFFFFFC;
     if (hi <= lo) return;
     int j = 0;
     for (int i = 0; i < ic_n; i++) if (lists - ic_rng[i].at <= 6) ic_rng[j++] = ic_rng[i];
     ic_n = j;
-    if (ic_n < 8) ic_rng[ic_n++] = {lo, hi, k, lists};
+    if (ic_n < 8) ic_rng[ic_n++] = {lo, hi, k, (long)lists};
 }
+// the hooks register these while the game builds its lists: on the GE thread they must land between the same chunks
+void psp_ge_split_range(int slot, int pass, uint32_t lo, uint32_t hi) { gt_do([=] { split_range_now(slot, pass, lo, hi); }); }
+void psp_ge_hud_node(int slot, uint32_t lo, uint32_t hi, int code) { gt_do([=] { hud_node_now(slot, lo, hi, code); }); }
+void psp_ge_icon_range(uint32_t lo, uint32_t hi, int k) { gt_do([=] { icon_range_now(lo, hi, k); }); }
+
 static void icon_check() {
     if (ic_on && (L.pc < ic_lo || L.pc >= ic_hi)) { psp_gpu_icon_player(-1); ic_on = false; }
     if (ic_on) return;
@@ -292,8 +300,46 @@ static void ge_advance() {
     PERF_N(PC_CMD, commands - before);
 }
 
+// Game state the render reads outside the lists, copied on the game thread at every list, stall, sync and present (the
+// moments the synchronous version read it): the GE thread may run behind while the game already computes the next frame.
+// The hooks write the _g copies; the render reads the plain names (gpu.cpp, gpu_gl.h)
+float psp_cam_m_g[20], psp_wat_cam_g[8], psp_fx_ev_g[8];
+uint32_t psp_fig_mdl_g[8][9];
+int psp_charge_dark_g = 0, psp_spark_n_g = 0;
+float psp_spark_g[8][10];
+extern float psp_cam_m[20], psp_wat_cam[8], psp_fx_ev[8];
+extern uint32_t psp_fig_mdl[8][9];
+extern int psp_charge_dark, psp_spark_n;
+extern float psp_spark[8][10];
+struct GeRam { uint32_t cam_p, cam[16], sun_b, sun[3], b688; };   // game RAM the render reads: camera, sun direction, flag
+GeRam psp_ge_ram;
+struct GeSnap { float cam[17], wat[8], fx[8]; uint32_t fig[8][9]; int dark, spk_n; float spk[8][10]; GeRam ram; };
+static GeSnap snap_last;
+static void snap_apply(const GeSnap& s) {
+    memcpy(psp_cam_m, s.cam, sizeof s.cam);   // [17] and [18] belong to the render
+    memcpy(psp_wat_cam, s.wat, sizeof s.wat); memcpy(psp_fx_ev, s.fx, sizeof s.fx); memcpy(psp_fig_mdl, s.fig, sizeof s.fig);
+    psp_charge_dark = s.dark; psp_spark_n = s.spk_n; memcpy(psp_spark, s.spk, sizeof s.spk);
+    psp_ge_ram = s.ram;
+}
+static void ge_snap() {
+    GeSnap s;
+    memset(&s, 0, sizeof s);
+    memcpy(s.cam, psp_cam_m_g, sizeof s.cam);
+    memcpy(s.wat, psp_wat_cam_g, sizeof s.wat); memcpy(s.fx, psp_fx_ev_g, sizeof s.fx); memcpy(s.fig, psp_fig_mdl_g, sizeof s.fig);
+    s.dark = psp_charge_dark_g; s.spk_n = psp_spark_n_g; memcpy(s.spk, psp_spark_g, sizeof s.spk);
+    s.ram.cam_p = psp_l32(0x08A7E25Cu);
+    if (s.ram.cam_p >= 0x08800000u && s.ram.cam_p < 0x10000000u) for (int i = 0; i < 16; i++) s.ram.cam[i] = psp_l32(s.ram.cam_p + 0x40u + 4u * i);
+    s.ram.sun_b = psp_l32(0x08A7E278u);
+    if (s.ram.sun_b && s.ram.sun_b < 0x10000000u) for (int i = 0; i < 3; i++) s.ram.sun[i] = psp_l32(s.ram.sun_b + 0xDF280u + 4u * i);
+    s.ram.b688 = psp_l8(0x08B4E688u);
+    if (!memcmp(&s, &snap_last, sizeof s)) return;
+    snap_last = s;
+    if (gt_on()) gt_post([s] { snap_apply(s); });
+    else snap_apply(s);
+}
+
 void psp_gpu_tex_memo_bump();
-void psp_ge_list(uint32_t start, uint32_t stop) {
+static void ge_list_now(uint32_t start, uint32_t stop) {
     if (L.live) { L.stop = 0; ge_advance(); }   // the previous list finishes before another starts
     psp_gpu_tex_memo_bump();
     lists++;
@@ -312,19 +358,59 @@ void psp_ge_list(uint32_t start, uint32_t stop) {
     ge_advance();
 }
 
-void psp_ge_stall(uint32_t stop) {
+static void ge_stall_now(uint32_t stop) {
     psp_gpu_tex_memo_bump();
     L.stop = stop;
     ge_advance();
 }
 
-void psp_ge_finish() {
+static void ge_finish_now() {
     if (!L.live) return;
     L.stop = 0;
     ge_advance();
 }
 
+void psp_ge_list(uint32_t start, uint32_t stop) {
+    ge_snap();
+    gt_do([=] { ge_list_now(start, stop); });
+}
+
+void psp_ge_stall(uint32_t stop) {
+    ge_snap();
+    gt_do([=] { ge_stall_now(stop); });
+}
+
+// DrawSync / ListSync: the lists end and the GE thread catches up
+void psp_ge_finish() {
+    ge_snap();
+    gt_do([] { ge_finish_now(); });
+    gt_wait_idle();
+}
+
+// sceDisplaySetFrameBuf: the frame goes to the window (or to the dump without one); waits for it, like the synchronous
+// version, so the window's paint and the next frame's lists keep their order
+void psp_ge_present(uint32_t dir, int width, int fmt, bool capture, bool window) {
+    ge_snap();
+    gt_do([=] {
+        if (!window) { psp_gpu_frame(dir, width, fmt); return; }
+        psp_gpu_to_window(dir, width, fmt);
+        if (capture) psp_gpu_capture(dir, width, fmt);
+    });
+    gt_wait_idle();
+}
+
+// for the rest of the port: run a GPU call in order with the lists (false = no GE thread, or already on it: call it now)
+bool psp_ge_offload(std::function<void()> f) {
+    if (!gt_on()) return false;
+    gt_post(std::move(f));
+    return true;
+}
+void psp_ge_idle() { if (gt_on()) gt_wait_idle(); }
+bool psp_ge_threaded() { gt_on(); return gt_state > 0; }   // the display lists run on the GE thread
+bool psp_ge_is_self() { return gt_is_self(); }
+
 void psp_ge_report() {
+    psp_ge_idle();
     set_names();
     printf("\nGE: %llu listas (%llu con contenido), %llu comandos\n", (unsigned long long)lists, (unsigned long long)lists_nonempty, (unsigned long long)commands);
     int used = 0;

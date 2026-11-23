@@ -256,10 +256,10 @@ static void psp_hle_(Ctx& c, int id) {
     } else if (!strcmp(n, "sceDisplaySetFrameBuf")) {
         if (with_window) {
             psp_window_lat(1, psp_thread_current());
-            psp_gpu_to_window(a0, (int)a1, (int)a2);
-            if (psp_window_capture_requested()) psp_gpu_capture(a0, (int)a1, (int)a2);
+            int64_t t_sfb = psp_steady_ns();
+            psp_ge_present(a0, (int)a1, (int)a2, psp_window_capture_requested(), true);
             psp_window_repeat(logic_rate());
-            psp_window_frame_ready();
+            if (!psp_gpu_present_async()) psp_window_frame_ready_lag(t_sfb);   // otherwise the GL thread does once the frame is presented
             perf_frame();
             stall_frame();
             present_thread = psp_thread_current();
@@ -269,7 +269,7 @@ static void psp_hle_(Ctx& c, int id) {
             static int already = -1;
             if (already < 0) { const char* e = getenv("TTT_PRESENT_NOW"); already = e ? atoi(e) : 1; printf("presentacion: %s\n", already ? "inmediata en SetFrameBuf" : "diferida al planificador"); }
             if (already) psp_yield();
-        } else { psp_gpu_frame(a0, (int)a1, (int)a2); perf_frame(); stall_frame(); }
+        } else { psp_ge_present(a0, (int)a1, (int)a2, false, false); perf_frame(); stall_frame(); }
         res = 0;
     } else if (!strcmp(n, "sceUtilityGetSystemParamInt")) {
         // 8 language: 1 English, 2 French, 3 Spanish; 9 accept button: 1 cross

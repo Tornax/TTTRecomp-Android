@@ -1392,7 +1392,7 @@ def cerrar(raiz, assets, iso, eboot, reglas, porcuenta, aplicar):
             continue
         s, t, _a, _c = entradas[i]
         f.seek((pk_lba + sd + s) * ea.SECTOR)
-        d = f.read(t)
+        d = ea.desenvolver_gzip(f.read(t))
         r = analizar(d)
         if not r or plantilla_de(rel, r['n'], reglas, porcuenta) != '!':
             continue
@@ -1456,7 +1456,7 @@ def rehacer_vagp(raiz, assets, iso, eboot, ctx):
             continue
         s, t, _a, _c = entradas[i]
         f.seek((pk_lba + sd + s) * ea.SECTOR)
-        d = f.read(t)
+        d = ea.desenvolver_gzip(f.read(t))
         r = analizar(d)
         nombre_plantilla = plantilla_de(rel, r['n'], ctx['reglas'], ctx['porcuenta']) if r else None
         if not r or not nombre_plantilla or nombre_plantilla == '!':

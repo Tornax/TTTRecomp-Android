@@ -72,6 +72,8 @@ void psp_sp_bad(uint32_t dir, uint32_t sp0, Ctx& c);
 void psp_ge_list(uint32_t start, uint32_t stop);
 void psp_ge_stall(uint32_t stop);
 void psp_ge_finish();
+void psp_ge_present(uint32_t dir, int width, int fmt, bool capture, bool window);   // SetFrameBuf (gpu/ge.cpp)
+void psp_ge_idle();   // waits for the GE thread to finish what it was given
 void psp_gpu_origin(uint32_t pc);
 void psp_gpu_cmd(int c, uint32_t arg);
 void psp_gpu_frame(uint32_t dir, int width, int fmt);
@@ -91,6 +93,17 @@ void psp_window_stick(uint8_t* x, uint8_t* y);
 void psp_window_rumble(float strong, float weak, int ms);
 void psp_sfx_hook(uint32_t dir, uint32_t tam, uint32_t ra);
 void psp_window_frame_ready();
+// B5 of android/PLAN_HILO_GE.md (asynchronous present): the GL thread publishes a frame while the window may be painting
+// the previous one. present_begin waits for a paint in progress and returns the fence of the last paint (the GL thread
+// makes its GPU wait for it before rewriting the presented textures); present_end publishes the texture handed over in
+// between. async_ok: this window takes frames from another thread
+void* psp_window_present_begin();
+void psp_window_present_end();
+bool psp_window_async_ok();
+void psp_window_frame_ready_lag(int64_t t_sfb_ns);   // frame_ready + the SetFrameBuf time (steady clock ns) for the latency line
+int64_t psp_steady_ns();
+bool psp_gpu_present_async();
+bool psp_gpu_gl_thread();   // GL work runs on a GL thread of its own (TTT_GE_SPLIT), not on the GE thread   // the last SetFrameBuf frame tells the window itself when it is ready (GL thread)
 double psp_window_fps();
 double psp_window_clock();
 int psp_gpu_load();
@@ -99,6 +112,7 @@ bool psp_window_report_requested();
 bool psp_window_capture_requested();
 void psp_gpu_capture(uint32_t dir, int width, int fmt);
 void psp_scheduler_hook(void (*fn)());
+bool psp_hook_release();   // from inside the hook: the game thread may go on while the hook finishes (the window swap); true when it did
 void psp_request_stop();
 bool psp_window_open();
 uint32_t* psp_window_pixels();

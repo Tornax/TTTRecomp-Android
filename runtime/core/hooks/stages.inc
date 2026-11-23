@@ -134,6 +134,10 @@ static bool st_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
         orig(c);
         return true;
     }
+    if (dir == 0x08A07170u) {   // depuracion: TTT_ALL_MAPS=1 ofrece todos los mapas originales (la aldea Namek en Termux)
+        static int all = [] { const char* e = getenv("TTT_ALL_MAPS"); return e && atoi(e); }();
+        if (all && c.r[5] < (uint32_t)stages::OLD) { c.r[2] = 1; return true; }
+    }
     StageState& g = st_get();
     if (g.base < 0) return false;
     if (dir == 0x08A07170u) {   // availability: new maps are always offered

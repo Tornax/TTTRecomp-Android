@@ -1,0 +1,205 @@
+--- a/runtime/gpu/gpu_gl.h
++++ b/runtime/gpu/gpu_gl.h
+@@ -1168,11 +1168,114 @@
+     if (glr_litec_var < 0 || ab_live()) { const char* e = getenv("TTT_LITE_CLUT"); glr_litec_var = e && *e ? atoi(e) : 1; }
+     return glr_litec_var > 0 && glr_litec != 0;
+ }
+-static void glr_litec_use() {
++// Framebuffer fetch for the per-bit pixel mask and ABSDIFF (GLES with GL_EXT_shader_framebuffer_fetch; TTT_FBF_MASK=0 = the
++// destination copies as before). EXPERIMENT, NOT MERGED: on the Adreno 830 it costs +45-83 % GPU cycles in battle (mask) and
++// +6-19 % (ABSDIFF) instead of saving the copies, also in noncoherent mode; see android/PLAN_HILO_GE.md (Fase 3). Variants of the full and light CLUT programs read their own target pixel instead of a copy of
++// the destination on unit 2 (glr_copy_rect for the mask, glr_copy_box/glr_copy_fb for ABSDIFF). Only states with GL blending off
++// use them (the mask blends in the shader, ABSDIFF too), so the variants drop the second blend output. Triangles of one draw that
++// overlap now read what the earlier ones wrote, as the GE does (the copy held the destination from before the draw).
++static GLuint glr_fbf = 0, glr_litec_fbf = 0; static GLint glcf_u[14];
++static bool glr_st_fbf = false;   // the current state reads the destination (mask or ABSDIFF) and draws with a fetch variant
++static long glr_fbf_n = 0;
++static int glr_fbf_var = -1;
++static bool glr_fbf_on() {
++    if (glr_fbf_var < 0 || ab_live()) { const char* e = getenv("TTT_FBF_MASK"); glr_fbf_var = e && *e ? atoi(e) : 1; }
++    return glr_fbf_var > 0 && glr_fbf != 0;
++}
++static std::string fbf_src(const char* fs) {   // empty when the source does not have the expected outputs
++    std::string s(fs);
++    auto rep = [&](const char* a, const char* b) {
++        int n = 0; size_t la = strlen(a), lb = strlen(b);
++        for (size_t p = s.find(a); p != std::string::npos; p = s.find(a, p + lb)) { s.replace(p, la, b); n++; }
++        return n;
++    };
++    if (rep("layout(location=0, index=0) out vec4 salida;", "layout(location=0) inout vec4 salida;") != 1) return "";
++    if (rep("layout(location=0, index=1) out vec4 salida_mezcla;", "vec4 salida_mezcla;") != 1) return "";
++    if (rep("texelFetch(dst0, ivec2(gl_FragCoord.xy), 0)", "salida") == 0) return "";   // read before the shader writes salida
++    s.insert(s.find('\n') + 1, "#extension GL_EXT_shader_framebuffer_fetch : require\n");
++    return s;
++}
++// the uniforms of the full program are set in many places (glr_state, the frame's toon/ki/water values...): the variant takes
++// their current values from glr_prog at each switch, only the ones that changed since the last one
++struct FbfU { GLint src, dst; int n; bool isi; GLint iv; GLfloat fv[4]; bool set; };
++static std::vector<FbfU> fbf_u;
++typedef void(__stdcall* T_gau)(GLuint, GLuint, GLsizei, GLsizei*, GLint*, GLenum*, char*);
++typedef void(__stdcall* T_guf)(GLuint, GLint, GLfloat*);
++typedef void(__stdcall* T_gui)(GLuint, GLint, GLint*);
++static T_guf gl_guf = nullptr; static T_gui gl_gui = nullptr;
++static bool fbf_map(GLuint from, GLuint to) {
++    T_gau gau = (T_gau)gl_proc("glGetActiveUniform");
++    gl_guf = (T_guf)gl_proc("glGetUniformfv"); gl_gui = (T_gui)gl_proc("glGetUniformiv");
++    if (!gau || !gl_guf || !gl_gui) { printf("gl: framebuffer fetch sin glGetActiveUniform/glGetUniform, sigo con copias\n"); return false; }
++    GLint na = 0; glGetProgramiv(from, 0x8B86 /*GL_ACTIVE_UNIFORMS*/, &na);
++    for (GLint i = 0; i < na; i++) {
++        char nm[128]; GLsizei len = 0; GLint sz = 0; GLenum ty = 0;
++        gau(from, (GLuint)i, sizeof(nm), &len, &sz, &ty, nm);
++        std::string base(nm, len > 0 ? (size_t)len : 0);
++        if (base.size() > 3 && base.compare(base.size() - 3, 3, "[0]") == 0) base.resize(base.size() - 3);
++        if (ty == 0x8B5E /*GL_SAMPLER_2D*/) continue;   // texture units: set once at init
++        int n; bool isi;
++        if (ty == 0x1404 /*GL_INT*/) { n = 1; isi = true; }
++        else if (ty == 0x1406 /*GL_FLOAT*/) { n = 1; isi = false; }
++        else if (ty == 0x8B52 /*GL_FLOAT_VEC4*/) { n = 4; isi = false; }
++        else { printf("gl: framebuffer fetch: uniform %s de tipo 0x%X sin copia, sigo con copias\n", base.c_str(), ty); return false; }
++        for (GLint j = 0; j < std::max(sz, 1); j++) {
++            std::string e = sz > 1 ? base + "[" + std::to_string(j) + "]" : base;
++            GLint s = glGetUniformLocation(from, e.c_str()), d = glGetUniformLocation(to, e.c_str());
++            if (s < 0 || d < 0) continue;   // dst0 and whatever the variant optimised away
++            fbf_u.push_back({s, d, n, isi, 0, {0, 0, 0, 0}, false});
++        }
++    }
++    return true;
++}
++static void glr_fbf_init() {
++    std::string fs = fbf_src(GLR_FS), fc = fbf_src(GLR_FS_LITEC);
++    if (fs.empty() || fc.empty()) { printf("gl: framebuffer fetch: el shader no tiene las salidas esperadas, sigo con copias\n"); return; }
++    glr_fbf = gl_program(GLR_VS, fs.c_str());
++    if (glr_fbf && glr_litec) glr_litec_fbf = gl_program(GLR_VS, fc.c_str());
++    if (!glr_fbf || (glr_litec && !glr_litec_fbf) || !fbf_map(glr_prog, glr_fbf)) {
++        printf("gl: framebuffer fetch para mascara de bits y ABSDIFF no disponible, sigo con copias\n");
++        glr_fbf = glr_litec_fbf = 0; fbf_u.clear(); return;
++    }
++    glUseProgram(glr_fbf);
++    glUniform1i(glGetUniformLocation(glr_fbf, "tex0"), 0); glUniform1i(glGetUniformLocation(glr_fbf, "pal0"), 1);
++    glUniform1i(glGetUniformLocation(glr_fbf, "ramp0"), 3); glUniform1i(glGetUniformLocation(glr_fbf, "occ0"), 13);
++    if (glr_litec_fbf) {
++        glUseProgram(glr_litec_fbf);
++        for (int i = 0; i < 14; i++) glcf_u[i] = glGetUniformLocation(glr_litec_fbf, GLC_UNOM[i]);
++        glUniform1i(glGetUniformLocation(glr_litec_fbf, "tex0"), 0); glUniform1i(glGetUniformLocation(glr_litec_fbf, "pal0"), 1);
++    }
++    glUseProgram(glr_prog);
++    printf("gl: framebuffer fetch para mascara de bits y ABSDIFF listo (%d uniforms, TTT_FBF_MASK=0 lo apaga)\n", (int)fbf_u.size());
++}
++typedef void(__stdcall* T_fbb)(void); static T_fbb gl_fbb = nullptr; static int fbf_nc = -1;  // TTT_FBF_NC=1: GL_QCOM_shader_framebuffer_fetch_noncoherent + a barrier per draw
++static void fbf_nc_begin() { if (fbf_nc < 0) { const char* e = getenv("TTT_FBF_NC"); gl_fbb = (T_fbb)gl_proc("glFramebufferFetchBarrierQCOM"); fbf_nc = e && *e == '1' && gl_fbb ? 1 : 0; printf("fbf: no coherente %d (barrera %s)\n", fbf_nc, gl_fbb ? "si" : "no"); } if (fbf_nc) { glEnable(0x96A2); gl_fbb(); } }
++static void fbf_nc_end() { if (fbf_nc > 0) glDisable(0x96A2); }
++static void glr_fbf_use() {   // the full program's variant with glr_prog's current uniform values
++    glUseProgram(glr_fbf);
++    for (FbfU& u : fbf_u) {
++        if (u.isi) {
++            GLint v = 0; gl_gui(glr_prog, u.src, &v);
++            if (!u.set || v != u.iv) { glUniform1i(u.dst, v); u.iv = v; u.set = true; }
++        } else {
++            GLfloat v[4] = {0, 0, 0, 0}; gl_guf(glr_prog, u.src, v);
++            if (!u.set || memcmp(v, u.fv, sizeof(GLfloat) * u.n) != 0) {
++                if (u.n == 1) glUniform1f(u.dst, v[0]); else glUniform4fv(u.dst, 1, v);
++                memcpy(u.fv, v, sizeof(v)); u.set = true;
++            }
++        }
++    }
++}
++static void glr_litec_use(bool fbf = false) {
+     static int said = 0; if (said < 1 && glr_litec_n >= 100) { said++; printf("gl: programa ligero con paleta en uso (%ld dibujos)\n", glr_litec_n); }
+-    glUseProgram(glr_litec);
+-    for (int i = 0; i < 13; i++) glUniform1i(glc_u[i], glc_v[i]);
+-    glUniform1f(glc_u[13], glc_stref);
++    const GLint* u = fbf ? glcf_u : glc_u;
++    glUseProgram(fbf ? glr_litec_fbf : glr_litec);
++    for (int i = 0; i < 13; i++) glUniform1i(u[i], glc_v[i]);
++    glUniform1f(u[13], glc_stref);
++}
++static void glr_fbf_count() {
++    glr_fbf_n++;
++    static int said = 0; if (said < 1 && glr_fbf_n >= 100) { said++; printf("gl: framebuffer fetch en uso para mascara de bits/ABSDIFF (%ld dibujos)\n", glr_fbf_n); }
+ }
+ typedef void(__stdcall* T_pu1i)(GLuint, GLint, GLint);
+ typedef void(__stdcall* T_pu1f)(GLuint, GLint, GLfloat);
+@@ -1571,6 +1674,9 @@
+     glUniform1i(glu_dst0, 2);
+     glUniform1i(glu_ramp0, 3);
+     glUniform1i(glGetUniformLocation(glr_prog, "occ0"), 13);
++#ifndef _WIN32
++    if (gl_fbfetch()) glr_fbf_init();
++#endif
+     return true;
+ }
+ 
+@@ -1642,7 +1748,9 @@
+     GqZone gqz_(glr_st_soft ? (int)GQ_SHD : gq_cat);
+     bool lite = glr_st_lite && glr_lite_on() && glr_vtx_plain(glr_vtx.data(), glr_vtx.size());
+     bool litec = !lite && glr_st_litec && glr_litec_on() && glr_vtx_plain(glr_vtx.data(), glr_vtx.size(), false);
+-    glr_draw_n++; if (lite) { glr_lite_n++; glUseProgram(glr_lite); } else if (litec) { glr_litec_n++; glr_litec_use(); }
++    bool fbf = glr_st_fbf && !lite;
++    glr_draw_n++; if (lite) { glr_lite_n++; glUseProgram(glr_lite); } else if (litec) { glr_litec_n++; glr_litec_use(fbf); } else if (fbf) glr_fbf_use();
++    if (fbf) { glr_fbf_count(); fbf_nc_begin(); }
+     gq_area(glr_st_soft ? (int)GQ_SHD : gq_cat, glr_vtx.data(), nullptr, glr_vtx.size());
+     uint64_t c1 = cpe ? perf_clock() : 0;
+     glBindBuffer(GL_ARRAY_BUFFER, glr_vbo);
+@@ -1652,7 +1760,8 @@
+     occ_touch();
+     if (kk_rec && glr_current == kk_d) { glBindFramebuffer(GL_FRAMEBUFFER, kk_fbo); glDrawArrays(GL_TRIANGLES, 0, (GLsizei)glr_vtx.size()); glBindFramebuffer(GL_FRAMEBUFFER, dfbo(glr_current)); }
+     if (cpe) { uint64_t c3 = perf_clock(); cp_db[0]++; cp_db[1] += glr_vtx.size(); cp_db[2] += c1 - c0; cp_db[3] += c2 - c1; cp_db[4] += c3 - c2; }
+-    if (lite || litec) glUseProgram(glr_prog);
++    if (fbf) fbf_nc_end();
++    if (lite || litec || fbf) glUseProgram(glr_prog);
+     glr_vtx.clear();
+     if (glr_current && glr_current->mfbo) glr_current->dirty = true;
+ }
+@@ -1806,12 +1915,17 @@
+         glUniform1i(glu_bla, e.bmode & 15); glUniform1i(glu_blb, (e.bmode >> 4) & 15); glUniform1i(glu_bleq, (e.bmode >> 8) & 7);
+         fx(e.fixed_a, glu_blfa); fx(e.fixed_b, glu_blfb);
+     }
++    // framebuffer fetch instead of the destination copies (not on the bars-behind layer: its second draw would read that target)
++    bool fbf_ok = !cleared && glr_fbf_on() && !(kk_rec && d == kk_d);
++    bool fbf_pm = fbf_ok && glr_fbf_var != 3, fbf_abs = fbf_ok && glr_fbf_var != 2;  // TTT_FBF_MASK=2: only the mask, 3: only ABSDIFF
+     glUniform1i(glu_pmon, pm ? 1 : 0);
+     if (pm) {
+         glUniform1i(glu_pmrgb, (GLint)e.mrgb);
+-        glActiveTexture(GL_TEXTURE2);
+-        glr_copy_rect(d, sx0, sy0, sw, sh);
+-        glActiveTexture(GL_TEXTURE0);
++        if (!fbf_pm) {
++            glActiveTexture(GL_TEXTURE2);
++            glr_copy_rect(d, sx0, sy0, sw, sh);
++            glActiveTexture(GL_TEXTURE0);
++        }
+         if (glr_new(0x3A5C0000u ^ d->dir ^ e.mrgb))
+             printf("gl: mascara de bits en destino 0x%08X, mascara 0x%06X\n", d->dir, e.mrgb);
+     }
+@@ -1830,7 +1944,9 @@
+     bool doubled = false;
+     int eqp = (e.bmode >> 8) & 7;
+     bool prog = !cleared && e.blend && eqp == 5;   // ABSDIFF: absent in GL, computed in the shader
+-    if (prog) {
++    glr_st_fbf = (fbf_pm && pm) || (fbf_abs && prog);
++    if (prog && fbf_abs) glr_pend_abs = false;
++    else if (prog) {
+         if (glr_copy_part() && glr_copy && glr_copy_w == glr_current->w && glr_copy_h == glr_current->h) {
+             glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, glr_copy); glActiveTexture(GL_TEXTURE0);
+             glr_pend_abs = true;
+@@ -5141,7 +5257,9 @@
+             bool lite = glr_st_lite && glr_lite_on() && glr_vtx_plain(gv_vtx.data() + t.x0, (size_t)(queue[i].x0 + queue[i].x1 - t.x0));
+             bool litec = !lite && glr_st_litec && glr_litec_on() && glr_vtx_plain(gv_vtx.data() + t.x0, (size_t)(queue[i].x0 + queue[i].x1 - t.x0), false);
+             if (cpe) cg[5] = perf_clock();
+-            glr_draw_n++; if (lite) { glr_lite_n++; glUseProgram(glr_lite); } else if (litec) { glr_litec_n++; glr_litec_use(); }
++            bool fbf = glr_st_fbf && !lite;
++            glr_draw_n++; if (lite) { glr_lite_n++; glUseProgram(glr_lite); } else if (litec) { glr_litec_n++; glr_litec_use(fbf); } else if (fbf) glr_fbf_use();
++            if (fbf) { glr_fbf_count(); fbf_nc_begin(); }
+             gq_area(gq_cat, gv_vtx.data(), gv_idx.data() + ib, ni);
+             if (cpe) cg[6] = perf_clock();
+             bool wmask = wat_enh && psp_map_wimm && t.wsf && !t.sv && t.d3 && e.f.width >= mainw;
+@@ -5153,7 +5271,8 @@
+                 if (kk_rec && glr_current == kk_d) { glBindFramebuffer(GL_FRAMEBUFFER, kk_fbo); glDrawElements(GL_TRIANGLES, (GLsizei)ni, GL_UNSIGNED_INT, (const void*)(ib * 4)); glBindFramebuffer(GL_FRAMEBUFFER, dfbo(glr_current)); }
+                 glBindVertexArray(glr_vao);
+             }
+-            if (lite || litec) glUseProgram(glr_prog);
++            if (fbf) fbf_nc_end();
++            if (lite || litec || fbf) glUseProgram(glr_prog);
+             if (cpe) {
+                 cp_gj[1] += (cg[1] - cg[0]) + (cg[3] - cg[2]); cp_gj[6] += cg[2] - cg[1]; cp_gj[2] += cg[4] - cg[3];
+                 cp_gj[3] += cg[5] - cg[4]; cp_gj[4] += cg[6] - cg[5]; cp_gj[5] += perf_clock() - cg[6]; cp_gj[7]++;

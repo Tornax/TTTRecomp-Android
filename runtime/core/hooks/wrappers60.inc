@@ -770,7 +770,7 @@ static bool sh_wrap(Ctx& c, void (*orig)(Ctx&)) {
 }
 
 // cel shading: aura colour per fighter (0x088B540C, +0x400) and GE NOP markers around each fighter draw (0x0880CAF4)
-extern uint32_t psp_fig_mdl[8][9];
+extern uint32_t psp_fig_mdl_g[8][9];
 static uint32_t cel_node[8];
 static uint32_t cel_seen[8], cel_draws[8];
 static int cel_on() {
@@ -802,7 +802,7 @@ static bool cel_wrap(Ctx& c, void (*orig)(Ctx&)) {
     if (rlv1) { static int logs = 0; if (logs++ < 4) printf("room3d: nivel 1, modelo %s\n", k >= 0 ? "con marcador propio" : "marcado como el visor"); }
     if (k < 0 && (cv_is(ent) || rlv1)) k = 0;
     if (k < 0 || !p || p >= 0x10000000u) return false;
-    for (int i = 0; i < 9; i++) psp_fig_mdl[k][i] = psp_l32(i ? ent + 0x50 + 4 * i : ent + 0x14);
+    for (int i = 0; i < 9; i++) psp_fig_mdl_g[k][i] = psp_l32(i ? ent + 0x50 + 4 * i : ent + 0x14);
     cel_draws[k]++;
     uint32_t n = cel_node[k];
     int r = 0, g = 0, b = 0, in = 0, ty = 0;
@@ -840,20 +840,20 @@ static void cel_aura_draw(Ctx& c, void (*orig)(Ctx&)) {
 
 // water: 0x0880BB28 is the game's underwater pass gate (its draw 0x0880BB20 is an empty stub in TTT); every frame it inverts the
 // camera's view matrix ([0x08A7E25C] + 0x40, row vectors) and compares the camera Y with the level: the GPU gets the same inverse
-extern float psp_wat_cam[8], psp_cam_m[20];
+extern float psp_wat_cam_g[8], psp_cam_m_g[20];
 static void wat_wrap(Ctx& c, void (*orig)(Ctx&)) {
     uint32_t cam = psp_l32(0x08A7E260u) ? psp_l32(0x08A7E25Cu) : 0;
     if (cam && cam < 0x10000000u) {
         float m[16];
-        for (int i = 0; i < 16; i++) { FReg f; f.u = psp_l32(cam + 0x40 + 4 * i); m[i] = f.f; psp_cam_m[i] = f.f; }
-        psp_cam_m[16] += 1.0f;
+        for (int i = 0; i < 16; i++) { FReg f; f.u = psp_l32(cam + 0x40 + 4 * i); m[i] = f.f; psp_cam_m_g[i] = f.f; }
+        psp_cam_m_g[16] += 1.0f;
         float a00 = m[0], a01 = m[1], a02 = m[2], a10 = m[4], a11 = m[5], a12 = m[6], a20 = m[8], a21 = m[9], a22 = m[10];
         float det = a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20);
         if (std::fabs(det) > 1e-12f) {
             float b0 = -(a01 * a22 - a02 * a21) / det, b1 = (a00 * a22 - a02 * a20) / det, b2 = -(a00 * a21 - a01 * a20) / det;
-            psp_wat_cam[0] = b0; psp_wat_cam[1] = b1; psp_wat_cam[2] = b2;
-            psp_wat_cam[3] = -(m[12] * b0 + m[13] * b1 + m[14] * b2);
-            psp_wat_cam[4] = 1.0f; psp_wat_cam[5] += 1.0f;
+            psp_wat_cam_g[0] = b0; psp_wat_cam_g[1] = b1; psp_wat_cam_g[2] = b2;
+            psp_wat_cam_g[3] = -(m[12] * b0 + m[13] * b1 + m[14] * b2);
+            psp_wat_cam_g[4] = 1.0f; psp_wat_cam_g[5] += 1.0f;
         }
     }
     orig(c);
@@ -1079,10 +1079,10 @@ static int wt_state_of(int o) {
 
 // SZ two-phase charge (item 69, TTT_CHARGE2): phase 1 charging below full ki, phase 2 ki full and the orange gauge rising,
 // 3 sparking; phase 2 and sparking darken the scene (GPU) and give the aura a bigger, taller shape
-extern int psp_charge_dark;
+extern int psp_charge_dark_g;
 static uint8_t ch_ph[8], ch_pe[8], ch_in2[8], ch_srv[8]; static int ch_in2t[8];   // phase 2 charge in played inside the loop motion (0x35): state per entry, served data per slot   // phase by character slot (fighter +0x2C, highest of its entries) and by fighter entry
 static uint32_t ch_alt[2] = {0, 0}; static int ch_alt_st[2] = {0, 0};   // phase 1 animations in guest memory: 0 charge in (phase1_in.tanm), 1 loop (phase1.tanm)
-extern int psp_spark_n; extern float psp_spark[8][10];
+extern int psp_spark_n_g; extern float psp_spark_g[8][10];
 static int ch_on() { static int v = 1, n = 0; if ((n++ & 63) == 0) { const char* e = getenv("TTT_CHARGE2"); v = e && *e == '1'; } return v; }
 static uint32_t ch_load(const std::string& nm, const char* tag) {
     FILE* fp = fopen(nm.c_str(), "rb");
@@ -1276,7 +1276,7 @@ static void ch_tick(Ctx& c) {
         }
     }
     memcpy(ch_ph, now, 8);
-    psp_charge_dark = dark;
+    psp_charge_dark_g = dark;
     if (cnt > 0 && cnt <= 8) for (int k = 0; k < 8; k++) {
         uint32_t S2 = now[k] >= 2 ? ch_a_get(c, k) : 0;
         if (now[k] < 2) ch_a[k].kill = 0;
@@ -1286,7 +1286,7 @@ static void ch_tick(Ctx& c) {
         }
         ch_vfx_scale(k, S2 ? 0 : now[k]);
     }
-    memcpy(psp_spark, sp, sizeof(float) * 10 * ns); psp_spark_n = ns;
+    memcpy(psp_spark_g, sp, sizeof(float) * 10 * ns); psp_spark_n_g = ns;
 }
 static void ch_anim(Ctx& c, void (*orig)(Ctx&)) {   // 0x089B0278(ent, dest, motion, out): charge in / loop of phase 1 decompress the port's animations
     uint32_t ent = c.r[4], id = c.r[6];

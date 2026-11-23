@@ -361,6 +361,104 @@ static void cv_arrow(Cv& c, float cx, float cy, float s, int dir, uint32_t rgb) 
     cv_tri(c, v, rgb);
 }
 
+#ifndef _WIN32
+// text through stb_truetype with the system's fonts (Android: /system/fonts; TTT_ICON_FONT picks another file);
+// a character missing from the first font is taken from the next one that has it (arrows)
+#define STB_TRUETYPE_IMPLEMENTATION
+#define STBTT_STATIC
+#include "third_party/stb_truetype.h"
+struct IconFont { std::vector<unsigned char> data; stbtt_fontinfo info; };
+static const std::vector<IconFont>& icon_fonts() {
+    static const std::vector<IconFont>* fs = [] {
+        auto* v = new std::vector<IconFont>();
+        v->reserve(12);
+        const char* paths[] = {getenv("TTT_ICON_FONT"), "/system/fonts/DroidSans-Bold.ttf", "/system/fonts/Roboto-Bold.ttf",
+                               "/system/fonts/RobotoStatic-Regular.ttf", "/system/fonts/Roboto-Regular.ttf",
+                               "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                               "/data/data/com.termux/files/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+                               "/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf", "/system/fonts/NotoSansSymbols-Regular-Subsetted2.ttf",
+                               "/usr/share/fonts/TTF/DejaVuSans.ttf"};
+        for (const char* p : paths) {
+            if (!p || !*p) continue;
+            FILE* f = fopen(p, "rb");
+            if (!f) continue;
+            IconFont x;
+            fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+            x.data.resize(n > 0 ? (size_t)n : 0);
+            bool ok = n > 0 && fread(x.data.data(), 1, x.data.size(), f) == x.data.size();
+            fclose(f);
+            if (!ok) continue;
+            int off = stbtt_GetFontOffsetForIndex(x.data.data(), 0);
+            v->push_back(std::move(x));
+            if (off < 0 || !stbtt_InitFont(&v->back().info, v->back().data.data(), off)) { v->pop_back(); continue; }
+            printf("icons: fuente %s\n", p);
+        }
+        if (v->empty()) printf("icons: sin fuente para el texto de los botones (TTT_ICON_FONT)\n");
+        return v;
+    }();
+    return *fs;
+}
+static const stbtt_fontinfo* icon_font_for(uint32_t cp, int* glyph) {
+    const auto& fs = icon_fonts();
+    for (auto& f : fs) { int g = stbtt_FindGlyphIndex(&f.info, (int)cp); if (g) { *glyph = g; return &f.info; } }
+    *glyph = 0;
+    return fs.empty() ? nullptr : &fs[0].info;
+}
+static int icon_text_w(const wchar_t* s, int px) {
+    float w = 0;
+    for (; *s; s++) {
+        int g; const stbtt_fontinfo* f = icon_font_for((uint32_t)*s, &g);
+        if (!f) return 0;
+        int adv, lsb; stbtt_GetGlyphHMetrics(f, g, &adv, &lsb);
+        w += adv * stbtt_ScaleForMappingEmToPixels(f, (float)px);
+    }
+    return (int)std::ceil(w);
+}
+static void cv_text(Cv& c, float x0, float y0, float x1, float y1, const wchar_t* s, uint32_t rgb, float hk = 0.72f) {
+    int w = (int)(x1 - x0), h = (int)(y1 - y0);
+    if (w < 2 || h < 2 || !*s || icon_fonts().empty()) return;
+    int px = std::max(4, (int)(h * hk));
+    int tw0 = icon_text_w(s, px);
+    if (tw0 > w * 0.9f) px = std::max(4, (int)(px * (w * 0.9f) / tw0));
+    while (px > 4 && icon_text_w(s, px) > w * 0.9f) px--;
+    int bw = icon_text_w(s, px) + px * 2, bh = px * 3, base = px * 2;
+    std::vector<uint8_t> buf((size_t)bw * bh, 0), gb;
+    float pen = (float)px;
+    for (const wchar_t* p = s; *p; p++) {
+        int g; const stbtt_fontinfo* f = icon_font_for((uint32_t)*p, &g);
+        float sc = stbtt_ScaleForMappingEmToPixels(f, (float)px), fx = pen - std::floor(pen);
+        int adv, lsb, ix0, iy0, ix1, iy1;
+        stbtt_GetGlyphHMetrics(f, g, &adv, &lsb);
+        stbtt_GetGlyphBitmapBoxSubpixel(f, g, sc, sc, fx, 0.0f, &ix0, &iy0, &ix1, &iy1);
+        int gw = ix1 - ix0, gh = iy1 - iy0;
+        if (gw > 0 && gh > 0) {
+            gb.assign((size_t)gw * gh, 0);
+            stbtt_MakeGlyphBitmapSubpixel(f, gb.data(), gw, gh, gw, sc, sc, fx, 0.0f, g);
+            int ox = (int)std::floor(pen) + ix0, oy = base + iy0;
+            for (int y = 0; y < gh; y++)
+                for (int x = 0; x < gw; x++) {
+                    int bx = ox + x, by = oy + y;
+                    if (bx < 0 || by < 0 || bx >= bw || by >= bh) continue;
+                    uint8_t& d = buf[(size_t)by * bw + bx];
+                    d = std::max(d, gb[(size_t)y * gw + x]);
+                }
+        }
+        pen += adv * sc;
+        if (p[1]) { int g2; const stbtt_fontinfo* f2 = icon_font_for((uint32_t)p[1], &g2); if (f2 == f) pen += sc * stbtt_GetGlyphKernAdvance(f, g, g2); }
+    }
+    int mx0 = bw, mx1 = -1, my0 = bh, my1 = -1;
+    for (int y = 0; y < bh; y++)
+        for (int x = 0; x < bw; x++)
+            if (buf[(size_t)y * bw + x] > 40) { mx0 = std::min(mx0, x); mx1 = std::max(mx1, x); my0 = std::min(my0, y); my1 = std::max(my1, y); }
+    if (mx1 < 0) return;
+    int ox = (w - (mx1 - mx0 + 1)) / 2 - mx0, oy = (h - (my1 - my0 + 1)) / 2 - my0;   // ink box centred, as the GDI path does
+    for (int y = 0; y < bh; y++)
+        for (int x = 0; x < bw; x++) {
+            int g = buf[(size_t)y * bw + x], tx = x + ox, ty = y + oy;
+            if (g && tx >= 0 && ty >= 0 && tx < w && ty < h) cv_put(c, (int)x0 + tx, (int)y0 + ty, rgb, g / 255.0f);
+        }
+}
+#else
 // text through GDI: grey antialiased coverage becomes alpha
 static HDC icon_dc = nullptr;
 static HFONT icon_font(int px) {   // kept: one per size
@@ -412,6 +510,7 @@ static void cv_text(Cv& c, float x0, float y0, float x1, float y1, const wchar_t
     SelectObject(icon_dc, of);
     SelectObject(icon_dc, ob); DeleteObject(bm);
 }
+#endif
 
 static void icon_label(uint32_t code, wchar_t* s, int n) {
     uint32_t t = code >> 24, v = code & 0xFFFFFF;
@@ -743,6 +842,7 @@ bool icons_compose(int page, uint32_t id, int w0, int h0, int w, int h, const ui
     if (pk) { ic_mode = icon_mode_pl[pk]; ic_fam = icon_fam_pl[pk]; ic_held = icon_held_pl[pk]; ic_follow = icon_follow_pl[pk]; }
     else { ic_mode = pl_mode[0]; ic_fam = pl_family[0]; ic_held = icon_held.load(); ic_follow = icon_follow.load(); }
     if (icon_force_ep) { ic_held = icon_force_held; ic_follow = icon_force_follow; }
+    if (ic_mode == 2) return false;   // touch screen (SDL): the on-screen buttons are the PSP's, the game's glyphs stay
     auto& vs = icon_done[id ^ ((uint32_t)pk << 28)];
     auto give = [&](const IconDone& d) { if (!d.any) return false; *ow = d.w; *oh = d.h; *opx = d.px.data(); return true; };
     for (size_t i = 0; ep && i < vs.size(); i++) if (vs[i]->ep == ep) { auto d = vs[i]; vs.erase(vs.begin() + (long)i); vs.insert(vs.begin(), d); return give(*d); }
@@ -890,7 +990,7 @@ int icons_glyph_of(uint32_t code) {
 
 // returns a guest copy of the string with its combos rewritten, or 0 to keep it
 uint32_t icons_text(uint32_t s) {
-    if (!patch_button_icons.val || !psp_mem || s < 0x08800000u || s >= 0x0FF00000u) return 0;
+    if (!patch_button_icons.val || !psp_mem || s < 0x08800000u || s >= 0x0FF00000u || pl_mode[0] == 2) return 0;
     auto glyph = [](uint16_t ch) { return ch >= 0xFF68 && ch <= 0xFF7E; };
     uint16_t in[512];
     int n = 0;

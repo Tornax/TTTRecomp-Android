@@ -4,8 +4,16 @@
 // time, so neither -lopengl32 nor system headers are needed.
 // One translation unit defines TTT_GL_IMPL before including this file.
 
+#include "platform.h"
+#if TTT_HAS_GL
 #ifdef _WIN32
 #include <windows.h>
+typedef HWND TttGlWindow;
+#else
+#include <SDL.h>
+#include <dlfcn.h>
+typedef SDL_Window* TttGlWindow;
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -250,19 +258,29 @@ typedef struct __GLsync* GLsync;
 TTT_GL_FUNCS
 #undef X
 
-bool gl_init(HWND h);
+bool gl_init(TttGlWindow h);
 bool gl_here();
 void gl_swap();
 bool gl_ready();
 GLuint gl_program(const char* vs, const char* fs);
 void gl_prewarm(const char* vs, const char* fs);
 void* gl_proc(const char* n);
+#ifndef _WIN32
+void gl_attributes();
+bool gl_is_es();
+bool gl_fbfetch();   // ES context with GL_EXT_shader_framebuffer_fetch (a shader reads its own target pixel)
+bool gl_activate_main();
+bool gl_is_current_main();   // the window's main context is current on this thread (true when it cannot be asked)
+SDL_Window* gl_window();
+#endif
 
 #ifdef TTT_GL_IMPL
 
 #define X(ret, nombre, args) T_##nombre nombre = nullptr;
 TTT_GL_FUNCS
 #undef X
+
+#ifdef _WIN32
 
 typedef HGLRC(__stdcall* T_create_attribs)(HDC, HGLRC, const int*);
 typedef BOOL(__stdcall* T_swap_interval)(int);
@@ -387,14 +405,306 @@ bool gl_here() {
     return false;
 }
 
+#else  // SDL2: window and contexts from SDL, functions through SDL_GL_GetProcAddress
+
+#define GL_RESERVA 4
+static SDL_Window* gl_win = nullptr;
+static SDL_GLContext gl_rc = nullptr;
+static bool gl_ok = false;
+static bool gl_es = false;
+static std::thread::id gl_main_thread;
+static std::mutex gl_mtx;
+static thread_local SDL_GLContext gl_rc_thread = nullptr;
+static SDL_GLContext gl_pool[GL_RESERVA] = {nullptr, nullptr, nullptr, nullptr};
+static bool gl_pool_warned = false;
+
+// TTT_NATIVE_EGL=1 (Termux, for profiling): the phone's own GLES driver draws offscreen into a pbuffer instead of
+// Mesa on the X window. Nothing reaches the screen; frames are paced by a fence two frames back (like a swap chain)
+static int ne_w = 0, ne_h = 0;
+#ifdef __ANDROID__
+static void* ne_egl = nullptr; static void* ne_gles = nullptr; static void* ne_dpy = nullptr; static void* ne_surf = nullptr;
+static bool ne_on() { static int v = -1; if (v < 0) { const char* e = getenv("TTT_NATIVE_EGL"); v = e && *e == '1' ? 1 : 0; } return v > 0; }
+#else
+static bool ne_on() { return false; }
+static void* ne_egl = nullptr; static void* ne_gles = nullptr; static void* ne_dpy = nullptr; static void* ne_surf = nullptr;
+#endif
+static void* gl_find(const char* n) {
+    if (ne_on()) {
+        void* p = ne_gles ? dlsym(ne_gles, n) : nullptr;
+        if (!p && ne_egl) { typedef void* (*T)(const char*); static T gpa = (T)dlsym(ne_egl, "eglGetProcAddress"); if (gpa) p = gpa(n); }
+        return p;
+    }
+    return SDL_GL_GetProcAddress(n);
+}
+
+// OpenGL ES stand-ins for the three desktop calls it lacks
+typedef void (*T_es_cdf)(GLfloat);
+typedef void (*T_es_dbs)(GLsizei, const GLenum*);
+typedef void (*T_es_tsm)(GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLboolean);
+static T_es_cdf es_cdf = nullptr; static T_es_dbs es_dbs = nullptr; static T_es_tsm es_tsm = nullptr;
+static void es_clear_depth(double d) { es_cdf((GLfloat)d); }
+static void es_draw_buffer(GLenum b) { es_dbs(1, &b); }
+// every caller allocates a fresh texture name, so immutable storage is equivalent
+static void es_tex_ms(GLenum t, GLsizei n, GLenum f, GLsizei w, GLsizei h, GLboolean fx) { if (es_tsm) es_tsm(t, n, f, w, h, fx); }
+
+bool gl_ready() { return gl_ok; }
+bool gl_is_es() { return gl_es; }
+void* gl_proc(const char* n) { return gl_ok ? gl_find(n) : nullptr; }
+static void ne_swap();
+void gl_swap() { if (!gl_ok) return; if (ne_on()) ne_swap(); else SDL_GL_SwapWindow(gl_win); }
+SDL_Window* gl_window() { return gl_win; }
+// make the window's main context current again (after drawing to another window)
+bool gl_activate_main() {
+    if (!gl_ok) return false;
+    if (ne_on()) { typedef unsigned (*T)(void*, void*, void*, void*); static T mc = (T)dlsym(ne_egl, "eglMakeCurrent"); return mc(ne_dpy, ne_surf, ne_surf, gl_rc_thread ? gl_rc_thread : gl_rc) != 0; }
+    return SDL_GL_MakeCurrent(gl_win, gl_rc_thread ? gl_rc_thread : gl_rc) == 0;
+}
+
+// The window must have been created with SDL_WINDOW_OPENGL and the attributes set by gl_attributes()
+void gl_attributes() {
+    const char* e = getenv("TTT_GLES");
+    gl_es = e && *e == '1';
+#ifdef __ANDROID__
+    gl_es = !(e && *e == '0');   // Android: ES unless TTT_GLES=0 asks for desktop GL (Mesa in Termux has both)
+#endif
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, gl_es ? SDL_GL_CONTEXT_PROFILE_ES : SDL_GL_CONTEXT_PROFILE_CORE);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, gl_es ? 0 : 3);
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
+    SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
+    SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
+    SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8);
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
+}
+
+// EGL straight from the library SDL already loaded (no link dependency): Android's SDL backend treats
+// SDL_GL_MakeCurrent(nullptr, ctx) as "release the context" (it makes nothing current and still returns 0)
+static void* gl_egl_sym(const char* n) {
+    if (ne_on()) return ne_egl ? dlsym(ne_egl, n) : nullptr;
+    static void* lib = dlopen("libEGL.so", RTLD_NOW | RTLD_NOLOAD);
+    if (!lib) lib = dlopen("libEGL.so.1", RTLD_NOW | RTLD_NOLOAD);
+    return lib ? dlsym(lib, n) : nullptr;
+}
+static void* gl_egl_dpy = nullptr;
+// 1 when r is this thread's current EGL context, 0 when not, -1 when there is no EGL to ask (GLX)
+static int gl_egl_is_current(SDL_GLContext r) {
+    typedef void* (*T)();
+    static T f = (T)gl_egl_sym("eglGetCurrentContext");
+    return f ? (f() == (void*)r ? 1 : 0) : -1;
+}
+static bool gl_egl_surfaceless(SDL_GLContext r) {
+    typedef unsigned (*T)(void*, void*, void*, void*);
+    static T f = (T)gl_egl_sym("eglMakeCurrent");
+    return f && gl_egl_dpy && f(gl_egl_dpy, nullptr, nullptr, (void*)r) && gl_egl_is_current(r) == 1;
+}
+bool gl_is_current_main() { return gl_ok && (ne_on() || gl_egl_is_current(gl_rc_thread ? gl_rc_thread : gl_rc) != 0); }
+
+// TTT_GLDEBUG=1: the driver's own error messages (KHR_debug, core in ES 3.2 and GL 4.3), each distinct one printed once
+typedef void (*T_gl_dbg_cb)(GLenum, GLenum, GLuint, GLenum, GLsizei, const GLchar*, const void*);
+static void gl_debug_msg(GLenum src, GLenum type, GLuint id, GLenum sev, GLsizei, const GLchar* msg, const void*) {
+    static std::mutex mx; static std::map<std::string, int> seen; static int total = 0;
+    if (sev == 0x826B) return;   // GL_DEBUG_SEVERITY_NOTIFICATION
+    std::lock_guard<std::mutex> g(mx);
+    std::string k(msg ? msg : "");
+    if (++seen[k] > 1 || total >= 300) return;
+    total++;
+    printf("gl depuracion: tipo 0x%X gravedad 0x%X id %u: %s\n", type, sev, id, k.c_str());
+    fflush(stdout);
+}
+static void gl_debug_enable() {
+    const char* e = getenv("TTT_GLDEBUG");
+    if (!(e && *e == '1')) return;
+    typedef void (*T_cb)(T_gl_dbg_cb, const void*);
+    T_cb f = (T_cb)gl_find(gl_es ? "glDebugMessageCallbackKHR" : "glDebugMessageCallback");
+    if (!f) f = (T_cb)gl_find("glDebugMessageCallback");
+    if (!f) { printf("gl: sin glDebugMessageCallback\n"); return; }
+    glEnable(0x92E0);   // GL_DEBUG_OUTPUT
+    glEnable(0x8242);   // GL_DEBUG_OUTPUT_SYNCHRONOUS
+    f(gl_debug_msg, nullptr);
+}
+
+static bool ne_init(SDL_Window* h) {
+    ne_egl = dlopen("/system/lib64/libEGL.so", RTLD_NOW | RTLD_LOCAL);
+    ne_gles = dlopen("/system/lib64/libGLESv3.so", RTLD_NOW | RTLD_LOCAL);
+    if (!ne_egl || !ne_gles) { printf("gl nativo: dlopen fallo: %s\n", dlerror()); return false; }
+    typedef void* (*T_gd)(void*); typedef unsigned (*T_ei)(void*, int*, int*); typedef unsigned (*T_ba)(unsigned);
+    typedef unsigned (*T_cc)(void*, const int*, void**, int, int*); typedef void* (*T_ps)(void*, void*, const int*);
+    typedef void* (*T_cx)(void*, void*, void*, const int*); typedef unsigned (*T_mc)(void*, void*, void*, void*);
+    T_gd gd = (T_gd)dlsym(ne_egl, "eglGetDisplay"); T_ei ei = (T_ei)dlsym(ne_egl, "eglInitialize"); T_ba ba = (T_ba)dlsym(ne_egl, "eglBindAPI");
+    T_cc cc = (T_cc)dlsym(ne_egl, "eglChooseConfig"); T_ps ps = (T_ps)dlsym(ne_egl, "eglCreatePbufferSurface");
+    T_cx cx = (T_cx)dlsym(ne_egl, "eglCreateContext"); T_mc mc = (T_mc)dlsym(ne_egl, "eglMakeCurrent");
+    ne_dpy = gd(nullptr); int ma = 0, mi = 0;
+    if (!ne_dpy || !ei(ne_dpy, &ma, &mi)) { printf("gl nativo: eglInitialize fallo\n"); return false; }
+    ba(0x30A0);   // EGL_OPENGL_ES_API
+    const int ca[] = {0x3033, 0x0001 /*PBUFFER*/, 0x3040, 0x0040 /*ES3*/, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3025, 24, 0x3026, 8, 0x3038};
+    void* cf = nullptr; int nc = 0;
+    if (!cc(ne_dpy, ca, &cf, 1, &nc) || !nc) { printf("gl nativo: sin configuracion\n"); return false; }
+    int w = 0, hh = 0; SDL_GetWindowSize(h, &w, &hh); { const char* e = getenv("TTT_NATIVE_EGL_SIZE"); int a2, b2; if (e && sscanf(e, "%dx%d", &a2, &b2) == 2) { w = a2; hh = b2; } } ne_w = w; ne_h = hh;
+    const int sa[] = {0x3057, w, 0x3056, hh, 0x3038};
+    ne_surf = ps(ne_dpy, cf, sa);
+    const int xa[] = {0x3098, 3, 0x30FB, 2, 0x3038};
+    gl_rc = (SDL_GLContext)cx(ne_dpy, cf, nullptr, xa);
+    if (!ne_surf || !gl_rc) { printf("gl nativo: sin superficie o contexto\n"); return false; }
+    for (int i = 0; i < GL_RESERVA; i++) gl_pool[i] = (SDL_GLContext)cx(ne_dpy, cf, gl_rc, xa);
+    if (!mc(ne_dpy, ne_surf, ne_surf, gl_rc)) { printf("gl nativo: no puedo activar el contexto\n"); return false; }
+    gl_egl_dpy = ne_dpy;
+    printf("gl nativo: driver del telefono fuera de pantalla, %dx%d (EGL %d.%d)\n", w, hh, ma, mi);
+    return true;
+}
+static void ne_swap() {
+    typedef unsigned (*T_sb)(void*, void*); static T_sb sb = (T_sb)dlsym(ne_egl, "eglSwapBuffers");
+    static GLsync f[3] = {nullptr, nullptr, nullptr}; static int k = 0;
+    sb(ne_dpy, ne_surf);
+    static int sync = -1; if (sync < 0) { const char* e = getenv("TTT_NATIVE_SYNC"); sync = e && *e == '1'; }
+    if (sync) { glFinish(); return; }   // the frame waits for its own GPU work (a swap that blocks until the GPU is done)
+    f[k] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0); glFlush();
+    k = (k + 1) % 3;
+    if (f[k]) { glClientWaitSync(f[k], 0x00000001 /*GL_SYNC_FLUSH_COMMANDS_BIT*/, 1000000000ull); glDeleteSync(f[k]); f[k] = nullptr; }   // at most two frames queued
+}
+static bool gl_has_ext(const char* x) {
+    if (!ne_on()) return SDL_GL_ExtensionSupported(x);
+    const char* e = (const char*)glGetString(0x1F03 /*GL_EXTENSIONS*/); size_t n = strlen(x);
+    for (const char* p = e; p && (p = strstr(p, x)); p += n) if ((p == e || p[-1] == ' ') && (p[n] == ' ' || !p[n])) return true;
+    return false;
+}
+bool gl_fbfetch() {
+    static int v = -1;
+    if (v < 0) { const char* e = getenv("TTT_FBFETCH"); v = gl_es && !(e && *e == '0') && gl_has_ext("GL_EXT_shader_framebuffer_fetch"); }
+    return v > 0;
+}
+
+bool gl_init(TttGlWindow h) {
+    printf("gl: runtime compilado %s %s (SDL)\n", __DATE__, __TIME__);
+    gl_win = h;
+    if (ne_on()) { if (!ne_init(h)) return false; goto funcs; }
+    // shared contexts must be created while another context of the group is current
+    SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 0);
+    gl_rc = SDL_GL_CreateContext(h);
+    if (!gl_rc) { printf("gl: no puedo crear el contexto: %s\n", SDL_GetError()); return false; }
+    {
+        typedef void* (*T)();
+        T f = (T)gl_egl_sym("eglGetCurrentDisplay");
+        if (f) gl_egl_dpy = f();
+    }
+    SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
+    int n; n = 0;
+    for (int i = 0; i < GL_RESERVA; i++) {
+        SDL_GL_MakeCurrent(h, gl_rc);
+        gl_pool[i] = SDL_GL_CreateContext(h);
+        if (gl_pool[i]) n++;
+    }
+    if (!n) printf("gl: sin contextos compartidos (%s)\n", SDL_GetError());
+    if (SDL_GL_MakeCurrent(h, gl_rc) != 0) { printf("gl: no puedo activar el contexto: %s\n", SDL_GetError()); return false; }
+funcs:
+#define X(ret, nombre, args) nombre = (T_##nombre)gl_find(#nombre);
+    TTT_GL_FUNCS
+#undef X
+    {   // what the driver gave decides: Mesa EGL on Termux:X11 answers a desktop request with an ES context
+        const char* ver = glGetString ? (const char*)glGetString(GL_VERSION) : nullptr;
+        gl_es = ver && strstr(ver, "OpenGL ES") != nullptr;
+    }
+    if (gl_es) {
+        es_cdf = (T_es_cdf)gl_find("glClearDepthf");
+        es_dbs = (T_es_dbs)gl_find("glDrawBuffers");
+        es_tsm = (T_es_tsm)gl_find("glTexStorage2DMultisample");
+        if (es_cdf) glClearDepth = es_clear_depth;
+        if (es_dbs) glDrawBuffer = es_draw_buffer;
+        glTexImage2DMultisample = es_tex_ms;
+        if (!es_tsm) printf("gl: sin glTexStorage2DMultisample (ES 3.1), MSAA desactivado\n");
+    }
+    const char* missing = nullptr;
+#define X(ret, nombre, args) if (!nombre && !missing) missing = #nombre;
+    TTT_GL_FUNCS
+#undef X
+    if (missing) { printf("gl: falta %s\n", missing); return false; }
+
+    const char* e = getenv("TTT_VSYNC"); int v = e ? atoi(e) : 0;
+    if (!ne_on() && SDL_GL_SetSwapInterval(v > 0 ? -1 : 0) != 0 && v > 0) SDL_GL_SetSwapInterval(1);
+    printf("gl: sincronia vertical %d\n", v);
+    printf("gl: %s | %s | %s\n", (const char*)glGetString(GL_VENDOR),
+           (const char*)glGetString(GL_RENDERER), (const char*)glGetString(GL_VERSION));
+    if (gl_es) {   // what an ES driver lacks of the desktop 3.3 the renderer was written for
+        static const char* EXT[] = {"GL_EXT_blend_func_extended", "GL_EXT_depth_clamp", "GL_EXT_texture_filter_anisotropic",
+                                    "GL_EXT_clip_cull_distance", "GL_EXT_shader_framebuffer_fetch", "GL_OES_surfaceless_context"};
+        std::string have, lack;
+        for (const char* x : EXT) (gl_has_ext(x) ? have : lack) += std::string(" ") + x;
+        printf("gl: extensiones ES, tiene:%s | falta:%s\n", have.empty() ? " -" : have.c_str(), lack.empty() ? " -" : lack.c_str());
+    }
+    gl_debug_enable();
+    gl_main_thread = std::this_thread::get_id();
+    gl_rc_thread = gl_rc;
+    gl_ok = true;
+    return true;
+}
+
+bool gl_here() {
+    if (!gl_ok) return false;
+    if (gl_rc_thread) return true;
+    if (std::this_thread::get_id() == gl_main_thread) { gl_rc_thread = gl_rc; return true; }
+    std::lock_guard<std::mutex> g(gl_mtx);
+    for (int i = 0; i < GL_RESERVA; i++) {
+        if (!gl_pool[i]) continue;
+        SDL_GLContext r = gl_pool[i];
+        gl_pool[i] = nullptr;
+        // EGL: the window surface can only be current on one thread, so worker threads go surfaceless
+        // (they draw to framebuffer objects); WGL-like drivers that refuse it get the window. SDL's word is checked
+        // against EGL because Android's backend "succeeds" without making anything current
+        const char* how = "SDL sin superficie";
+        bool ok = !ne_on() && SDL_GL_MakeCurrent(nullptr, r) == 0 && gl_egl_is_current(r) != 0;
+        if (!ok && (ok = gl_egl_surfaceless(r))) how = "EGL sin superficie";
+        if (!ok && !ne_on() && (ok = SDL_GL_MakeCurrent(gl_win, r) == 0)) how = "con la ventana";
+        if (!ok) continue;
+        gl_rc_thread = r;
+        gl_debug_enable();
+        printf("gl: contexto compartido %d para un hilo nuevo (%s)\n", i, how);
+        return true;
+    }
+    if (!gl_pool_warned) { gl_pool_warned = true; printf("gl: no queda contexto compartido libre (%s)\n", SDL_GetError()); }
+    return false;
+}
+
+#endif  // _WIN32 / SDL
+
+// OpenGL ES contexts (Android, Mesa EGL): the desktop 3.30 shaders get an ES 3.20 header with default precisions.
+// The sources themselves are written in the common subset (explicit conversions, u suffixes).
+#ifndef _WIN32
+static std::string gl_es_source(const char* src) {
+    std::string s(src);
+    size_t p = s.find("#version");
+    if (p == std::string::npos) return s;
+    size_t e = s.find('\n', p);
+    if (e == std::string::npos) e = s.size();
+    s.replace(p, e - p, "#version 320 es\n#extension GL_EXT_blend_func_extended : enable\n"
+              "precision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision highp sampler2DMS;\n"
+              "precision highp usampler2D;\nprecision highp isampler2D;\nprecision highp sampler3D;\nprecision highp sampler2DArray;\n"
+              "precision highp samplerCube;\nprecision highp sampler2DShadow;");
+    // #extension lines of the source must come before the precision statements above
+    size_t hdr = s.find("precision highp float;");
+    for (size_t x; hdr != std::string::npos && (x = s.find("\n#extension", hdr)) != std::string::npos;) {
+        size_t y = s.find('\n', x + 1);
+        std::string line = s.substr(x + 1, (y == std::string::npos ? s.size() : y) - x);
+        if (line.back() != '\n') line += '\n';
+        s.erase(x + 1, line.size());
+        s.insert(hdr, line); hdr += line.size();
+    }
+    return s;
+}
+#endif
+
 static GLuint gl_compile(GLenum type, const char* src) {
     GLuint s = glCreateShader(type);
+#ifndef _WIN32
+    std::string es_src;
+    if (gl_is_es()) { es_src = gl_es_source(src); src = es_src.c_str(); }
+#endif
     glShaderSource(s, 1, &src, nullptr);
     glCompileShader(s);
     GLint ok = 0;
     glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
     if (!ok) {
-        char log[1024];
+        char log[4096];
         glGetShaderInfoLog(s, sizeof(log), nullptr, log);
         printf("gl: error compilando shader: %s\n", log);
         glDeleteShader(s);

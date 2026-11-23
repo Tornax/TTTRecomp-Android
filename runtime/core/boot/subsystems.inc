@@ -6,11 +6,30 @@
 // SetFrameBuf, computes and draws in a few ms and then sleeps until vblank. We sleep before reading, until
 // vblank minus what that span takes (maximum of the last 32 frames) plus a margin.
 static int nvb_last = 1;
+// the last stretch of a wait: whole-millisecond sleeps above the threshold, then (outside Windows, whose timers tick in
+// milliseconds) a precise sleep instead of spinning on the clock. Spinning kept a big core busy ~2 ms twice per frame:
+// no frames gained, but on phones the heat makes the system lower the clocks
+// the sleep ends early when the GL thread publishes a frame (asynchronous present): the loops then yield (frame_step) so
+// the window paints it now instead of after the wait
+void psp_window_sleep_wake(int ms);
+bool psp_window_frame_pending();
+static void wait_tail(double missing, double above, double keep) {
+    if (missing > above) psp_window_sleep_wake((int)((missing - keep) * 1000.0));
+#ifndef _WIN32
+    else if (missing > 0.0003) { struct timespec ts = {0, (long)((missing - 0.00025) * 1e9)}; nanosleep(&ts, nullptr); }
+#endif
+}
 int psp_present_nvb() { return nvb_last; }
 double psp_window_mid_due();
 
+static bool frame_step(double until) {   // a frame the GL thread presented during the wait: the scheduler hook paints it
+    if (!psp_window_frame_pending() || psp_window_clock() >= until) return false;
+    psp_yield();
+    return true;
+}
 // smooth motion: the window's second picture falls inside the game's sleeps; the window paints it on its own thread (scheduler hook)
 static bool mid_step(double until) {
+    if (frame_step(until)) return true;
     static double last = 0;
     double due = psp_window_mid_due();
     if (due <= 0 || due > until || due == last) return false;
@@ -18,7 +37,7 @@ static bool mid_step(double until) {
     for (;;) {
         double missing = due - psp_window_clock();
         if (missing <= 0) break;
-        if (missing > 0.0015) psp_window_sleep((int)((missing - 0.001) * 1000.0));
+        wait_tail(missing, 0.0015, 0.001);
     }
     psp_yield();
     return true;
@@ -47,7 +66,7 @@ static double read_delay() {
         if (mid_step(goal)) continue;
         double missing = goal - psp_window_clock();
         if (missing <= 0) break;
-        if (missing > 0.002) psp_window_sleep((int)((missing - 0.0015) * 1000.0));
+        wait_tail(missing, 0.002, 0.0015);
     }
     return (psp_window_clock() - t0) * 1000.0;
 }
@@ -64,7 +83,7 @@ static void vblank_rate_multi(int nvb) {
         if (vb_current() >= goal) break;
         if (mid_step(vb_origin + (double)goal * vb_period())) continue;
         double missing = vb_origin + (double)goal * vb_period() - psp_window_clock();
-        if (missing > 0.002) psp_window_sleep((int)((missing - 0.0015) * 1000.0));
+        wait_tail(missing, 0.002, 0.0015);
     }
     vb_last = goal;
 }
@@ -84,7 +103,8 @@ static void vblank_rate() {
     for (;;) {
         double missing = t_vb - psp_window_clock();
         if (missing <= 0) break;
-        if (missing > 0.002) psp_window_sleep((int)((missing - 0.0015) * 1000.0));
+        if (frame_step(t_vb)) continue;
+        wait_tail(missing, 0.002, 0.0015);
     }
 }
 

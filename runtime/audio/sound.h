@@ -9,6 +9,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <mmsystem.h>
+#elif defined(TTT_SDL) && TTT_SDL
+#include <SDL.h>
 #endif
 
 // Sound: sceSas mixer (ADPCM VAG, PCM, noise, ADSR envelopes) and waveOut output.
@@ -121,6 +123,55 @@ static int snd_send(const int16_t* pcm) {
         }
     }
     return 0;
+}
+#elif defined(TTT_SDL) && TTT_SDL
+// SDL push queue: blocks go in with SDL_QueueAudio, the device callback inside SDL drains them
+static SDL_AudioDeviceID snd_dev = 0;
+static long long snd_queued_total = 0;   // samples ever queued
+
+static int snd_open() {
+    if (snd_dev) return 1;
+    if (!SDL_WasInit(SDL_INIT_AUDIO) && SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
+        snd_enabled = 0;
+        printf("sound: SDL audio no arranca (%s), audio desactivado\n", SDL_GetError());
+        fflush(stdout);
+        return 0;
+    }
+    SDL_AudioSpec want, have;
+    SDL_zero(want);
+    want.freq = snd_rate;
+    want.format = AUDIO_S16SYS;
+    want.channels = 2;
+    want.samples = (Uint16)snd_block;
+    snd_dev = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
+    if (!snd_dev) {
+        snd_enabled = 0;
+        printf("sound: SDL no abre el audio a %d Hz (%s), audio desactivado\n", snd_rate, SDL_GetError());
+        fflush(stdout);
+        return 0;
+    }
+    SDL_PauseAudioDevice(snd_dev, 0);
+    printf("sound: SDL audio (%s) a %d Hz, bloque %d muestras, cola %d\n", SDL_GetCurrentAudioDriver(), have.freq, snd_block, snd_queue);
+    fflush(stdout);
+    return 1;
+}
+
+static int snd_pending() {
+    if (!snd_dev) return 0;
+    Uint32 q = SDL_GetQueuedAudioSize(snd_dev), b = (Uint32)snd_block * 4;
+    return (int)((q + b - 1) / b);
+}
+
+static long long snd_played() {
+    if (!snd_dev) return 0;
+    return snd_queued_total - (long long)(SDL_GetQueuedAudioSize(snd_dev) / 4);
+}
+
+static int snd_send(const int16_t* pcm) {
+    if (!snd_dev || snd_pending() >= SND_NBUF) return 0;
+    if (SDL_QueueAudio(snd_dev, pcm, (Uint32)snd_block * 4) != 0) return 0;
+    snd_queued_total += snd_block;
+    return 1;
 }
 #else
 static int snd_pending() { return 0; }

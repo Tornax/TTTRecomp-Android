@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Personal APK of the port: the native code is translated from the user's own EBOOT, so this APK must not be shared.
+     Based on SDL2's android-project template. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="local.tttrecomp.port"
+    android:versionCode="1"
+    android:versionName="0.1">
+
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="34" />
+    <uses-feature android:glEsVersion="0x00030002" android:required="true" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- the game data (game/, assets/) is read from /storage/emulated/0/TTTRecomp -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+
+    <application android:label="TTTRecomp"
+        android:allowBackup="false"
+        android:extractNativeLibs="true"
+        android:hardwareAccelerated="true"
+        android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+        <!-- Any SDL_ENV.* entry makes SDLActivity.getManifestEnvironmentVariables() report success, so SDL_getenv stops
+             calling into Java on every lookup (it would from the game's fiber stacks, which Android's runtime rejects) -->
+        <meta-data android:name="SDL_ENV.TTT_APK" android:value="1" />
+        <activity android:name="local.tttrecomp.port.TTTActivity"
+            android:label="TTTRecomp"
+            android:alwaysRetainTaskState="true"
+            android:launchMode="singleInstance"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:preferMinimalPostProcessing="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
