@@ -1,9 +1,14 @@
 # Pendiente (lista para retomar)
 
-Actualizado: 2026-11-23. Rama `android-port` (commit local 39cf925 + merge de upstream en curso). Detalle de cada tema en `PLAN_HILO_GE.md`, `NOTAS.md` y
+Actualizado: 2026-11-23. Rama `android-port`: commit local 39cf925 + merge de upstream 00d908b (sin push). Detalle de cada tema en `PLAN_HILO_GE.md`, `NOTAS.md` y
 `ROADMAP_ANDROID.md`. Orden sugerido de arriba abajo.
 
-## 1. Seguir probando en el teléfono (APK 13:21, 2026-11-23)
+## 1. Seguir probando en el teléfono (APK 14:57, 2026-11-23: merge con upstream)
+
+APK 14:57 = la 13:21 + upstream 732dd81 (selección BT3, fase de mapa BT3, personajes con clave, creador de mods...).
+- [ ] Partida normal y un combate: que nada se haya roto con el merge.
+- [ ] Opcional: `TTT_SEL_STYLE=1` en `graphics.cfg` y Entrenamiento → Free Training (selección estilo BT3).
+
 
 En `/sdcard/TTTRecomp/TTTRecomp.apk`: B5 (presentación asíncrona) + limpieza del diagnóstico, sin cambios de comportamiento.
 La APK 13:00 (B5) ya se probó: ~5,5 min, mediana 60 fps, sin fallos (`run_android.1300.log`), pero el usuario jugó poco.
@@ -52,7 +57,7 @@ El usuario prefiere terminarla del todo, pensando en un posible modo de 120 fps.
   teléfono caliente): haría falta resolución x2 o menos efectos. La lógica a 120 necesitaría un parche como `patch_60fps.py`
   (cosa de upstream) o cuadros intermedios.
 
-## 4. Actualizar con upstream (origin/main 732dd81, 32 commits): en curso (2026-11-23)
+## 4. Actualizar con upstream (origin/main 732dd81, 32 commits): hecho (2026-11-23, APK 14:57)
 
 - [x] Commit local de nuestro trabajo: `39cf925` en `android-port` (sin push; identidad local neutra en `.git/config`).
       Fuera del commit (`.git/info/exclude`): `build_state.json`, `tools/at3_to_wav` (binario), `android/backup/` (dato del juego).
@@ -66,12 +71,15 @@ El usuario prefiere terminarla del todo, pensando en un posible modo de 120 fps.
       `select_menu.inc` y `scene3d.inc` no usan Win32.
 - [x] Parches de `android/upstream/`: `outline_fix`, `vfpu_fp_contract` y `map_light_far_fix` NO están en upstream y
       aplican limpio sobre 732dd81. `bar_name_fix` queda sustituido.
-- [ ] Regenerar `generated/src` (`recomp.txt` +8 líneas en `[wrappers]`, `patch_roster.py` cambiado) y compilar:
-      `build_from_iso.py --iso .../Game2.iso --eboot .../ULUS10537_EBOOT.BIN --root . --resume --until compilar --jobs 2`.
-- [ ] Paso de assets (parche nuevo `free_mp_navbar.txt`) y `android/install_data.sh` (game/, assets/, games/ con
-      `games/ttt/select_bt3/`).
-- [ ] Probar en Termux: selección estilo BT3 y 3D, fase de mapa BT3, metal con Cel BT3, un combate; `TTT_GLGUARD=1`.
-- [ ] Sacar una APK nueva.
+- [x] Regenerar `generated/src` (`recomp.txt` +8 líneas en `[wrappers]`, `patch_roster.py` cambiado) y compilar, sin errores:
+      `build_from_iso.py --iso ~/storage/shared/Game1/Game2/Game2/Game2.iso --eboot .../ULUS10537_EBOOT.BIN --root . --resume
+      --until compilar --jobs 2` (luego sin `--until` para el paso de assets).
+- [x] Assets: 17 parches nuevos (`free_mp_navbar.txt`), 0 fallos; `install_data.sh` hecho (game/, assets/, games/).
+- [x] Probado en Termux con `TTT_GLGUARD=1` (sin avisos): combate con y sin `TTT_GE_SPLIT`, selección 3D, selección
+      estilo BT3. Upstream solo activa el estilo BT3 (`TTT_SEL_STYLE=1`) en Entrenamiento → Free Training y en
+      Multijugador → Local con 2 humanos o más; en Free Battle sigue la selección del juego.
+- [ ] Metal de Cel BT3: sin probar (hacen falta personajes BT3 con tablas de metal; ninguno instalado).
+- [x] APK 14:57 en `/sdcard/TTTRecomp/TTTRecomp.apk`.
 - Reglas: conservar CRLF en los ficheros CRLF (Python en modo binario o con `newline=''`).
 
 ## 5. Otros pendientes del roadmap (sin prisa)
