@@ -21,9 +21,11 @@ bool psp_original_exists(int k, int kind);
 enum { IDR_NEW = 3200, IDR_COPY, IDR_FORM, IDR_DEL, IDR_MOD_L, IDR_MOD, IDR_RESET, IDR_TITLE, IDR_SUB, IDR_ID_L, IDR_ID, IDR_SYS_L, IDR_SYS,
        IDR_BASE_L, IDR_BASE, IDR_N_L0, IDR_N_L1, IDR_N_L2, IDR_N0, IDR_N1, IDR_N2, IDR_IMG_L, IDR_IMG0, IDR_IMG1, IDR_IMG2, IDR_IMG3,
        IDR_F_L, IDR_F0, IDR_F1, IDR_F2, IDR_F3, IDR_F4, IDR_F5, IDR_F6, IDR_F7, IDR_D_L, IDR_D0, IDR_D1, IDR_D2, IDR_D3, IDR_T0, IDR_T1, IDR_T2, IDR_T3, IDR_CPREV, IDR_CNAME, IDR_CNEXT, IDR_LANG0, IDR_LANG1, IDR_LANG2, IDR_LANG3, IDR_INFO, IDR_GRID, IDR_FORMS_L, IDR_FORMS, IDR_SUM,
-       IDR_PG0, IDR_PG1, IDR_LT0, IDR_LT1, IDR_LT2, IDR_LN0, IDR_LB0 = IDR_LN0 + 9, IDR_LHELP = IDR_LB0 + 9, IDR_FTL, IDR_FTC, IDR_FTN0, IDR_FTN1, IDR_FT0, IDR_FT1, IDR_PCM, IDR_LAST };   // label boxes: kind * 3 + lang (name, form right, form left; en, es)
+       IDR_PG0, IDR_PG1, IDR_LT0, IDR_LT1, IDR_LT2, IDR_LN0, IDR_LB0 = IDR_LN0 + 9, IDR_LHELP = IDR_LB0 + 9, IDR_FTL, IDR_FTC, IDR_FTN0, IDR_FTN1, IDR_FT0, IDR_FT1, IDR_PCM, IDR_PG2, IDR_PINFO, IDR_PCPREV, IDR_PCNAME, IDR_PCNEXT, IDR_PUNDO, IDR_PVIEW, IDR_PS0, IDR_PS_END = IDR_PS0 + 16, IDR_CN0, IDR_CN1, IDR_LAST };   // label boxes: kind * 3 + lang (name, form right, form left; en, es)
 
-struct ReChar { bool pcm = false; int sysid = -1, donor = 3; std::string id, name[3], img[4], file[14], bt3[10], dmg[10], tex1[10]; std::map<std::string, std::string> lang; };   // tex1: level 1 damage textures per colour ("on" = made on export, "mod:" = on disk)   // dmg: damaged costume per colour ("ttt:", "bt3:" or "dir:")   // file: "ttt:" pak or "dir:" folder; bt3: BT3 paks over a folder (\n)
+struct ReRefs { std::string tfk[4], fuk[3][2]; std::vector<roster::VsLine> vs;   // characters named by key or id (roster.txt transform, fusion_N, intro, victory)
+    bool any() const { for (auto& k : tfk) if (!k.empty()) return true; for (auto& f : fuk) if (!f[0].empty() || !f[1].empty()) return true; return !vs.empty(); } };
+struct ReChar { bool pcm = false, keyed = false; std::string raw; int sysid = -1, donor = 3; std::string id, name[3], img[4], file[14], bt3[10], dmg[10], tex1[10], cname[10][2]; std::map<std::string, std::string> lang; };   // cname: optional colour names (EN, ES)   // tex1: level 1 damage textures per colour ("on" = made on export, "mod:" = on disk)   // dmg: damaged costume per colour ("ttt:", "bt3:" or "dir:")   // file: "ttt:" pak or "dir:" folder; bt3: BT3 paks over a folder (\n)
 struct ReOrig { std::string name[3]; int newid = -1; };   // an original character: own names, own BT3 id
 struct ReItem { int sys, kind; };
 struct ReGrid { HWND h = nullptr; int mode = 0, cols = 4, scroll = 0, sel = -1, marker = -1; std::vector<ReItem> items; int locked = -1; int cw = 118, ch = 98, iw = 110, ih = 62; };   // mode 2 picker, 3 label picker
@@ -62,6 +64,7 @@ static ReGrid re_main, re_forms, re_pick;
 static std::vector<std::vector<int>> re_cells, re_vanilla;
 static std::vector<ReChar> re_chars;
 static std::map<int, ReOrig> re_orig;
+static std::map<int, ReRefs> re_refs;
 static std::map<int, std::array<std::string, 2>> re_ftab;   // transformation texts (names as text): id < 100 a game row given another text, >= 100 new
 static std::map<int, int> re_fref;   // character -> transformation text id it was given (-1 none)
 int psp_form_row(int menu);
@@ -87,11 +90,22 @@ static bool re_dropped(const std::string& src) {
 static void re_drop_mod(const std::string& v) {
     for (size_t a = 4; a < v.size();) { size_t b = v.find('\n', a); std::string p = v.substr(a, b == std::string::npos ? std::string::npos : b - a); re_gone.insert(re_norm(p)); re_gone.insert(re_norm(p + ".pak")); a = b == std::string::npos ? v.size() : b + 1; }
 }
-static int re_page = 0, re_pick_k = 0, re_pick_l = 0;
-static const int RE_L_IMPORT = -20, RE_L_DEFAULT = -21, RE_L_NONE = -22;
+static int re_page = 0, re_spage = 0, re_pick_k = 0, re_pick_l = 0;   // re_spage: General or Labels in the Select screen page
+static const int RE_L_IMPORT = -20, RE_L_DEFAULT = -21, RE_L_NONE = -22, RE_P_NONE = -23;
 static int re_cur = -1, re_form = -1, re_pick_choice = -3;
 static bool re_layout_set = false, re_filling = false, re_ready = false, re_pick_open = false;
 static std::string re_mod_src, re_mod_root;
+static void pe_panel(int s);
+static void pe_side_cmd(int id);
+static int re_view = 0;   // 0 Characters page, 1 Select screen page
+static const int RE_DX = 868, RE_DY = -18;   // General and Labels: right column of the Select screen page
+static void re_view_apply();
+struct ReRow { int y, h; std::wstring label; int btn = -1, frame = -1; bool cap = false; };
+static std::vector<ReRow> re_grows;   // General page rows (painted by the creator: labels, lines, file states)
+static std::map<int, int> re_st;   // file buttons: 0 none, 1 game, 2 this mod, 3 set now
+static void re_general_layout(int s, bool nw, bool orig, bool base, bool chg);
+static void pe_reset();
+static bool pe_any();
 static HWND re_pick_w = nullptr;
 static struct { ReGrid* src = nullptr; int idx = -1; bool on = false; POINT p0{}; ReGrid* tgt = nullptr; } re_drag;
 
@@ -280,6 +294,7 @@ static void re_lab_bitmaps_drop() {
 static std::wstring re_lab_special(int v) {
     if (v == RE_L_IMPORT) return L"Import PNG...";
     if (v == RE_L_NONE) return L"Empty";
+    if (v == RE_P_NONE) return L"None";
     int s = re_selected();
     if (re_pick_k == 0 && re_find(s) && re_parent(s) >= 0) return L"Inherit from " + mw_w(re_label(re_parent(s)));
     return re_find(s) ? L"Default" : L"Game's own";
@@ -323,10 +338,10 @@ static bool re_has_content() {
     for (auto& o : re_ochar) {   // files of originals (colours, SFX, voices, damaged, level 1 textures)
         own = own || o.second.pcm;
         for (auto& v : o.second.file) own = own || !v.empty();
-        for (int j = 0; j < RE_COLS; j++) own = own || !o.second.dmg[j].empty() || !o.second.tex1[j].empty();
+        for (int j = 0; j < RE_COLS; j++) own = own || !o.second.dmg[j].empty() || !o.second.tex1[j].empty() || !o.second.cname[j][0].empty() || !o.second.cname[j][1].empty();
         for (auto& l : o.second.lang) own = own || !l.second.empty();
     }
-    return !re_chars.empty() || !re_orig.empty() || re_layout_set || lab || own;
+    return !re_chars.empty() || !re_orig.empty() || re_layout_set || lab || own || pe_any();
 }
 static std::string re_form_keys(int s) { auto f = re_fref.find(s); return f == re_fref.end() ? "" : "form = " + (f->second < 0 ? std::string("none") : std::to_string(f->second)) + "\n"; }
 static int re_form_eff(int s, int depth = 0) {   // the text id a character shows: given, an original's own row, a transformation's base's
@@ -358,7 +373,7 @@ static void re_form_fill(int s) {   // the list of texts (the game's rows and th
 static bool re_has_roster() {   // something only roster.txt can say (originals' files alone travel as Packfile content)
     bool lab = false;
     for (auto& x : re_lab) lab = lab || re_lab_any(x.first);
-    return !re_chars.empty() || !re_orig.empty() || re_layout_set || lab || !re_ftab.empty() || !re_fref.empty();
+    return !re_chars.empty() || !re_orig.empty() || re_layout_set || lab || !re_ftab.empty() || !re_fref.empty() || !re_refs.empty();
 }
 static void re_drop_unused() {   // a new character without any cell is gone (the game would add it again before Random)
     for (size_t i = 0; i < re_chars.size();) {
@@ -589,6 +604,7 @@ static void re_rebuild() {
     if (re_cur >= 0) SetWindowTextW(GetDlgItem(cm, IDR_FORMS_L), (L"Transformations of " + mw_w(re_label(re_cells[re_cur][0]))).c_str());
     else SetWindowTextW(GetDlgItem(cm, IDR_FORMS_L), L"Transformations");
     re_panel();
+    re_view_apply();
 }
 static void re_select(ReGrid& g, int i) {
     if (&g == &re_main) { re_cur = i; re_form = -1; }
@@ -641,19 +657,37 @@ static void re_remove() {
     re_drop_unused();
     re_rebuild();
 }
+// keyed characters ([character Key]): the editor uses the id the game gives that key when installed, else the first free one from 161
+static int re_key_id(const std::string& key) {
+    auto& d = roster::defs();
+    for (auto& c : d.chars) if (!c.key.empty() && c.sysid >= roster::SYS && roster::low(c.key) == roster::low(key) && !re_find(c.sysid)) return c.sysid;
+    for (int i = roster::SYS; i < roster::ALL; i++) {
+        bool used = re_find(i) != nullptr;
+        for (auto& c : d.chars) used = used || c.sysid == i;
+        if (!used) return i;
+    }
+    return -1;
+}
+static void re_move_id(int a, int b) {   // a character's editor data follows its new id
+    re_bitmaps_drop(a);
+    for (auto& cell : re_cells) for (auto& x : cell) if (x == a) x = b;
+    auto l = re_lab.find(a); if (l != re_lab.end()) { re_lab[b] = l->second; re_lab.erase(a); }
+    auto f = re_fref.find(a); if (f != re_fref.end()) { re_fref[b] = f->second; re_fref.erase(a); }
+    auto r = re_refs.find(a); if (r != re_refs.end()) { re_refs[b] = r->second; re_refs.erase(a); }
+}
 static int re_new_char() {
-    if ((int)re_chars.size() >= roster::NEW) { cm_notify(L"No free BT3 ids left"); return -1; }
+    int nk = 0; for (auto& o : re_chars) nk += o.keyed;
+    if (nk >= roster::DYN) { cm_notify(L"No room for more new characters (" + std::to_wstring(roster::DYN) + L" at once)"); return -1; }
     ReChar c;
-    c.sysid = re_free_id();
-    if (c.sysid < 0) return -1;
-    std::string base = re_bt3_name(c.sysid), id;
-    for (char ch : base) id += isalnum((unsigned char)ch) ? ch : '_';
-    if (!roster::valid_id(id)) id = "Character_" + std::to_string(c.sysid);
-    auto dup = [&](const std::string& x) { for (auto& o : re_chars) if (o.id == x) return true; return false; };
+    c.keyed = true;
+    std::string id = "New_Character";
+    auto dup = [&](const std::string& x) { for (auto& o : re_chars) if (roster::low(o.id) == roster::low(x)) return true; return false; };
     std::string cand = id;
     for (int k = 2; dup(cand); k++) cand = id + "_" + std::to_string(k);
     id = cand;
     c.id = id;
+    c.sysid = re_key_id(id);
+    if (c.sysid < 0) { cm_notify(L"No room for more new characters"); return -1; }
     re_chars.push_back(c);
     return c.sysid;
 }
@@ -715,8 +749,8 @@ static void re_action(int id) {
 #ifndef EM_SETCUEBANNER
 #define EM_SETCUEBANNER 0x1501
 #endif
-static int re_page_of(int id) { return id >= IDR_SUB && id <= IDR_INFO ? 0 : id >= IDR_LT0 && id <= IDR_FT1 ? 1 : -1; }
-static void re_show(int id, bool on) { HWND c = GetDlgItem(cm, id); int pg = re_page_of(id); if (c) ShowWindow(c, on && cm_tab == 1 && (pg < 0 || pg == re_page) ? SW_SHOW : SW_HIDE); }
+static int re_page_of(int id) { return (id >= IDR_SUB && id <= IDR_INFO) || id == IDR_CN0 || id == IDR_CN1 ? 0 : id >= IDR_LT0 && id <= IDR_FT1 ? 1 : id >= IDR_PINFO && id < IDR_PS_END ? 2 : id == IDR_PCM ? 0 : -1; }
+static void re_show(int id, bool on) { HWND c = GetDlgItem(cm, id); int pg = re_page_of(id); if (c) ShowWindow(c, on && cm_tab == 1 && (pg < 0 || (pg == re_page && (pg == 2) == (re_view == 0))) ? SW_SHOW : SW_HIDE); }
 static void re_set_text(int id, const std::string& t) {
     HWND c = GetDlgItem(cm, id);
     wchar_t cur[1024] = L""; GetWindowTextW(c, cur, 1024);
@@ -737,8 +771,19 @@ static bool re_is_mod(const std::string& v) {
     std::string r = re_norm(re_mod_root + "/" + re_mod_src) + "/", p = re_norm(v.substr(4, v.find('\n') == std::string::npos ? std::string::npos : v.find('\n') - 4));
     return !p.compare(0, r.size(), r);
 }
+static bool re_row_btn(int id) { return id == IDR_F0 || (id >= IDR_F4 && id <= IDR_F7) || id == IDR_D0 || id == IDR_T0 || (id >= IDR_LANG0 && id <= IDR_LANG3); }
 static void re_mark(int id, bool on, bool exists = false, bool modded = false) {
     HWND c = GetDlgItem(cm, id);
+    if (re_row_btn(id)) {
+        int st = on ? (modded ? 2 : 3) : exists ? 1 : 0;
+        re_st[id] = st;
+        theme_primary.erase(c); theme_modded.erase(c); theme_exists.erase(c);
+        const wchar_t* t = id == IDR_T0 ? (st ? L"Remove" : L"Make") : st ? L"Replace" : L"Add";
+        wchar_t cur[32] = L""; GetWindowTextW(c, cur, 32);
+        if (wcscmp(cur, t)) SetWindowTextW(c, t);
+        InvalidateRect(c, nullptr, TRUE);
+        return;
+    }
     if (on) theme_primary.insert(c); else theme_primary.erase(c);
     if (on && modded) theme_modded.insert(c); else theme_modded.erase(c);
     if (exists && !on) theme_exists.insert(c); else theme_exists.erase(c);
@@ -780,19 +825,24 @@ static void re_panel() {
     bool any = s >= -1, nw = c != nullptr, orig = s >= 0 && !c;
     bool base = nw && (c->file[RF_SFX].empty() || c->file[RF_VOICES].empty());
     re_show(IDR_TITLE, true); re_show(IDR_SUB, any);
+    pe_panel(any ? s : -2);
     re_show(IDR_IMG2, false);
     for (int id : {IDR_ID_L, IDR_ID, IDR_IMG_L, IDR_IMG0, IDR_IMG1, IDR_IMG3}) re_show(id, nw);
     for (int id : {IDR_F_L, IDR_F0, IDR_F4, IDR_F5, IDR_INFO, IDR_CPREV, IDR_CNEXT, IDR_CNAME, IDR_D0, IDR_T0, IDR_PCM}) re_show(id, nw || orig);
     for (int id : {IDR_F1, IDR_F2, IDR_F3, IDR_D1, IDR_D2, IDR_D3, IDR_T1, IDR_T2, IDR_T3, IDR_D_L}) re_show(id, false);
     for (int id : {IDR_BASE_L, IDR_BASE}) re_show(id, base);
     re_set_text(IDR_CNAME, "Color " + std::to_string(re_col + 1));
+    for (int l = 0; l < 2; l++) {
+        re_show(IDR_CN0 + l, nw || orig);
+        ReChar* fc = nw || orig ? re_fchar(s) : nullptr;
+        re_set_text(IDR_CN0 + l, fc ? fc->cname[re_col][l] : std::string());
+        SendMessageW(GetDlgItem(cm, IDR_CN0 + l), EM_SETCUEBANNER, TRUE, (LPARAM)(L"Color " + std::to_wstring(re_col + 1)).c_str());
+    }
     { std::string* v = re_dmg_of(s, re_col); re_mark(IDR_D0, v && !v->empty(), false, v && re_is_mod(*v)); }
     re_lang_panel(s, nw || orig);
     {   // charge row after the voices: below the voice pack buttons when they are shown
         bool chg = (nw || orig) && re_chg_on();
-        int y = re_lang_shown ? 588 : 561;
-        for (int k = 0; k < 2; k++) { re_show(IDR_F6 + k, chg); SetWindowPos(GetDlgItem(cm, IDR_F6 + k), nullptr, E(16 + 152 * k), E(y), E(146), E(26), SWP_NOZORDER | SWP_NOACTIVATE); }
-        SetWindowPos(GetDlgItem(cm, IDR_INFO), nullptr, E(16), E(chg ? y + 30 : 591), E(300), E(18), SWP_NOZORDER | SWP_NOACTIVATE);
+        for (int k = 0; k < 2; k++) re_show(IDR_F6 + k, chg);
     }
     if (nw || orig) re_tex1_sync(s);
     {   // gray: none, orange: made or dropped now, violet: already in the mod
@@ -809,13 +859,13 @@ static void re_panel() {
         re_mark(IDR_F5, o && !o->file[RF_VOICES].empty(), re_orig_exists(gk, RF_VOICES), o && re_is_mod(o->file[RF_VOICES]));
         re_mark(IDR_F6, o && !o->file[RF_AURA].empty(), false, o && re_is_mod(o->file[RF_AURA]));
         re_mark(IDR_F7, o && !o->file[RF_CHG1].empty(), false, o && re_is_mod(o->file[RF_CHG1]));
-        re_set_text(IDR_INFO, re_mod_src.empty() ? "Blue: in the game.  Orange: replaced or on." : "Blue: in the game.  Violet: in this mod.  Orange: replaced now.");
+        re_set_text(IDR_INFO, "");
     }
     for (int id : {IDR_SYS_L, IDR_SYS, IDR_N_L0, IDR_N_L1, IDR_N_L2, IDR_N0, IDR_N1, IDR_N2}) re_show(id, nw || orig);
     EnableWindow(GetDlgItem(cm, IDR_FORM), re_cur >= 0 && re_cur < (int)re_cells.size() - 1);
     EnableWindow(GetDlgItem(cm, IDR_DEL), re_cur >= 0 && re_cur < (int)re_cells.size() - 1);
     if (!any || s == -1) for (int id = IDR_LT0; id <= IDR_FT1; id++) re_show(id, false);
-    if (!any) { re_set_text(IDR_TITLE, "Select a cell"); re_filling = false; InvalidateRect(cm, nullptr, TRUE); return; }
+    if (!any) { re_grows.clear(); re_set_text(IDR_TITLE, "Select a cell"); re_filling = false; InvalidateRect(cm, nullptr, TRUE); return; }
     re_set_text(IDR_TITLE, re_label(s));
     if (s == -1) re_set_text(IDR_SUB, "Random cell, always the last one");
     else if (nw) re_set_text(IDR_SUB, "New character\nPackfile/Characters/" + (c->id.empty() ? std::string("<ID>") : c->id));
@@ -824,6 +874,7 @@ static void re_panel() {
     SendMessageW(sys, CB_RESETCONTENT, 0, 0);
     if (s >= 0) {
         int cur = re_final(s);
+        if (nw) { int k = (int)SendMessageW(sys, CB_ADDSTRING, 0, (LPARAM)L"New id (no BT3 id)"); SendMessageW(sys, CB_SETITEMDATA, k, (LPARAM)-2); if (c->keyed) SendMessageW(sys, CB_SETCURSEL, k, 0); }
         for (int i = 0; i < roster::SYS; i++) {
             if (i != cur && i != s && re_id_taken(i, nw ? s : -1)) continue;
             if (orig && i != s && roster::vanilla(i)) continue;
@@ -852,6 +903,7 @@ static void re_panel() {
         bool form = id == IDR_LT1 || id == IDR_LT2 || (id >= IDR_LN0 + 3 && id < IDR_LN0 + 9) || (id >= IDR_LB0 + 3 && id < IDR_LB0 + 9);
         re_show(id, s >= 0 && !(tx && form));
     }
+    re_show(IDR_LHELP, false);
     for (int id = IDR_FTL; id <= IDR_FT1; id++) re_show(id, s >= 0 && tx);
     if (s >= 0 && tx) re_form_fill(s);
     for (int b = 0; b < 9; b++) InvalidateRect(GetDlgItem(cm, IDR_LB0 + b), nullptr, FALSE);
@@ -865,6 +917,7 @@ static void re_panel() {
         re_set_text(IDR_N0 + l, v);
         SendMessageW(GetDlgItem(cm, IDR_N0 + l), EM_SETCUEBANNER, TRUE, (LPARAM)(nw ? mw_w(c->id).c_str() : L""));
     }
+    re_general_layout(s, nw, orig, base, (nw || orig) && re_chg_on());
     re_filling = false;
     InvalidateRect(cm, nullptr, TRUE);
 }
@@ -965,7 +1018,7 @@ static LRESULT CALLBACK re_img_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 SelectObject(im, ob); DeleteDC(im); DeleteObject(bmp);
             }
         } else {
-            std::wstring t = std::wstring(RE_IMG_N[j]) + L" " + std::to_wstring(RE_IMG_W[j]) + L"x" + std::to_wstring(RE_IMG_H[j]);
+            std::wstring t = RE_IMG_N[j];
             SetBkMode(dc, TRANSPARENT); SetTextColor(dc, THEME_TEXT2);
             HGDIOBJ of = SelectObject(dc, theme_f_normal);
             DrawTextW(dc, t.c_str(), -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -1093,13 +1146,40 @@ static void re_lang_panel(int s, bool on) {
         re_show(IDR_LANG0 + k, on && k < n);
         if (k >= n) continue;
         HWND b = GetDlgItem(cm, IDR_LANG0 + k);
-        SetWindowPos(b, nullptr, E(16 + (w + 4) * k), E(561), E(w), E(26), SWP_NOZORDER | SWP_NOACTIVATE);
-        std::wstring t = (w >= 90 ? L"Voices " : L"") + mw_w(re_pk_codes[k]);
-        wchar_t cur[64] = L""; GetWindowTextW(b, cur, 64);
-        if (t != cur) SetWindowTextW(b, t.c_str());
+        SetWindowPos(b, nullptr, E(RE_DX + 16 + (w + 4) * k), E(RE_DY + 561), E(w), E(26), SWP_NOZORDER | SWP_NOACTIVATE);
         auto it = c ? c->lang.find(re_pk_ids[k]) : std::map<std::string, std::string>::iterator();
         re_mark(IDR_LANG0 + k, c && it != c->lang.end() && !it->second.empty(), false, c && it != c->lang.end() && re_is_mod(it->second));
     }
+}
+// General page: one row per setting, label left, control right (x 884..1264); the creator paints labels, lines and file states
+static void re_general_layout(int s, bool nw, bool orig, bool base, bool chg) {
+    re_grows.clear();
+    for (int id : {IDR_TITLE, IDR_SUB, IDR_ID_L, IDR_SYS_L, IDR_BASE_L, IDR_N_L0, IDR_N_L1, IDR_N_L2, IDR_N2, IDR_IMG_L, IDR_IMG2, IDR_F_L, IDR_D_L, IDR_INFO}) ShowWindow(GetDlgItem(cm, id), SW_HIDE);
+    if (s < 0) return;
+    int y = 148;
+    auto place = [&](int id, int x, int yy, int w, int h) { SetWindowPos(GetDlgItem(cm, id), nullptr, E(x), E(yy), E(w), E(h), SWP_NOZORDER | SWP_NOACTIVATE); };
+    auto row = [&](const std::wstring& l, int h, int btn, int frame) { ReRow r; r.y = y; r.h = h; r.label = l; r.btn = btn; r.frame = frame; re_grows.push_back(r); y += h; };
+    auto edit = [&](int id, const wchar_t* l) { place(id, 1068, y + 4, 192, 24); row(l, 32, -1, id); };
+    auto combo = [&](int id, const wchar_t* l) { place(id, 1064, y + 3, 200, 320); row(l, 32, -1, -1); };
+    auto file = [&](int id, const std::wstring& l) { place(id, 1188, y + 3, 76, 26); row(l, 32, id, -1); };
+    if (nw) edit(IDR_ID, L"ID");
+    if (nw || orig) combo(IDR_SYS, L"BT3 id");
+    if (base) combo(IDR_BASE, L"SFX and voices of");
+    if (nw || orig) { edit(IDR_N0, L"Name EN"); edit(IDR_N1, L"Name ES"); }
+    if (nw) { place(IDR_IMG0, 1016, y + 4, 64, 52); place(IDR_IMG1, 1084, y + 4, 72, 52); place(IDR_IMG3, 1160, y + 4, 104, 52); row(L"Images", 60, -1, -1); }
+    if (!nw && !orig) return;
+    { ReRow c; c.y = y; c.h = 28; c.label = L"Files"; c.cap = true; re_grows.push_back(c); y += 28; }
+    place(IDR_CPREV, 884, y + 3, 26, 26); place(IDR_CNAME, 912, y + 3, 72, 26); place(IDR_CNEXT, 986, y + 3, 26, 26);
+    file(IDR_F0, L"");
+    edit(IDR_CN0, L"Color name EN"); edit(IDR_CN1, L"Color name ES");
+    file(IDR_T0, L"Damaged textures");
+    file(IDR_D0, L"Damaged char");
+    file(IDR_F4, L"SFX");
+    file(IDR_F5, L"Voices");
+    int n = re_lang_shown ? std::min(re_packs(), RE_LANG_N) : 0;
+    for (int k = 0; k < n; k++) file(IDR_LANG0 + k, L"Voices " + mw_w(re_pk_codes[k]));
+    if (chg) { file(IDR_F6, L"Charge aura (P2)"); file(IDR_F7, L"Charge anims (P1)"); }
+    place(IDR_PCM, 1188, y + 3, 76, 26); row(L"Pre CMAN", 32, -1, -1);
 }
 static void re_lang(int k, const std::string* dropped = nullptr) {
     ReChar* c = re_fchar(re_selected());
@@ -1544,7 +1624,8 @@ static void re_command(int id, int code) {
     int s = re_selected();
     ReChar* c = s >= 0 ? re_find(s) : nullptr;
     if (code == BN_CLICKED) {
-        if (id == IDR_PG0 || id == IDR_PG1) { re_page = id - IDR_PG0; re_panel(); return; }
+        if (id == IDR_PG0 || id == IDR_PG1) { re_page = re_spage = id - IDR_PG0; re_panel(); return; }
+        if ((id >= IDR_PS0 && id < IDR_PS_END) || id == IDR_PCPREV || id == IDR_PCNEXT || id == IDR_PUNDO) { pe_side_cmd(id); return; }
     }
     if (code == CBN_SELCHANGE && id == IDR_FTC && s >= 0) {   // the character takes that text (shared with every character that has it)
         HWND cb = GetDlgItem(cm, IDR_FTC);
@@ -1605,6 +1686,13 @@ static void re_command(int id, int code) {
         InvalidateRect(re_main.h, nullptr, FALSE); InvalidateRect(re_forms.h, nullptr, FALSE);
         return;
     }
+    if (code == EN_CHANGE && (id == IDR_CN0 || id == IDR_CN1) && s >= 0) {
+        wchar_t t[128] = L""; GetWindowTextW(GetDlgItem(cm, id), t, 128);
+        std::string v = mw_u8(t);
+        while (!v.empty() && v.back() == ' ') v.pop_back();
+        if (ReChar* fc = re_fchar(s)) fc->cname[re_col][id - IDR_CN0] = v;
+        return;
+    }
     if (code == EN_CHANGE && id >= IDR_N0 && id <= IDR_N2 && s >= 0) {
         int l = id - IDR_N0;
         wchar_t t[512] = L""; GetWindowTextW(GetDlgItem(cm, id), t, 512);
@@ -1622,11 +1710,14 @@ static void re_command(int id, int code) {
     if (code == CBN_SELCHANGE && id == IDR_SYS && s >= 0) {
         HWND b = GetDlgItem(cm, IDR_SYS);
         int k = (int)SendMessageW(b, CB_GETCURSEL, 0, 0), v = (int)SendMessageW(b, CB_GETITEMDATA, k, 0);
-        if (c) {
+        if (c && v == -2) {
+            if (c->keyed) return;
+            int n = re_key_id(c->id);
+            if (n < 0) { cm_notify(L"No room for more new characters"); re_panel(); return; }
+            c->keyed = true; c->sysid = n; re_move_id(s, n);
+        } else if (c) {
             if (v == s || re_id_taken(v, s) || roster::vanilla(v)) return;
-            re_bitmaps_drop(s);
-            c->sysid = v;
-            for (auto& cell : re_cells) for (auto& x : cell) if (x == s) x = v;
+            c->keyed = false; c->sysid = v; re_move_id(s, v);
         } else {
             auto& o = re_orig[s];
             o.newid = v == s ? -1 : v;
@@ -1647,13 +1738,36 @@ static void re_command(int id, int code) {
 
 // ---------------- load (an installed mod) ----------------
 static void re_reset_all() {
-    re_chars.clear(); re_orig.clear(); re_lab.clear(); re_ftab.clear(); re_fref.clear(); re_ochar.clear(); re_gone.clear(); re_kept.clear(); re_ochar_load.clear(); re_tex1_new.clear(); re_layout_set = false; re_mod_src.clear();
+    re_chars.clear(); re_orig.clear(); re_refs.clear(); re_lab.clear(); re_ftab.clear(); re_fref.clear(); re_ochar.clear(); re_gone.clear(); re_kept.clear(); re_ochar_load.clear(); re_tex1_new.clear(); re_layout_set = false; re_mod_src.clear();
+    pe_reset();
     re_packs();
     re_bitmaps_drop(-100);
     re_default_cells();
     re_cur = 0; re_form = -1;
 }
 // returns the mod's character folders (Packfile-relative) so the caller does not add them twice
+// optional colour name: <colour folder>/color_name.txt with "en = ..." and "es = ..." (UTF-8)
+static bool re_cname_read(const std::string& path, std::string nm[2]) {
+    FILE* f = _wfopen(mw_w(path).c_str(), L"rb");
+    if (!f) return false;
+    char line[512];
+    bool any = false;
+    while (fgets(line, sizeof line, f)) {
+        std::string t = line;
+        if (t.size() >= 3 && !t.compare(0, 3, "\xEF\xBB\xBF")) t.erase(0, 3);
+        while (!t.empty() && (t.back() == '\n' || t.back() == '\r' || t.back() == ' ')) t.pop_back();
+        size_t e = t.find('=');
+        std::string k = e == std::string::npos ? "" : t.substr(0, e), v = e == std::string::npos ? t : t.substr(e + 1);
+        while (!k.empty() && k.back() == ' ') k.pop_back();
+        while (!v.empty() && v[0] == ' ') v.erase(0, 1);
+        for (auto& ch : k) ch = (char)tolower((unsigned char)ch);
+        if (v.empty()) continue;
+        if (k == "en") nm[0] = v; else if (k == "es") nm[1] = v; else if (k.empty()) { nm[0] = v; nm[1] = v; }
+        any = true;
+    }
+    fclose(f);
+    return any;
+}
 static std::vector<std::string> re_load_mod(const std::string& root, const std::string& mod) {
     re_reset_all();
     re_mod_src = mod; re_mod_root = root;
@@ -1663,21 +1777,34 @@ static std::vector<std::string> re_load_mod(const std::string& root, const std::
     std::error_code ec;
     auto isf = [&](const std::string& p) { return std::filesystem::is_regular_file(std::filesystem::u8path(p), ec); };
     auto isd = [&](const std::string& p) { return std::filesystem::is_directory(std::filesystem::u8path(p), ec); };
+    std::map<std::string, int> keys;   // lowercase key -> editor id
     for (auto& x : d.chars) {
         ReChar c;
-        c.sysid = x.sysid; c.donor = x.donor; c.id = roster::valid_id(x.id) ? x.id : "";
+        c.keyed = !x.key.empty();
+        c.sysid = c.keyed ? re_key_id(x.key) : x.sysid;
+        if (c.sysid < 0) { printf("mods: %s: sin espacio en el editor para %s\n", mod.c_str(), x.key.c_str()); continue; }
+        if (c.keyed) keys[roster::low(x.key)] = c.sysid;
+        c.donor = x.donor; c.id = c.keyed ? x.key : roster::valid_id(x.id) ? x.id : "";
         for (int l = 0; l < 3; l++) c.name[l] = x.name[l];
-        for (const std::string& sub : {c.id, std::to_string(x.sysid)}) {
+        {
+            ReRefs rf;
+            for (int i = 0; i < 4; i++) rf.tfk[i] = x.tf_key[i];
+            for (int i = 0; i < 3; i++) for (int j = 0; j < 2; j++) rf.fuk[i][j] = x.fu_key[i][j];
+            rf.vs = x.vs;
+            if (rf.any()) re_refs[c.sysid] = rf;
+        }
+        if (!x.folder.empty() && x.folder != "Characters/" + x.id) c.raw += "folder = " + x.folder + "\n";
+        for (const std::string& sub : {c.id, c.keyed ? std::string() : std::to_string(x.sysid)}) {
             if (sub.empty()) continue;
             std::string b = root + "/" + mod + "/Roster/" + sub + "/";
             for (int j = 0; j < 4; j++) if (c.img[j].empty() && isf(b + RE_IMG[j] + ".png")) c.img[j] = b + RE_IMG[j] + ".png";
             for (int k = 0; k < 3; k++) for (int l = 0; l < 4; l++) {
                 if (l == 2) continue;
                 std::string f = b + RE_LAB_FILE[k] + (l < 3 ? std::string("_") + RE_LANG_C[l] : std::string()) + ".png";
-                if ((k || l < 3) && re_lab[x.sysid].img[k][l].empty() && isf(f)) re_lab[x.sysid].img[k][l] = f;
+                if ((k || l < 3) && re_lab[c.sysid].img[k][l].empty() && isf(f)) re_lab[c.sysid].img[k][l] = f;
             }
         }
-        for (int k = 0; k < 3; k++) for (int l = 0; l < 4; l++) re_lab[x.sysid].ref[k][l] = x.lab.ref[k][l];
+        for (int k = 0; k < 3; k++) for (int l = 0; l < 4; l++) re_lab[c.sysid].ref[k][l] = x.lab.ref[k][l];
         std::string folder = !x.folder.empty() ? x.folder : c.id.empty() ? "" : "Characters/" + c.id;
         if (!folder.empty() && folder.compare(0, 11, "Characters/") == 0 && folder.find('/', 11) == std::string::npos) {
             std::string b = root + "/" + mod + "/Packfile/" + folder + "/";
@@ -1693,6 +1820,7 @@ static std::vector<std::string> re_load_mod(const std::string& root, const std::
             if (isf(b + "charge/" + RE_CHG_IN) && isf(b + "charge/" + RE_CHG_LOOP)) c.file[RF_CHG1] = "two:" + b + "charge/" + RE_CHG_IN + "\n" + b + "charge/" + RE_CHG_LOOP;
             for (auto& pk : re_pk_ids) { std::string lv = root + "/" + mod + "/Lang/" + pk + "/Packfile/" + folder + "/Voices"; if (isd(lv)) c.lang[pk] = "dir:" + lv; }
             for (int j = 0; j < RE_COLS; j++) { std::string dd = b + "color_" + std::to_string(j + 1) + "/1_p_dmg"; if (isd(dd)) c.dmg[j] = "dir:" + dd; }
+            for (int j = 0; j < RE_COLS; j++) re_cname_read(b + "color_" + std::to_string(j + 1) + "/color_name.txt", c.cname[j]);
         }
         re_chars.push_back(c);
     }
@@ -1715,11 +1843,21 @@ static std::vector<std::string> re_load_mod(const std::string& root, const std::
         for (int j = 0; j < RE_COLS; j++) {
             std::string f = psp_colour_folder(k, j), dd = root + "/" + mod + "/Packfile/" + f + "/1_p_dmg";
             if (!f.empty() && isd(dd)) re_ochar[roster::VANILLA[k]].dmg[j] = "mod:" + dd;
+            std::string nm[2];
+            if (!f.empty() && re_cname_read(root + "/" + mod + "/Packfile/" + f + "/color_name.txt", nm)) { ReChar& o = re_ochar[roster::VANILLA[k]]; o.sysid = roster::VANILLA[k]; o.cname[j][0] = nm[0]; o.cname[j][1] = nm[1]; }
         }
     re_ftab = d.ftext;
-    for (auto& x : d.chars) if (x.form >= -1) re_fref[x.sysid] = x.form;
+    for (auto& x : d.chars) {
+        int sid = x.key.empty() ? x.sysid : keys.count(roster::low(x.key)) ? keys[roster::low(x.key)] : -1;
+        if (x.form >= -1 && sid >= 0) re_fref[sid] = x.form;
+    }
     for (auto& x : d.renames) if (x.form >= -1) re_fref[x.sysid] = x.form;
     for (auto& r : d.renames) {
+        ReRefs rf;
+        for (int i = 0; i < 4; i++) rf.tfk[i] = r.tf_key[i];
+        for (int i = 0; i < 3; i++) for (int j = 0; j < 2; j++) rf.fuk[i][j] = r.fu_key[i][j];
+        rf.vs = r.vs;
+        if (rf.any()) re_refs[r.sysid] = rf;
         ReOrig o; for (int l = 0; l < 3; l++) o.name[l] = r.name[l]; o.newid = r.newid >= 0 && r.newid != r.sysid ? r.newid : -1;
         if (!o.name[0].empty() || !o.name[1].empty() || !o.name[2].empty() || o.newid >= 0) re_orig[r.sysid] = o;
         ReLab& lb = re_lab[r.sysid];
@@ -1737,6 +1875,7 @@ static std::vector<std::string> re_load_mod(const std::string& root, const std::
         for (auto& l : d.layout) {
             std::vector<int> c;
             for (int v : l) {
+                if (v < -1) { auto k = keys.find(roster::low(d.keyrefs[-v - 2])); if (k == keys.end()) continue; v = k->second; }
                 for (auto& o : re_orig) if (v >= 0 && o.second.newid == v) v = o.first;   // the file holds an original's own BT3 id
                 if (v < 0 || roster::vanilla(v) || re_find(v)) c.push_back(v);
             }
@@ -1762,6 +1901,14 @@ static std::string re_pak_name(std::string n) {   // .pck1/.pck2 travel as .pak 
 }
 typedef std::function<bool(const std::string&, const std::vector<uint8_t>&)> ReAdd;
 static std::function<int(const std::string&, const std::string&)> re_copy;   // saving over a mod: a file goes straight to disk (1 done, -1 failed, 0 read it)
+static bool re_cname_export(const ReAdd& add, const std::string& folder, const std::string nm[2], int& files) {
+    if (nm[0].empty() && nm[1].empty()) return true;
+    std::string t;
+    if (!nm[0].empty()) t += "en = " + nm[0] + "\n";
+    if (!nm[1].empty()) t += "es = " + nm[1] + "\n";
+    files++;
+    return add(folder + "/color_name.txt", std::vector<uint8_t>(t.begin(), t.end()));
+}
 static bool re_add_file(const ReAdd& add, const std::string& name, const std::string& src, int& files) {
     if (re_dropped(src)) return true;
     if (re_copy) { int r = re_copy(name, src); if (r) { files++; return r > 0; } }
@@ -1868,8 +2015,8 @@ static bool re_validate(std::wstring& err) {
         auto& c = re_chars[i];
         std::string low = c.id;
         for (auto& ch : low) ch = (char)tolower((unsigned char)ch);
-        if (!roster::valid_id(c.id) || !ids.insert(low).second) {
-            err = c.id.empty() ? L"A new character has no ID" : L"The ID " + mw_w(c.id) + L" is repeated";
+        if (!roster::valid_id(c.id) || !ids.insert(low).second || (c.keyed && isdigit((unsigned char)c.id[0]))) {
+            err = c.id.empty() ? L"A new character has no ID" : c.keyed && isdigit((unsigned char)c.id[0]) ? L"The ID " + mw_w(c.id) + L" must start with a letter" : L"The ID " + mw_w(c.id) + L" is repeated";
             for (size_t k = 0; k < re_cells.size(); k++) for (size_t j = 0; j < re_cells[k].size(); j++)
                 if (re_cells[k][j] == c.sysid) { re_cur = (int)k; re_form = j ? (int)j - 1 : -1; }
             return false;
@@ -1924,6 +2071,19 @@ static void re_sync_gone() {
         for (auto& l : o.second.lang) keep(l.second);
     }
 }
+static bool pe_export(const ReAdd& add, int& files, std::wstring& err);
+static std::string re_refs_keys(int s) {
+    auto it = re_refs.find(s);
+    if (it == re_refs.end()) return "";
+    const ReRefs& r = it->second;
+    std::string t;
+    bool anytf = false;
+    for (auto& k : r.tfk) anytf = anytf || !k.empty();
+    if (anytf) { t += "transform = "; for (int i = 0; i < 4; i++) t += (i ? ", " : "") + (r.tfk[i].empty() ? std::string("-") : r.tfk[i]); t += "\n"; }
+    for (int i = 0; i < 3; i++) if (!r.fuk[i][0].empty() || !r.fuk[i][1].empty()) t += "fusion_" + std::to_string(i + 1) + " = " + (r.fuk[i][0].empty() ? std::string("-") : r.fuk[i][0]) + " : " + (r.fuk[i][1].empty() ? std::string("-") : r.fuk[i][1]) + "\n";
+    for (auto& v : r.vs) t += std::string(v.victory ? "victory" : "intro") + " = " + v.rival + " : " + std::to_string(v.line) + "\n";
+    return t;
+}
 static bool re_export(const ReAdd& add, int& files, std::wstring& err) {
     if (!re_validate(err)) return false;
     re_sync_gone();
@@ -1932,7 +2092,7 @@ static bool re_export(const ReAdd& add, int& files, std::wstring& err) {
         t += "[layout]\n";
         for (auto& c : re_cells) {
             std::string line;
-            for (int v : c) line += (line.empty() ? "" : " ") + (v < 0 ? std::string("random") : std::to_string(re_final(v)));
+            for (int v : c) { ReChar* k = re_find(v); line += (line.empty() ? "" : " ") + (v < 0 ? std::string("random") : k && k->keyed ? k->id : std::to_string(re_final(v))); }
             t += line + "\n";
         }
     }
@@ -1945,16 +2105,19 @@ static bool re_export(const ReAdd& add, int& files, std::wstring& err) {
     }
     static const char* L[2] = {"name_en", "name_es"};
     for (auto& c : re_chars) {
-        t += "\n[character " + std::to_string(c.sysid) + "]\nid = " + c.id + "\n";
+        t += c.keyed ? "\n[character " + c.id + "]\n" : "\n[character " + std::to_string(c.sysid) + "]\nid = " + c.id + "\n";
         for (int l = 0; l < 2; l++) if (!c.name[l].empty()) t += std::string(L[l]) + " = " + c.name[l] + "\n";
         t += "base = " + (c.file[RF_SFX].empty() || c.file[RF_VOICES].empty() ? std::to_string(c.donor < 0 ? 3 : c.donor) : std::string("none")) + "\n";
         t += re_form_keys(c.sysid);
         t += re_lab_keys(c.sysid);
+        t += re_refs_keys(c.sysid);
+        t += c.raw;
     }
     std::set<int> origs;
     for (auto& r : re_orig) origs.insert(r.first);
     for (auto& x : re_lab) if (!re_find(x.first) && re_lab_any(x.first)) origs.insert(x.first);
     for (auto& x : re_fref) if (!re_find(x.first)) origs.insert(x.first);
+    for (auto& x : re_refs) if (!re_find(x.first) && x.second.any()) origs.insert(x.first);
     for (int o : origs) {
         t += "\n[original " + std::to_string(o) + "]\n";
         auto r = re_orig.find(o);
@@ -1964,11 +2127,13 @@ static bool re_export(const ReAdd& add, int& files, std::wstring& err) {
         }
         t += re_form_keys(o);
         t += re_lab_keys(o);
+        t += re_refs_keys(o);
     }
     if (re_has_roster()) {
         if (!add("Roster/roster.txt", std::vector<uint8_t>(t.begin(), t.end()))) { err = L"Failed to write the mkpak"; return false; }
         files++;
     }
+    if (!pe_export(add, files, err)) return false;   // before the colors: the edited parameter files win over the same paths in a color folder
     for (auto& x : re_lab) {   // label images (a new character's all-languages name travels as its Name image)
         ReChar* c = re_find(x.first);
         std::string dir = "Roster/" + (c ? c->id : std::to_string(x.first)) + "/";
@@ -2019,6 +2184,8 @@ static bool re_export(const ReAdd& add, int& files, std::wstring& err) {
             if (!re_dmg_export(add, pf + "/color_" + std::to_string(j + 1) + "/1_p_dmg", c.dmg[j], files)) { err = L"Cannot read the files of " + mw_w(c.id) + L" " + RE_DMG_N(j); return false; }
         for (int j = 0; j < RE_COLS; j++)
             if (!re_tex1_export(add, pf + "/color_" + std::to_string(j + 1) + "/1_p", c.sysid, j, files)) { err = L"Cannot copy the textures of " + mw_w(c.id) + L" " + RE_TEX1_N(j); return false; }
+        for (int j = 0; j < RE_COLS; j++)
+            if (!re_cname_export(add, pf + "/color_" + std::to_string(j + 1), c.cname[j], files)) { err = L"Cannot write the color names of " + mw_w(c.id); return false; }
     }
     for (auto& o : re_ochar) {   // originals: what is already in the mod ("mod:") travels with the mod's own Packfile content
         int k = roster::group_vanilla(o.first);
@@ -2054,6 +2221,10 @@ static bool re_export(const ReAdd& add, int& files, std::wstring& err) {
             std::string f = psp_colour_folder(k, j);
             if (!o.second.tex1[j].empty() && (f.empty() || !re_tex1_export(add, "Packfile/" + f + "/1_p", o.first, j, files))) { err = L"Cannot copy the textures of " + mw_w(re_label(o.first)) + L" " + RE_TEX1_N(j); return false; }
         }
+        for (int j = 0; j < RE_COLS; j++) {
+            std::string f = psp_colour_folder(k, j);
+            if (!f.empty() && !re_cname_export(add, "Packfile/" + f, o.second.cname[j], files)) { err = L"Cannot write the color names of " + mw_w(re_label(o.first)); return false; }
+        }
         for (int j = 0; o.second.pcm && j < RE_COLS; j++) {   // Pre CMAN of an original in a new mod: six empty cameras per colour
             std::string f = psp_colour_folder(k, j);
             if (f.empty()) continue;
@@ -2087,3 +2258,5 @@ static void re_fill_mods(const std::string& root) {
     for (auto& m : mods_list(root)) SendMessageW(b, CB_ADDSTRING, 0, (LPARAM)mw_w(m.id).c_str());
     SendMessageW(b, CB_SETCURSEL, 0, 0);
 }
+#include "ui/params_editor.h"
+#include "ui/roster_view.h"

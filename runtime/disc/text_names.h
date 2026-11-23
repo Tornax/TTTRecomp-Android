@@ -405,3 +405,83 @@ void psp_battle_icons_ahead() {
         busy = false;
     }).detach();
 }
+
+// item 81 map phase: images of map i (Random = the count) from the user's tree; kind 0 big render, 1 thumbnail, 2 name (language l)
+static std::string sel_png(const std::string& dir, int n1) {   // NN.png, its @Nx copy first
+    std::string best;
+    std::error_code ec;
+    for (auto& e : std::filesystem::directory_iterator(std::filesystem::u8path(dir), ec)) {
+        std::string f = e.path().filename().u8string();
+        if (f.size() < 5 || !isdigit((unsigned char)f[0]) || atoi(f.c_str()) != n1 || f.compare(f.size() - 4, 4, ".png")) continue;
+        if (best.empty() || f.find('@') != std::string::npos) best = e.path().u8string();
+    }
+    return best;
+}
+static bool sel_cut(const gr::Img& a, int x0, int y0, int x1, int y1, bool trim, std::vector<uint32_t>& px, int* w, int* h) {
+    x0 = std::max(0, x0); y0 = std::max(0, y0); x1 = std::min(a.w, x1); y1 = std::min(a.h, y1);
+    if (trim) {
+        int l = x1, r = x0 - 1, t = y1, b = y0 - 1;
+        for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) if (a.px[(size_t)y * a.w + x] >> 24) { l = std::min(l, x); r = std::max(r, x); t = std::min(t, y); b = std::max(b, y); }
+        if (r < l) return false;
+        x0 = l; x1 = r + 1; y0 = t; y1 = b + 1;
+    }
+    if (x1 <= x0 || y1 <= y0) return false;
+    *w = x1 - x0; *h = y1 - y0; px.resize((size_t)*w * *h);
+    for (int y = 0; y < *h; y++) memcpy(&px[(size_t)y * *w], &a.px[(size_t)(y0 + y) * a.w + x0], (size_t)*w * 4);
+    return true;
+}
+bool psp_sel_map_img(int map, int kind, int l, std::vector<uint32_t>& px, int* w, int* h) {
+    int n = gm::count();
+    if (map < 0 || map > n) return false;
+    gr::Img a;
+    int q = kind < 2 ? gm::on_q() : 0;
+    if (q > 0 && map < n && gr::load(gm::file(q, gm::key_of(map), kind ? "small" : "big"), a) && a.w) { px = a.px; *w = a.w; *h = a.h; return true; }
+    std::string ms = disc_dir + "/Shared/" + psp_shared_rel("Menus/map_select"), lg = l ? "es" : "en";
+    if (map >= stages::OLD && map < n) {   // a new map: the files of its mod
+        const stages::Map& d = stages::defs().maps[map - stages::OLD];
+        std::string b = mods_root_global + "/" + d.mod + "/Stages/" + d.id + "/";
+        std::vector<std::string> fs = kind == 0 ? std::vector<std::string>{"big.png"} : kind == 1 ? std::vector<std::string>{"small.png"} : std::vector<std::string>{"name_" + lg + ".png", "name.png", "name_en.png"};
+        for (auto& f : fs) if (is_file(b + f) && gr::load(b + f, a) && a.w) return kind == 2 ? sel_cut(a, 0, 0, a.w, a.h, true, px, w, h) : (px = a.px, *w = a.w, *h = a.h, true);
+        if (kind < 2) return false;
+    }
+    if (kind == 0) {
+        std::string f = sel_png(ms + "/map_renders_big.rhg", map < stages::OLD ? map + 1 : 11);
+        if (f.empty() || !gr::load(f, a) || !a.w) return false;
+        px = a.px; *w = a.w; *h = a.h;
+        return true;
+    }
+    if (kind == 1 && map == n) {   // Random: its big render ("?") cut to the thumbnail's shape
+        std::string f = sel_png(ms + "/map_renders_big.rhg", 11);
+        if (f.empty() || !gr::load(f, a) || !a.w) return false;
+        int cw = std::min(a.w, (int)(a.h * 64.0f / 44.0f + 0.5f)), x0 = (a.w - cw) / 2;
+        return sel_cut(a, x0, 0, x0 + cw, a.h, false, px, w, h);
+    }
+    if (kind == 1) {
+        static std::vector<uint8_t> d;
+        static std::vector<ags::State> st;
+        static std::mutex mx;
+        {
+            std::lock_guard<std::mutex> g(mx);
+            if (d.empty() && !(read_file(link_real(ms + "/map_selector_bg.ags"), d, true) && ags::parse(d, st))) { d.clear(); printf("sel81: no se pudo leer map_selector_bg.ags\n"); return false; }
+        }
+        int s = map < stages::OLD ? 6 + map : 16, tx = 0, tw = 0, th = 0;
+        float r[4];
+        if (s >= (int)st.size() || !ags::rect(d, st[s], &tx, &tw, &th, r) || tw <= 0 || th <= 0) return false;
+        std::string f = sel_png(ms + "/map_selector_bg.rhg", tx + 1);
+        if (f.empty() || !gr::load(f, a) || !a.w) return false;
+        float sx = (float)a.w / tw, sy = (float)a.h / th;
+        return sel_cut(a, (int)(r[0] * sx + 0.5f), (int)(r[1] * sy + 0.5f), (int)(r[2] * sx + 0.5f), (int)(r[3] * sy + 0.5f), false, px, w, h);
+    }
+    if (!tn::on() && (map < stages::OLD || map == n)) {   // the game's names atlas (names as text on: the app's font, as the game's textures): rows of 22 (Random = row 10)
+        std::string f = sel_png(ms + "/map_select_" + lg + ".pak/08_map_names_bg.rhg", 2);
+        if (!f.empty() && gr::load(f, a) && a.w) {
+            int k = std::max(1, a.w / 256), y0 = 22 * k * (map < stages::OLD ? map : 10);
+            if (sel_cut(a, 0, y0, a.w, y0 + 22 * k, true, px, w, h)) return true;
+        }
+    }
+    static ft::Font fnt = ft::load("../../games/ttt/fonts/map_name");
+    ft::Img t = ft::compose(fnt, l ? tn::latino(stages::name_of(map, l)) : stages::name_of(map, l), 256, 22, tn::Q, -1, 4, 218);
+    if (!t.w) return false;
+    gr::Img b; b.w = t.w; b.h = t.h; b.px = t.px;
+    return sel_cut(b, 0, 0, b.w, b.h, true, px, w, h);
+}

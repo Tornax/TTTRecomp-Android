@@ -175,6 +175,8 @@ def make(a):
     for path in a.shared:
         if not op.es_frances(os.path.basename(path)):
             out += shared_entries(a, sd, rows, path)
+    for spec in a.entry:
+        out += explicit_entry(a, sd, rows, spec)
     os.makedirs(PATCH_DIR, exist_ok=True)
     dest = os.path.join(PATCH_DIR, a.make + '.txt')
     with open(dest, 'w', encoding='utf-8', newline='\n') as w:
@@ -227,6 +229,34 @@ def shared_entries(a, sd, rows, path):
         print('  %s entry %d (%s): %d bytes, %d ops, %d literal bytes' % (top, num, os.path.basename(path), len(edit), len(ops), lit))
         done += 1
     print('%s: %d PACKFILE entries changed' % (os.path.basename(path), done))
+    return out
+
+
+# one edited nested pak into one entry of chosen top paks only: --entry menu_free_battle_multiplayer_en.pak:11=patch_in/navbar.pak
+def explicit_entry(a, sd, rows, spec):
+    target, path = spec.split('=', 1)
+    name, num = target.rsplit(':', 1)
+    num = int(num)
+    keys = [k for k in rows if k.rsplit('/', 1)[-1].lower() == NUM.sub('', name).lower()]
+    if len(keys) != 1:
+        raise SystemExit('%s: %d manifest matches for %s' % (spec, len(keys), name))
+    top, edit = keys[0], open(path, 'rb').read()
+    orig = split_pak(iso_entry(a.iso, sd, *rows[top]))
+    if num < 1 or num > len(orig):
+        raise SystemExit('%s: entry %d beyond %d' % (spec, num, len(orig)))
+    o = orig[num - 1]
+    out = ['pak %s' % top]
+    if o == edit:
+        print('  %s entry %d: unchanged' % (top, num))
+        return out
+    ops = delta(edit, [(num, o)])
+    if rebuild(ops, {num: o}) != edit:
+        raise SystemExit('%s entry %d: delta does not rebuild' % (top, num))
+    out.append('entry %d mod %s %d %s' % (num, digest(o), len(edit), digest(edit)))
+    out.append('need %d %s' % (num, digest(o)))
+    out += ops
+    lit = sum(len(x) // 2 - 1 for x in ops if x[0] == 'D')
+    print('  %s entry %d (%s): %d bytes, %d ops, %d literal bytes' % (top, num, os.path.basename(path), len(edit), len(ops), lit))
     return out
 
 
@@ -527,6 +557,7 @@ def main():
     ap.add_argument('paks', nargs='*')
     ap.add_argument('--name', action='append', default=[])
     ap.add_argument('--shared', nargs='+', default=[])
+    ap.add_argument('--entry', action='append', default=[])
     ap.add_argument('--iso', default=os.path.join(BASE, 'game', 'game.iso'))
     ap.add_argument('--apply', action='store_true')
     ap.add_argument('--check', action='store_true')

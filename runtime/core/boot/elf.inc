@@ -71,17 +71,29 @@ static uint32_t reserve_mem(uint32_t size_b, uint32_t align) {
     return d;
 }
 
-// port reserve: grows from the game's blocks up to the volatile zone (0x0E000000); never returned
+#include <map>
+static std::map<uint32_t, uint32_t> pa_free, pa_used;
+static uint32_t pa_total = 0;
+static bool pa_in = false;
+void (*psp_on_low)() = nullptr;   // port caches that can be dropped (select menu textures) before the game runs out
+// the free run of the port pool that ends at the top goes back to the game's reserve
+static void pa_trim() {
+    if (pa_free.empty()) return;
+    auto pv = std::prev(pa_free.end());
+    if (pv->first + pv->second != brk_free) return;
+    brk_free = pv->first; pa_free.erase(pv);
+    while (n_blocks > 0 && blocks[n_blocks - 1].dir >= brk_free) n_blocks--;
+}
+// port reserve: grows from the game's blocks up to the volatile zone (0x0E000000)
 uint32_t psp_reserve_left() { return brk_free < 0x0E000000u ? 0x0E000000u - brk_free : 0; }
 uint32_t psp_reserve(uint32_t n) {
     static int logs = 0;
+    pa_trim();
+    if (n > psp_reserve_left() && !pa_in && psp_on_low) { psp_on_low(); pa_trim(); }
     if (n > psp_reserve_left() && logs++ < 20) { printf("memoria: reserva de %u KB con solo %u KB libres (tope 0x%08X)\n", n / 1024, psp_reserve_left() / 1024, brk_free); fflush(stdout); }
     if ((uint64_t)brk_free + n + 128 > 0x10000000ull) { printf("memoria: reserva de %u KB imposible, no se da\n", n / 1024); fflush(stdout); return 0; }
     uint32_t d = reserve_mem(n, 64); memset(psp_p(d), 0, n); return d;
 }
-#include <map>
-static std::map<uint32_t, uint32_t> pa_free, pa_used;
-static uint32_t pa_total = 0;
 uint32_t psp_alloc(uint32_t n) {
     n = (n + 63) & ~63u;
     for (int pass = 0; pass < 2; pass++) {
@@ -96,7 +108,9 @@ uint32_t psp_alloc(uint32_t n) {
         }
         uint32_t chunk = n > 0x400000u ? n : 0x400000u;
         if (chunk > psp_reserve_left()) chunk = n;
+        pa_in = true;
         uint32_t r = psp_reserve(chunk);
+        pa_in = false;
         if (!r) return 0;
         auto pv = pa_free.empty() ? pa_free.end() : std::prev(pa_free.end());
         if (pv != pa_free.end() && pv->first + pv->second == r) pv->second += chunk; else pa_free[r] = chunk;   // chunks are contiguous: one free run

@@ -112,7 +112,7 @@ static bool ignore_file(const std::string& name) {
     std::string n = name;
     for (auto& c : n) c = (char)tolower((unsigned char)c);
     return n.empty() || n[0] == '.' || n == "thumbs.db" || n == "desktop.ini" || n == "_pak.txt" || n == "_cola.bin" || n == "_txt1.bin" || n == "texto.txt" || n == "_vagp.txt" || n == "_tex.txt" || n == "config.set" || n == "preview_txts.txt" ||
-           n == "043_move_list_en.txt" || n == "1_p_dmg" || n == "pre_cman" || n.compare(0, 17, "011_textures_dmg.") == 0 || n == "043_move_list_es.txt" || (n.size() > 4 && n.compare(n.size() - 4, 4, ".vfx") == 0);
+           n == "043_move_list_en.txt" || n == "color_name.txt" || n == "1_p_dmg" || n == "pre_cman" || n.compare(0, 17, "011_textures_dmg.") == 0 || n == "043_move_list_es.txt" || (n.size() > 4 && n.compare(n.size() - 4, 4, ".vfx") == 0);
 }
 
 static bool ends_with(const std::string& s, const char* suffix) {
@@ -1443,7 +1443,7 @@ static void stage_assets(const std::string& root_d) {
 // big render PNG of a character for the SZ portrait: a mod character's Roster big.png, else the select's RHG 184+n (a mod's Shared copy first)
 std::string psp_cr_file(const std::string& rel);
 std::string psp_big_png(int sysid) {
-    if (sysid < 0 || sysid >= roster::SYS) return "";
+    if (sysid < 0 || sysid >= roster::ALL) return "";
     if (!roster::vanilla(sysid)) {
         const roster::Char* c = roster::find(sysid);
         if (!c) return "";
@@ -1748,6 +1748,22 @@ bool psp_bt3_snd_pcm(int id, const int16_t** pcm, int* n, int* rate) {
     return true;
 }
 
+// the battle common bank's teleport sound for the select 3D view (sound 0x20 of bank 0), from the assets (or a mod), read on first use
+bool psp_tp_snd_pcm(const int16_t** pcm, int* n, int* rate) {
+    static std::mutex m;
+    static SfxWav w;
+    static int st = 0;
+    std::lock_guard<std::mutex> g(m);
+    if (!st) {
+        w.fpath = disc_dir + "/Packfile/Battle_UI/sfx_battle/1_sfx.vagp/7_Movement_Flight_Teleportation/32_teleportation.wav";
+        st = sfx_load(w) ? 1 : -1;
+        printf("sonido: teletransporte de la seleccion %s (%s)\n", st > 0 ? "cargado" : "no encontrado", w.fpath.c_str()); fflush(stdout);
+    }
+    if (st < 0 || !w.n) return false;
+    *pcm = w.pcm.data(); *n = w.n; *rate = w.rate;
+    return true;
+}
+
 static SfxWav* sfx_wav(int id) {
     if (id < 1 || id > (int)sfx_reg.size()) return nullptr;
     SfxWav& w = sfx_reg[id - 1];
@@ -1971,19 +1987,22 @@ static std::string at3_key_of(uint32_t id) { return id && id <= at3_reg.size() ?
 // each character voice gets a mouth level per 1/60 s (0 closed, 1 slightly open, 2 half, 3 open) from its wav the first time it plays;
 // a voice that starts playing belongs to the character folder of its key (Characters/<x>/Voices/...)
 struct LipTalk { uint32_t id; std::string dir; uint64_t t0, last; int64_t frames; };
+struct LipShout { uint32_t id; int slot; uint64_t t0; int64_t lp0, lp1; std::vector<uint8_t> lv; };   // a fighter shout (ki charge, transformation) by its slot of the fighter table; lp0..lp1 = loop in steps
+static std::vector<LipShout> lip_shouts;
+std::atomic<int> lip_shout_n{0};
 static std::map<uint32_t, std::vector<uint8_t>> lip_env;
 static std::vector<LipTalk> lip_talk;
 static std::mutex lip_mx;
 static std::map<uint32_t, int> lip_paks;   // guest address where a Characters/ entry was read -> PACKFILE entry
 
 static float lip_envf(const char* k, float def) { const char* e = getenv(k); return e && *e ? (float)atof(e) : def; }
-static void lip_analyze(At3Wav& w, std::vector<uint8_t>& lv) {
-    int64_t win = std::max<int64_t>(1, w.rate / 60), n = (int64_t)(w.frames / (uint64_t)win);
-    std::vector<float> rms((size_t)n, 0.0f);
+template <class F> static void lip_levels(F sample, int64_t frames, int rate, std::vector<uint8_t>& lv) {
+    int64_t win = std::max<int64_t>(1, rate / 60), n = frames / win;
+    std::vector<float> rms((size_t)std::max<int64_t>(n, 0), 0.0f);
     float peak = 0.0f;
     for (int64_t i = 0; i < n; i++) {
         double acc = 0;
-        for (int64_t j = 0; j < win; j++) { int32_t lr[2]; at3_frame(w, i * win + j, lr); double v = (lr[0] + lr[1]) * 0.5 / 32768.0; acc += v * v; }
+        for (int64_t j = 0; j < win; j++) { double v = sample(i * win + j); acc += v * v; }
         rms[(size_t)i] = (float)std::sqrt(acc / (double)win);
         peak = std::max(peak, rms[(size_t)i]);
     }
@@ -2008,6 +2027,20 @@ static void lip_analyze(At3Wav& w, std::vector<uint8_t>& lv) {
     }
     for (int64_t i = 1; i + 1 < n; i++)   // no single-frame flicker
         if (lv[(size_t)i - 1] == lv[(size_t)i + 1] && lv[(size_t)i] != lv[(size_t)i - 1] && lv[(size_t)i]) lv[(size_t)i] = lv[(size_t)i - 1];
+}
+
+static bool lip_shout(const std::string& name) { std::string l = lower(name); return l.find("ki_charg") != std::string::npos || l.find("transformation") != std::string::npos; }
+static void lip_shout_open(std::vector<uint8_t>& lv) {   // a shout keeps the mouth wide open while it sounds; gaps up to 0.2 s stay open
+    int last = -1000;
+    for (int i = 0; i < (int)lv.size(); i++) {
+        if (!lv[(size_t)i]) continue;
+        if (i - last <= 12) for (int j = std::max(0, last); j < i; j++) lv[(size_t)j] = 3;
+        lv[(size_t)i] = 3; last = i;
+    }
+}
+static void lip_analyze(At3Wav& w, std::vector<uint8_t>& lv) {
+    lip_levels([&](int64_t i) { int32_t lr[2]; at3_frame(w, i, lr); return (lr[0] + lr[1]) * 0.5 / 32768.0; }, (int64_t)w.frames, w.rate, lv);
+    if (lip_shout(w.key)) lip_shout_open(lv);
 }
 
 static size_t lip_wants(const std::string& key) {   // voice of a character: the folder length of its key, else npos
@@ -2116,6 +2149,77 @@ int psp_lip_dir(const std::string& dir) {
         return k < n ? env->second[k] : -1;
     }
     return -1;
+}
+
+// a fighter's shouts (ki charge, transformation) move the mouth like a voice. The fighter is the owner slot of the battle sound queue
+// entry that started the sound (EBOOT_TTT 113.1), so it works for sounds exposed as wav and for raw PSP ADPCM (BT3 sound paks)
+static void lip_shout_off(uint32_t id) {   // lip_mx held
+    lip_shouts.erase(std::remove_if(lip_shouts.begin(), lip_shouts.end(), [&](const LipShout& t) { return t.id == id; }), lip_shouts.end());
+    lip_shout_n = (int)lip_shouts.size();
+}
+void psp_lip_shout_off(uint32_t id) { if (!lip_shout_n) return; std::lock_guard<std::mutex> g(lip_mx); lip_shout_off(id); }
+static void lip_shout_on(uint32_t id, int slot, std::vector<uint8_t>&& lv, int64_t lp0, int64_t lp1, const char* what, int snd, int bank) {
+    lip_shout_open(lv);
+    std::lock_guard<std::mutex> g(lip_mx);
+    lip_shout_off(id);
+    static int logs = 0;
+    if (logs++ < 20) printf("lip: grito %s (sonido %d, banco %d) del luchador %d, %u pasos%s\n", what, snd, bank, slot, (unsigned)lv.size(), lp1 > lp0 ? ", en bucle" : "");
+    lip_shouts.push_back({id, slot, disc_us(), lp0, lp1, std::move(lv)});
+    lip_shout_n = (int)lip_shouts.size();
+}
+uint32_t psp_lip_sfx(int wav, bool loop, int slot, int snd, int bank) {
+    SfxWav* w = sfx_wav(wav);
+    if (!w || !w->n || !w->rate || !lip_shout(w->name) || strncasecmp(w->pak.c_str(), "characters/", 11)) return 0;
+    std::vector<uint8_t> lv;
+    const int16_t* pcm = w->pcm.data();
+    lip_levels([&](int64_t i) { return pcm[i] / 32768.0; }, w->n, w->rate, lv);
+    int64_t win = std::max(1, w->rate / 60), n = (int64_t)lv.size(), l0 = -1, l1 = -1;
+    if (loop) { bool lp = w->loop_end > w->loop_start; l0 = lp && w->loop_start > 0 ? std::min<int64_t>(n, w->loop_start / win) : 0; l1 = lp ? std::min<int64_t>(n, w->loop_end / win) : n; }
+    uint32_t id = 0x80000000u | (uint32_t)wav;
+    lip_shout_on(id, slot, std::move(lv), l0, l1, w->name.c_str(), snd, bank);
+    return id;
+}
+uint32_t psp_lip_raw(uint32_t addr, uint32_t size, int pitch, bool loop, int slot, int snd, int bank) {
+    if ((snd != 35 && snd != 36) || !bank || size < 32 || pitch <= 0 || !psp_mem) return 0;   // bank 0 = common battle sounds; 35 / 36 of a fighter's bank = ki charge / transformation
+    static const int F[5][2] = {{0, 0}, {60, 0}, {115, -52}, {98, -55}, {122, -60}};
+    std::vector<int16_t> pcm; pcm.reserve(size / 16 * 28);
+    int h1 = 0, h2 = 0; int64_t ls = 0;
+    for (uint32_t b = 0; b + 16 <= size; b += 16) {
+        const uint8_t* q = psp_mem + ((addr + b) & psp_mem_mask);
+        int sh = q[0] & 15, fl = std::min(q[0] >> 4, 4);
+        if (q[1] & 4) ls = (int64_t)pcm.size();
+        for (int k = 0; k < 28; k++) {
+            int nib = (q[2 + k / 2] >> ((k & 1) * 4)) & 15;
+            int v = (int16_t)(nib << 12) >> (sh > 12 ? 9 : sh);
+            v += (h1 * F[fl][0] + h2 * F[fl][1] + 32) / 64;
+            v = std::max(-32768, std::min(32767, v)); h2 = h1; h1 = v; pcm.push_back((int16_t)v);
+        }
+        if (q[1] & 1) break;
+    }
+    int rate = (int)((int64_t)44100 * pitch / 4096);
+    if (rate < 600 || pcm.empty()) return 0;
+    std::vector<uint8_t> lv;
+    lip_levels([&](int64_t i) { return pcm[(size_t)i] / 32768.0; }, (int64_t)pcm.size(), rate, lv);
+    int64_t win = std::max(1, rate / 60), n = (int64_t)lv.size();
+    uint32_t id = 0xC0000000u | ((addr >> 4) & 0x3FFFFFFFu);
+    lip_shout_on(id, slot, std::move(lv), loop ? std::min<int64_t>(ls / win, n) : -1, loop ? n : -1, "adpcm", snd, bank);
+    return id;
+}
+// mouth level of the shout of the fighter in this slot of the fighter table (-1 = none)
+int psp_lip_shout_level(int slot) {
+    if (!lip_shout_n) return -1;
+    std::lock_guard<std::mutex> g(lip_mx);
+    uint64_t now = disc_us();
+    int best = -1;
+    for (size_t i = lip_shouts.size(); i-- > 0;) {
+        LipShout& t = lip_shouts[i];
+        size_t n = t.lv.size(), k = (size_t)((now - t.t0) * 60 / 1000000);
+        if (k >= n && t.lp1 > t.lp0 && t.lp0 >= 0) k = (size_t)t.lp0 + (k - (size_t)t.lp0) % (size_t)(t.lp1 - t.lp0);
+        if (k >= n) { lip_shouts.erase(lip_shouts.begin() + (long)i); continue; }
+        if (t.slot == slot) best = std::max(best, (int)t.lv[k]);
+    }
+    lip_shout_n = (int)lip_shouts.size();
+    return best;
 }
 
 // a fighter's voices read ahead when its pak is read: samples in memory and mouth levels, so the first play opens no file
@@ -2566,7 +2670,21 @@ static Bt3Data* bt3_data(const std::string& real) {   // bt3_mx held; real = P f
 }
 
 uint32_t psp_tpal_sig(const uint8_t* m, size_t n);
-int psp_tpal_bt3(uint32_t sig, const uint8_t* d, int n);
+int psp_tpal_bt3(uint32_t sig, uint32_t src, const uint8_t* d, int n);
+void psp_bt3_pak(uint32_t pak, uint32_t src);
+static uint32_t bt3_src_id(const std::string& real) { uint32_t h = 2166136261u; for (unsigned char c : real) h = (h ^ c) * 16777619u; return h ? h : 1; }
+// a character pak read at guest address: its BT3 source, so ramps and metal follow the colour (and damaged) and not the model signature
+static void bt3_pak_read(uint32_t guest, int idx) {
+    if (idx < 0 || strncasecmp(disc_pk[idx].fpath.c_str(), "Characters/", 11)) return;
+    const std::string& key = disc_pk[idx].key;
+    std::string real;
+    if (dmg_key(key)) { Bt3Lock g; auto it = bt3_dmg_of.find(key); if (it != bt3_dmg_of.end()) real = it->second.real; }
+    else { std::lock_guard<std::mutex> g(bt3_of_mx); auto it = bt3_of.find(key); if (it != bt3_of.end()) real = it->second.real; }
+    uint32_t src = real.empty() ? 0 : bt3_src_id(real);
+    psp_bt3_pak(guest, src);
+    static int logs = 0;
+    if (src && logs++ < 40) printf("cel: pak BT3 leido en 0x%08X, origen 0x%08X, %s\n", guest, src, key.c_str());
+}
 // BT3 cel (Graphics "Cel BT3"): the shading ramps of the character's own file, handed to the GPU by model signature
 static void bt3_shade_reg(Bt3Data* b, const std::vector<uint8_t>& model, const std::string& real) {
     const bt3::File& f = *b->f;
@@ -2590,13 +2708,60 @@ static void bt3_shade_reg(Bt3Data* b, const std::vector<uint8_t>& model, const s
     std::vector<uint8_t> tp;
     bool ok = bt3::shade_tpal(f, b->tk, clut, glow, tp);
     uint32_t sig = psp_tpal_sig(model.data(), model.size());
-    int st = psp_tpal_bt3(sig, ok ? tp.data() : nullptr, ok ? (int)tp.size() : 0);
+    int st = psp_tpal_bt3(sig, bt3_src_id(real), ok ? tp.data() : nullptr, ok ? (int)tp.size() : 0);
     static int logs = 0;
     if (logs < 400 && st != 1) {
         logs++;
         std::string nm = real; for (int k = 0, c = 0; k < (int)nm.size(); k++) if (nm[nm.size() - 1 - k] == '/' && ++c == 4) { nm = nm.substr(nm.size() - k); break; }
         static const char* SN[] = {"nueva", "igual", "reemplaza otra tabla con la misma firma", "sin rampas, se conserva la anterior", "sin rampas"};
         printf("cel: rampas BT3 del personaje, %d materiales, firma 0x%08X, %s, %s\n", ok ? (int)(tp.size() / 72) : 0, sig, SN[st], nm.c_str());
+    }
+}
+
+int psp_metal_bt3(uint32_t sig, uint32_t src, const uint8_t* d, int n);
+// BT3 metal (inside Cel BT3 / Mixed BT3): sphere and mask of every marked material, 128x128 each, handed to the GPU by model signature
+static void bt3_metal_reg(Bt3Data* b, const std::vector<uint8_t>& model, const std::string& real) {
+    const bt3::File& f = *b->f;
+    std::string dir = b->texdir[11];
+    auto tex = [&](int k, int* w, int* h, std::vector<uint32_t>& px) {
+        const uint8_t* t; uint32_t n;
+        if (f.entry(11, &t, &n) && n >= 0x20) return bt3::texture(t, n, k, w, h, px);
+        if (dir.empty()) return false;
+        char pn[16]; snprintf(pn, sizeof(pn), "/%02d.png", k + 1);
+        std::vector<uint8_t> d; std::string err;
+        if (!read_file(dir + pn, d, true) || !png_decode(d, w, h, px, &err)) return false;
+        for (auto& c : px) { uint32_t a = c >> 24; c = (c & 0xFFFFFFu) | (a ? (a + 1) / 2 : 0) << 24; }   // bt3_open.py writes a * 2 - 1
+        return true;
+    };
+    std::vector<bt3::Metal> ms; float nr = 40.0f, fr = 120.0f;
+    uint32_t sig = psp_tpal_sig(model.data(), model.size());
+    if (!bt3::metal(f, tex, ms, &nr, &fr)) {
+        const uint8_t* m; uint32_t n;
+        static int fl = 0;
+        if (f.entry(2, &m, &n) && n >= 0x70 && (bt3::u32(m + 0x0C) & 1) && fl++ < 20) printf("cel: metal BT3 sin datos (esfera %d, mascaras %d+%d, texturas %s), %s\n", m[0x4D], m[0x52], m[0x53], dir.empty() ? "CTEX" : "PNG", real.c_str());
+        psp_metal_bt3(sig, bt3_src_id(real), nullptr, 0);
+        return;
+    }
+    std::vector<uint8_t> o(16);
+    memcpy(&o[0], "MTL1", 4); memcpy(&o[4], &nr, 4); memcpy(&o[8], &fr, 4); uint32_t c = (uint32_t)ms.size(); memcpy(&o[12], &c, 4);
+    for (auto& e : ms) {
+        size_t at = o.size(); o.resize(at + 4 + 128 * 128 * 5);
+        memcpy(&o[at], &e.key, 4);
+        uint8_t* s = &o[at + 4]; uint8_t* k = s + 128 * 128 * 4;
+        for (int y = 0; y < 128; y++) for (int x = 0; x < 128; x++) {
+            uint32_t p = e.sphere[(size_t)(y * e.sh / 128) * e.sw + x * e.sw / 128];
+            s[(y * 128 + x) * 4] = (uint8_t)p; s[(y * 128 + x) * 4 + 1] = (uint8_t)(p >> 8); s[(y * 128 + x) * 4 + 2] = (uint8_t)(p >> 16); s[(y * 128 + x) * 4 + 3] = 255;
+            uint32_t q = e.mask[(size_t)(y * e.mh / 128) * e.mw + x * e.mw / 128] >> 24;
+            k[y * 128 + x] = (uint8_t)std::min<uint32_t>(255, q * 255 / 128);
+        }
+    }
+    int st = psp_metal_bt3(sig, bt3_src_id(real), o.data(), (int)o.size());
+    static int logs = 0;
+    if (logs < 60 && st != 1) {
+        logs++;
+        std::string nm = real; for (int k = 0, cc = 0; k < (int)nm.size(); k++) if (nm[nm.size() - 1 - k] == '/' && ++cc == 4) { nm = nm.substr(nm.size() - k); break; }
+        std::string ks; for (auto& e : ms) ks += " " + std::to_string(e.key);
+        printf("cel: metal BT3, materiales%s, distancia %.0f a %.0f, firma 0x%08X, %s\n", ks.c_str(), nr, fr, sig, nm.c_str());
     }
 }
 
@@ -2610,7 +2775,7 @@ static bool bt3_bytes(const std::string& real, int num, std::vector<uint8_t>** o
         bt3::TexKeys tk = b->tk;
         if (!bt3::ttt_entry(*b->f, num, o, &tk)) return false;
         it = b->out.emplace(num, std::move(o)).first;
-        if (num == 2) bt3_shade_reg(b, it->second, real);
+        if (num == 2) { bt3_shade_reg(b, it->second, real); bt3_metal_reg(b, it->second, real); }
     }
     *out = &it->second;
     return true;
@@ -5223,9 +5388,9 @@ int psp_mv_text(uint32_t id, int lang, std::string& out, uint32_t* orig) {
         out = r->name[l];
         return 1;
     }
-    if (id >= roster::NAME_ID && id < roster::NAME_ID + roster::NEW) {   // name of a new character (name tables of group k)
+    if (roster::rank_of_name(id) >= 0) {   // name of a new character (name tables of group k)
         for (auto& c : roster::defs().chars)
-            if (roster::rank(c.sysid) == (int)(id - roster::NAME_ID)) {
+            if (roster::rank(c.sysid) == roster::rank_of_name(id)) {
                 int l = lang >= 0 && lang < 3 ? lang : 0;
                 if (c.name[l].empty() && c.parent >= 0) {   // transformation of an original: its base's name
                     const roster::Rename* r = roster::renamed(c.parent);
@@ -5257,7 +5422,7 @@ uint32_t psp_mv_gen() { std::lock_guard<std::mutex> g(mv_mx); return mv_gen_n; }
 static const size_t COL_MODEL = 1428;
 static size_t ro_first = (size_t)-1;
 static std::vector<uint8_t> col_found;
-static uint8_t col_n[roster::SYS];
+static uint8_t col_n[roster::ALL];
 static bool col_ready = false;
 // colours 5..10 (Extra 8/10 colours): folders color_5.. next to color_1, appended as entries after the others
 static const int COL_MAX = 10;
@@ -5269,7 +5434,7 @@ static void col_extra(uint8_t* header, uint32_t* distinct) {
     std::vector<size_t> firsts;
     for (int k = 0; k < roster::K_OLD; k++) if (COL_MODEL - 1 + 5 * (size_t)k < disc_pk.size()) firsts.push_back(COL_MODEL - 1 + 5 * (size_t)k);
     if (ro_first != (size_t)-1)
-        for (auto& c : roster::defs().chars) { int r = roster::rank(c.sysid); if (r >= 0 && ro_first + 5 * (size_t)r < disc_pk.size()) firsts.push_back(ro_first + 5 * (size_t)r); }
+        for (auto& c : roster::defs().chars) { int r = roster::rank(c.sysid); size_t f = ro_first + (roster::model_entry(r) - roster::MODEL_BASE); if (r >= 0 && f < disc_pk.size()) firsts.push_back(f); }
     int chars = 0, n0 = 0;
     for (size_t f : firsts) {
         const PkEntry x = disc_pk[f];
@@ -5337,7 +5502,7 @@ static void col_counts() {
         less += col_n[s] < 4;
     }
     if (ro_first != (size_t)-1)
-        for (auto& c : roster::defs().chars) { int r = roster::rank(c.sysid); if (r >= 0) { col_n[c.sysid] = (uint8_t)run(ro_first + 5 * (size_t)r); news++; } }
+        for (auto& c : roster::defs().chars) { int r = roster::rank(c.sysid); if (r >= 0) { col_n[c.sysid] = (uint8_t)run(ro_first + (roster::model_entry(r) - roster::MODEL_BASE)); news++; } }
     for (auto& r : roster::defs().renames) if (r.newid >= 0 && r.newid < roster::SYS && r.newid != r.sysid) col_n[r.newid] = col_n[r.sysid];
     col_ready = true;
     printf("disc: colores dinamicos: %d originales con menos de 4 colores, %d personajes nuevos\n", less, news);
@@ -5798,11 +5963,13 @@ static void roster_entries(uint8_t* header, uint32_t empty_sz, uint32_t* distinc
         vnames.push_back(f.substr(f.find_last_of('/') + 1));
     }
     ro_first = disc_pk.size();
-    for (uint32_t i = roster::MODEL_BASE; i < roster::PF_COUNT; i++) {
+    bool keys = false;
+    for (auto& ch : d.chars) keys = keys || roster::keyed(ch.sysid);
+    for (uint32_t i = roster::MODEL_BASE; i < (keys ? roster::pf_all() : roster::PF_COUNT); i++) {   // keyed groups only when a mod declares one
         PkEntry x;
         x.folder = false; x.sector = x.sector0 = 0; x.cola = 0; x.alt = disc_pk[0x593].alt;   // the original entries' 'no alternate' value
-        bool voice = i >= roster::VOICE_BASE;
-        int k = voice ? (int)(i - roster::VOICE_BASE) / 126 : (int)(i - roster::MODEL_BASE) / 5, j = voice ? (int)(i - roster::VOICE_BASE) % 126 : (int)(i - roster::MODEL_BASE) % 5;
+        bool voice = false;
+        int j = 0, k = roster::entry_rank(i, &j, &voice);
         x.sz = x.size0 = x.real = voice ? empty_sz : 0;
         const roster::Char* c = nullptr;
         for (auto& ch : d.chars) if (roster::rank(ch.sysid) == k) c = &ch;
@@ -5836,6 +6003,7 @@ static void roster_entries(uint8_t* header, uint32_t empty_sz, uint32_t* distinc
     for (size_t j = 0; j < sd.maps.size(); j++) printf("disc: mapa nuevo %d (entrada %u) desde %s: Maps/%s\n", stages::OLD + (int)j, (unsigned)(st_first + 2 * j), sd.maps[j].mod.c_str(), sd.maps[j].id.c_str());
     for (auto& ch : d.chars) printf("disc: personaje nuevo %d (grupo %d, numero 0x%02X) desde %s: %s\n", ch.sysid, roster::group_of(ch.sysid), roster::menu_of(ch.sysid), ch.mod.c_str(), ch.folder.c_str());
     printf("disc: PACKFILE ampliado a %u entradas, datos en el sector %u\n", n, disc_pk_data);
+    if (n >= 32000) printf("disc: AVISO: %u entradas, el juego usa indices de 16 bits (maximo 32767)\n", n);
 }
 
 // a new character without SFX or voices of its own uses its base character's folder for them (never for colours)
@@ -6419,6 +6587,39 @@ std::string psp_cr_voice_info(int idx) {
 int psp_cr_pak() { return disc_ready && cr_index != (size_t)-1 ? (int)cr_index : -1; }
 // a colour entry whose 1_p has level 1 damage textures (011_textures_dmg.*)
 std::string psp_disc_key(uint32_t idx) { return disc_ready && idx < disc_pk.size() ? (disc_pk[idx].key.empty() ? disc_pk[idx].fpath : disc_pk[idx].key) : std::string("-"); }
+// optional name of a colour (mod creator): <colour folder>/color_name.txt, "en = ..." / "es = ...", a line without a key = every language
+std::string psp_colour_name(uint32_t idx, int lang) {
+    if (!disc_ready || idx >= disc_pk.size()) return "";
+    static std::mutex mx;
+    static std::map<uint32_t, std::array<std::string, 2>> memo;
+    std::lock_guard<std::mutex> g(mx);
+    auto it = memo.find(idx);
+    if (it == memo.end()) {
+        std::array<std::string, 2> nm;
+        std::string k = dmg_strip(disc_pk[idx].key.empty() ? disc_pk[idx].fpath : disc_pk[idx].key);
+        if (ends_with(lower(k), ".pak")) k.resize(k.size() - 4);
+        std::vector<uint8_t> f;
+        if (!lower(k).compare(0, 11, "characters/") && read_file(disc_dir + "/Packfile/" + k + "/color_name.txt", f)) {
+            std::string t(f.begin(), f.end()), line;
+            if (t.size() >= 3 && !t.compare(0, 3, "\xEF\xBB\xBF")) t.erase(0, 3);
+            size_t a = 0;
+            while (a < t.size()) {
+                size_t b = t.find('\n', a); line = t.substr(a, b == std::string::npos ? std::string::npos : b - a); a = b == std::string::npos ? t.size() : b + 1;
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+                size_t e = line.find('=');
+                std::string key = e == std::string::npos ? "" : lower(line.substr(0, e)), v = e == std::string::npos ? line : line.substr(e + 1);
+                while (!key.empty() && key.back() == ' ') key.pop_back();
+                while (!v.empty() && v[0] == ' ') v.erase(0, 1);
+                if (v.empty()) continue;
+                if (key == "en") nm[0] = v; else if (key == "es") nm[1] = v; else if (key.empty()) { if (nm[0].empty()) nm[0] = v; if (nm[1].empty()) nm[1] = v; }
+            }
+            for (int l = 0; l < 2; l++) if (nm[l].empty()) nm[l] = nm[1 - l];
+            if (!nm[0].empty()) printf("colores: nombre del color %s: %s / %s\n", k.c_str(), nm[0].c_str(), nm[1].c_str());
+        }
+        it = memo.emplace(idx, nm).first;
+    }
+    return it->second[lang == 1 ? 1 : 0];
+}
 bool psp_disc_lv1(uint32_t idx) {
     if (!disc_ready || idx >= disc_pk.size()) return false;
     std::string k = lower(dmg_strip(disc_pk[idx].key.empty() ? disc_pk[idx].fpath : disc_pk[idx].key));
@@ -6447,8 +6648,9 @@ bool psp_disc_blink(uint32_t idx) {
     return false;
 }
 int psp_cr_map() { return disc_ready && cr_map_index != (size_t)-1 ? (int)cr_map_index : -1; }
-int psp_col_count(int s) { return col_ready && s >= 0 && s < roster::SYS ? col_n[s] : 0; }
+int psp_col_count(int s) { return col_ready && s >= 0 && s < roster::ALL ? col_n[s] : 0; }
 // first enabled mod (priority order) that has the file
+std::string psp_shared_file(const std::string& rel) { return link_real(disc_dir + "/Shared/" + psp_shared_rel(rel)); }   // a Shared asset of the user's tree, links resolved
 std::string psp_cr_file(const std::string& rel) {
     std::error_code ec;
     for (auto& m : mod_active) {
@@ -6490,6 +6692,24 @@ std::string psp_original_path(int k, int kind) {
     size_t s = f.find_last_of('/');
     return s == std::string::npos ? "" : f.substr(0, s);
 }
+// wav of voice line n of character s: lang 0 the game's (or a mod's), k the voice pack k - 1; "" when there is none
+std::string psp_voice_wav(int s, int n, int lang) {
+    if (!disc_ready || n < 0 || n >= 126) return "";
+    int g = roster::group_vanilla(s), r = g < 0 ? roster::rank(s) : -1;
+    size_t i = g >= 0 ? 0x1159 + (size_t)g * 126 + (size_t)n : r >= 0 ? (size_t)roster::voice_entry(r) + (size_t)n : (size_t)-1;
+    if (i >= disc_pk.size()) return "";
+    std::string key = disc_pk[i].key.empty() ? disc_pk[i].fpath : disc_pk[i].key;
+    if (lang > 0) {
+        if (lang > (int)voice_packs.size()) return "";
+        auto& w = voice_packs[lang - 1].wav;
+        auto it = w.find(lower(key.substr(0, key.find_last_of('.'))) + ".wav");
+        return it == w.end() ? "" : it->second;
+    }
+    auto c = disc_containers.find(key);
+    if (c == disc_containers.end() || c->second.type != 5 || c->second.parts.empty() || at3_only.count((uint32_t)c->second.parts[0].id)) return "";
+    std::string p = mod_path(c->second.parts[0].fpath);
+    return is_file(p) ? p : "";
+}
 // character folder (Packfile-relative) of a character pak read at guest address pak: the folder of its group's SFX pak
 std::string psp_pak_char_dir(uint32_t pak) {
     int idx = -1;
@@ -6498,6 +6718,7 @@ std::string psp_pak_char_dir(uint32_t pak) {
     size_t i = (size_t)idx;
     if (i >= 0x593 && i < 0x593 + 350) i = 0x593 + (i - 0x593) / 5 * 5 + 4;
     else if (i >= roster::MODEL_BASE && i < roster::VOICE_BASE) i = roster::MODEL_BASE + (i - roster::MODEL_BASE) / 5 * 5 + 4;
+    else if (i >= roster::DYN_MODEL && i < roster::dyn_voice()) i = roster::DYN_MODEL + (i - roster::DYN_MODEL) / 5 * 5 + 4;
     if (i >= disc_pk.size()) return "";
     std::string f = disc_pk[i].fpath;
     size_t c = f.find("/color_");
@@ -7036,6 +7257,7 @@ static uint32_t disc_read(uint64_t pos, uint8_t* dst, uint32_t n) {
         }
         uint8_t* d = dst + (a - pos);
         uint32_t amount = (uint32_t)(b - a);
+        if (t.type == 2 && a == start) { bt3_pak_read((uint32_t)(d - psp_mem), t.idx); }
         const std::string* vr = t.type == 2 ? voice_raw_file((size_t)t.idx) : nullptr;
         if (t.type == 1) {
             memcpy(d, disc_index.data() + (a - start), std::min<uint64_t>(amount, disc_index.size() - (a - start)));

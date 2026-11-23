@@ -16,6 +16,7 @@ static int bh_pn = 0;   // bar being drawn (0..3): its own trails, lamps, icons 
 static float bh_oy = 0;   // BT3 y offset of the panel being drawn (bottom copies)
 static const float BH_BOT = 372;   // BT3 y offset of the bottom copies: panel at screen y 231..257, its name under it
 static uint32_t bh_vbuf = 0, bh_vpos = 0, bh_cur_tex = 0;
+static const uint32_t BH_VSIZE = 4 * 0x8000 + 512;   // the ring wraps by position: its last block can pass the end by up to 287 bytes
 static int bh_cur_add = -1, bh_lang = -1;
 static int bh_hp_shown[4], bh_hp_drain[4], bh_ki_shown[4], bh_ki_drain[4];
 static uint32_t bh_vb_last[4];
@@ -163,12 +164,12 @@ static void bh_battle_start(bool want, int lay, bool wlan) {
     else if (sz_was || !bh_on) { bh_drop([](const std::string& n) { return n.compare(0, 5, "T_UI_") == 0; }); sz_release(); }
     if (!bh_on) bh_drop([](const std::string&) { return true; });
     if (bh_sz && lang != bh_lang) { bh_lang = lang; bh_drop([](const std::string& n) { return n == "T_UI_ComboTxt_L_00" || n == "T_UI_ComboTxt_R_00"; }); }
-    if (bh_sz && !bh_vbuf) bh_vbuf = psp_reserve(4 * 0x8000);
+    if (bh_sz && !bh_vbuf) bh_vbuf = psp_reserve(BH_VSIZE);
     if (bh_sz) sz_warm();
     if (bh_on && !bh_sz && (!bh_loaded || lang != bh_lang)) {
         bh_lang = lang;
         bh_drop([](const std::string& n) { return !n.compare(0, 6, "notice") || !n.compare(0, 5, "combo"); });
-        if (!bh_vbuf) bh_vbuf = psp_reserve(4 * 0x8000);
+        if (!bh_vbuf) bh_vbuf = psp_reserve(BH_VSIZE);
         static const char* N[] = {"gauge_06", "gauge_08_1", "gauge_08_2", "gauge_08_3", "gauge_08_4", "gauge_08_5", "gauge_14", "gauge_15",
                                   "gauge_00", "gauge_00_1", "gauge_00_2", "gauge_03", "gauge_16", "gauge_17", "gauge_07", "gauge_18", "gauge_19", "gauge_20", "gauge_21", "gauge_22", "combo_00", "combo_01", "combo_02", "combo_03", "combo_04", "combo_05", "combo_06", "combo_07", "notice_00", "notice_01", "notice_02", "notice_03", "notice_04", "notice_05", "notice_06", "notice_07"};
         int n = 0;

@@ -1,6 +1,6 @@
 # Pendiente (lista para retomar)
 
-Actualizado: 2026-11-23. Rama `android-port`, todo sin commit. Detalle de cada tema en `PLAN_HILO_GE.md`, `NOTAS.md` y
+Actualizado: 2026-11-23. Rama `android-port` (commit local 39cf925 + merge de upstream en curso). Detalle de cada tema en `PLAN_HILO_GE.md`, `NOTAS.md` y
 `ROADMAP_ANDROID.md`. Orden sugerido de arriba abajo.
 
 ## 1. Seguir probando en el teléfono (APK 13:21, 2026-11-23)
@@ -52,28 +52,25 @@ El usuario prefiere terminarla del todo, pensando en un posible modo de 120 fps.
   teléfono caliente): haría falta resolución x2 o menos efectos. La lógica a 120 necesitaría un parche como `patch_60fps.py`
   (cosa de upstream) o cuadros intermedios.
 
-## 4. Actualizar con upstream (origin/main e16b485, ~23-25 commits)
+## 4. Actualizar con upstream (origin/main 732dd81, 32 commits): en curso (2026-11-23)
 
-Mejor después de la sección 3, para que un fallo nuevo se pueda atribuir.
-
-- [ ] Guardar nuestro trabajo: preguntar al usuario si hace un commit local en `android-port` (sin push).
-- [ ] `git merge origin/main`. Conflictos esperados:
-  - `runtime/core/hooks/charge_list.inc`: quedarse con lo de upstream, que arregla el nombre de la barra.
-    `android/upstream/bar_name_fix.patch` deja de hacer falta.
-  - `runtime/core/hooks/wrappers60.inc`: revisar a mano. Upstream además lo pasó de CRLF a LF.
-  - `runtime/gpu/gpu_gl.h`: el metal de Cel BT3 de upstream (textura en la unidad 15 creada en `glr_init`; subida
-    `metal_up`/`metal_nf` en `glr_flush_queue` bajo `tpal_mx`). Encajarlo en el hilo GL: lo que escriba la lectura va en
-    `PkSnap`/`FlushPkt` como las filas TPAL; no tocar GL fuera del hilo GL (probar con `TTT_GLGUARD=1`).
-- [ ] `games/ttt/recomp.txt` trae 7 líneas nuevas en `[wrappers]`, así que hay que regenerar `generated/src`
-      (`build_from_iso.py`/`generator.py` con `--eboot` del EBOOT del usuario) y compilar todo con `-j 2`. Es lo más largo.
-- [ ] Ficheros nuevos de interfaz (`select_menu.inc`, `params_editor.h`, `roster_view.h`): comprobar si son solo Win32 y,
-      si hace falta, aislarlos o adaptarlos a SDL.
-- [ ] Revisar si alguno de nuestros parches de `android/upstream/` ya está incluido (`outline_fix`, `vfpu_fp_contract`,
-      `map_light_far_fix`).
-- [ ] Probar en Termux:
-  - Selección estilo BT3 y selección 3D.
-  - Metal con Cel BT3.
-  - Un combate, comparando con `TTT_GE_SPLIT=0`.
+- [x] Commit local de nuestro trabajo: `39cf925` en `android-port` (sin push; identidad local neutra en `.git/config`).
+      Fuera del commit (`.git/info/exclude`): `build_state.json`, `tools/at3_to_wav` (binario), `android/backup/` (dato del juego).
+- [x] `git merge origin/main` (upstream avanzó de e16b485 a 732dd81: +9 commits de la selección BT3 / fase de mapa).
+      Conflictos resueltos:
+  - `charge_list.inc`: lo de upstream (su arreglo del nombre de la barra; `android/upstream/bar_name_fix.patch` sobra).
+  - `wrappers60.inc`: versión de upstream (LF) + nuestros renombrados `psp_*_g` (lado del juego del hilo GE).
+  - `gpu_gl.h`: metal de Cel BT3 (`metal_up`/`metal_nf`) viaja en `FlushPkt` (se toma en `pk_snap` bajo `tpal_mx`); el
+    `scr_fade` nuevo (lee memoria del juego) va en `PkSnap`; `glr_m3d_pin` y `glr_m3d_paste(..., pin)` saltan al hilo GL.
+- [x] Interfaz nueva: `params_editor.h` y `roster_view.h` solo entran por `menu.h` (bloque Win32): no se compilan en SDL.
+      `select_menu.inc` y `scene3d.inc` no usan Win32.
+- [x] Parches de `android/upstream/`: `outline_fix`, `vfpu_fp_contract` y `map_light_far_fix` NO están en upstream y
+      aplican limpio sobre 732dd81. `bar_name_fix` queda sustituido.
+- [ ] Regenerar `generated/src` (`recomp.txt` +8 líneas en `[wrappers]`, `patch_roster.py` cambiado) y compilar:
+      `build_from_iso.py --iso .../Game2.iso --eboot .../ULUS10537_EBOOT.BIN --root . --resume --until compilar --jobs 2`.
+- [ ] Paso de assets (parche nuevo `free_mp_navbar.txt`) y `android/install_data.sh` (game/, assets/, games/ con
+      `games/ttt/select_bt3/`).
+- [ ] Probar en Termux: selección estilo BT3 y 3D, fase de mapa BT3, metal con Cel BT3, un combate; `TTT_GLGUARD=1`.
 - [ ] Sacar una APK nueva.
 - Reglas: conservar CRLF en los ficheros CRLF (Python en modo binario o con `newline=''`).
 

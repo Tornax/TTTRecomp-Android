@@ -126,9 +126,11 @@ static float sp_sx = 1, sp_sy = 1, sp_ox = 0, sp_oy = 0;
 // map select 3D (map3d.inc): the panel's 3D is drawn at frame end, copied out and the screen restored (marker 0xF4 before 0xE7); the page
 // pastes that copy where the map's render goes (marker 0xF3) one frame later, so everything the page draws after it stays in front
 static bool m3_mode = false, m3_have = false;
+static int pnl_np = 0, pnl_np_last = 0;   // primitives drawn visible in the 3D panel (scene3d.inc: a frame whose 3D came out empty)
 static int m3_r[4] = {0, 0, 0, 0};
 static void glr_m3d_copy(int k, int x0, int y0, int x1, int y1);
-static bool glr_m3d_paste(int k, int x0, int y0, int x1, int y1);
+static bool glr_m3d_paste(int k, int x0, int y0, int x1, int y1, bool pin);
+static void glr_m3d_pin();
 static bool pnl_on = false, pnl_hide = false;   // pnl_hide (marker 0xEA): draws inside the panel reduced to one pixel (a model drawn only for its bone matrices)
 static uint32_t pnl_R[256];   // GE state before the panel's 3D, given back after it (the menu's 2D of the next frame must not inherit the 3D's)
 static int pnl_x0 = 0, pnl_x1 = 480, pnl_y0 = 0, pnl_y1 = 272;
@@ -1212,7 +1214,7 @@ static int toon_part(uint32_t va, int* mat, int* flag) {
 // TPAL: optional last entry of the character pak (Tools > Toon palettes): per material a BT3-style ramp added to the texture.
 // The editor can push a live table for a model (same model signature): it wins over the pak until the game restarts.
 struct TpalEnt { uint8_t mat, mode, flags, row, glow; };
-struct TpalSet { uint32_t hdr, pak, hash, ep, sig; std::vector<TpalEnt> e; int live; std::array<uint8_t, 256> gl; };
+struct TpalSet { uint32_t hdr, pak, hash, ep, sig; std::vector<TpalEnt> e; int live; std::array<uint8_t, 256> gl; uint32_t src = 0; };
 static std::vector<TpalSet> tpal_sets;
 static std::vector<std::array<uint8_t, 64>> tpal_rows;
 static bool tpal_dirty = false;
@@ -1224,9 +1226,16 @@ void psp_tpal_live(uint32_t sig, const uint8_t* d, int n) {
     if (d && n >= 8) tpal_live.push_back({sig, std::vector<uint8_t>(d, d + n)});
 }
 static std::vector<std::pair<uint32_t, std::vector<uint8_t>>> tpal_bt3;   // BT3 characters' own shading ramps (Cel BT3)
-int psp_tpal_bt3(uint32_t sig, const uint8_t* d, int n) {   // 0 new, 1 same, 2 replaced with other ramps, 3 no ramps (kept), 4 no ramps
+static std::map<uint32_t, std::vector<uint8_t>> tpal_src, metal_src;   // BT3 tables by source (P file or opened folder of one colour or damaged)
+static std::map<uint32_t, uint32_t> bt3_pak_src;   // guest address of a character pak -> its BT3 source
+void psp_bt3_pak(uint32_t pak, uint32_t src) {
+    std::lock_guard<std::mutex> g(tpal_mx);
+    if (src) bt3_pak_src[pak] = src; else bt3_pak_src.erase(pak);
+}
+int psp_tpal_bt3(uint32_t sig, uint32_t src, const uint8_t* d, int n) {   // 0 new, 1 same, 2 replaced with other ramps, 3 no ramps (kept), 4 no ramps
     std::lock_guard<std::mutex> g(tpal_mx);
     bool ok = d && n >= 8;
+    if (src) { if (ok) tpal_src[src].assign(d, d + n); else tpal_src.erase(src); }
     for (auto it = tpal_bt3.begin(); it != tpal_bt3.end(); ++it) if (it->first == sig) {
         if (!ok) return 3;
         if (it->second.size() == (size_t)n && !memcmp(it->second.data(), d, n)) return 1;
@@ -1236,6 +1245,59 @@ int psp_tpal_bt3(uint32_t sig, const uint8_t* d, int n) {   // 0 new, 1 same, 2 
     if (!ok) return 4;
     tpal_bt3.push_back({sig, std::vector<uint8_t>(d, d + n)});
     return 0;
+}
+// BT3 metal (Cel BT3 / Mixed BT3): per marked material a sphere and a mask, 32 atlas slots of 256x128 (sphere | mask), near/far per slot
+static std::vector<std::pair<uint32_t, std::vector<uint8_t>>> metal_bt3;
+static std::map<uint64_t, int> metal_slot_of;
+static std::vector<std::pair<int, std::vector<uint8_t>>> metal_up;
+static uint64_t metal_owner[32];
+static float metal_nf[64];
+static int metal_next = 0;
+static void metal_forget(uint32_t sig) { for (auto s = metal_slot_of.begin(); s != metal_slot_of.end();) if ((uint32_t)(s->first >> 32) == sig) s = metal_slot_of.erase(s); else ++s; }
+int psp_metal_bt3(uint32_t sig, uint32_t src, const uint8_t* d, int n) {   // 0 new, 1 same, 2 replaced, 3 none (an earlier table with this signature is kept, like the ramps), 4 none
+    std::lock_guard<std::mutex> g(tpal_mx);
+    bool ok = d && n >= 16 && !memcmp(d, "MTL1", 4);
+    if (src) {
+        auto m = metal_src.find(src);
+        bool same = ok && m != metal_src.end() && m->second.size() == (size_t)n && !memcmp(m->second.data(), d, n);
+        if (!same) { metal_forget(src); if (ok) metal_src[src].assign(d, d + n); else metal_src.erase(src); }
+    }
+    for (auto it = metal_bt3.begin(); it != metal_bt3.end(); ++it) if (it->first == sig) {
+        if (!ok) return 3;
+        if (it->second.size() == (size_t)n && !memcmp(it->second.data(), d, n)) return 1;
+        metal_forget(sig);
+        it->second.assign(d, d + n);
+        return 2;
+    }
+    if (!ok) return 4;
+    metal_forget(sig);
+    metal_bt3.push_back({sig, std::vector<uint8_t>(d, d + n)});
+    return 0;
+}
+static int metal_slot(uint32_t sig, uint32_t src, int key) {
+    std::lock_guard<std::mutex> g(tpal_mx);
+    uint64_t id = (uint64_t)(src ? src : sig) << 32 | (uint32_t)key;
+    auto f = metal_slot_of.find(id);
+    if (f != metal_slot_of.end()) return f->second;
+    int slot = -1;
+    std::vector<const std::vector<uint8_t>*> ts;
+    if (src) { auto m = metal_src.find(src); if (m != metal_src.end()) ts.push_back(&m->second); }
+    else for (auto& m : metal_bt3) if (m.first == sig) ts.push_back(&m.second);
+    for (auto* tp : ts) {
+        const std::vector<uint8_t>& d = *tp;
+        uint32_t c; memcpy(&c, &d[12], 4);
+        for (uint32_t i = 0, at = 16; i < c && at + 4 + 128 * 128 * 5 <= d.size(); i++, at += 4 + 128 * 128 * 5) {
+            int k; memcpy(&k, &d[at], 4);
+            if (k != key) continue;
+            slot = metal_next++ & 31;
+            if (metal_owner[slot]) metal_slot_of.erase(metal_owner[slot]);
+            metal_owner[slot] = id;
+            memcpy(&metal_nf[2 * slot], &d[4], 8);
+            metal_up.push_back({slot, std::vector<uint8_t>(d.begin() + at + 4, d.begin() + at + 4 + 128 * 128 * 5)});
+        }
+    }
+    metal_slot_of[id] = slot;
+    return slot;
 }
 static int toon_mode();
 uint32_t psp_tpal_sig(const uint8_t* m, size_t n) {   // pMdl: part count and per part material and geometry size (relocation does not touch them)
@@ -1259,6 +1321,11 @@ static uint32_t toon_pak_of(uint32_t hdr) {
     }
     return pak;
 }
+static const std::vector<uint8_t>* bt3_ramps(const TpalSet& s) {   // tpal_mx held
+    if (s.src) { auto t = tpal_src.find(s.src); if (t != tpal_src.end()) return &t->second; }
+    for (auto& l : tpal_bt3) if (l.first == s.sig) return &l.second;
+    return nullptr;
+}
 static uint32_t toon_tpal(uint32_t hdr, int mat) {
     if (!hdr || mat < 0) return 0;
     TpalSet* set = nullptr;
@@ -1268,6 +1335,15 @@ static uint32_t toon_tpal(uint32_t hdr, int mat) {
         set->ep = toon_epoch;
         uint32_t sg = toon_sig_mem(hdr);
         if (sg != set->sig) { ToonStall ts_; set->sig = sg; set->pak = toon_pak_of(hdr); set->hash = 0; }   // another model loaded at this address
+        {
+            uint32_t src = 0;
+            { std::lock_guard<std::mutex> g(tpal_mx); auto p = bt3_pak_src.find(set->pak); if (p != bt3_pak_src.end() && tpal_src.count(p->second)) src = p->second; }
+            if (src != set->src) {
+                set->src = src;
+                static int logs = 0;
+                if (logs++ < 40) printf("cel: tablas BT3 del modelo 0x%08X, pak 0x%08X, %s 0x%08X\n", hdr, set->pak, src ? "por origen" : "por firma", src ? src : set->sig);
+            }
+        }
         std::vector<uint8_t> d;
         bool live = false;
         {
@@ -1289,12 +1365,12 @@ static uint32_t toon_tpal(uint32_t hdr, int mat) {
         set->gl.fill(0);
         {
             std::lock_guard<std::mutex> g(tpal_mx);
-            for (auto& l : tpal_bt3) if (l.first == set->sig) gl_fill(l.second);
+            if (auto t = bt3_ramps(*set)) gl_fill(*t);
         }
         if (src) gl_fill(d);
         if (d.empty() && toon_mode() == 2) {   // Cel BT3 without a TPAL of his: the BT3 file's own ramps
             std::lock_guard<std::mutex> g(tpal_mx);
-            for (auto& l : tpal_bt3) if (l.first == set->sig) { d = l.second; src = 3; }
+            if (auto t = bt3_ramps(*set)) { d = *t; src = 3; }
         }
         uint32_t h = 2166136261u ^ (uint32_t)src;
         for (uint8_t x : d) h = (h ^ x) * 16777619u;
@@ -1338,7 +1414,7 @@ static uint32_t toon_tpal(uint32_t hdr, int mat) {
             if (q.calls >= 300) {
                 q.done = true; dn++;
                 bool reg = false;
-                { std::lock_guard<std::mutex> g(tpal_mx); for (auto& l : tpal_bt3) if (l.first == set->sig) reg = true; }
+                { std::lock_guard<std::mutex> g(tpal_mx); reg = bt3_ramps(*set) != nullptr; }
                 std::string ms; for (int m : q.miss) { if (ms.size() > 60) { ms += " ..."; break; } ms += " " + std::to_string(m); }
                 printf("cel: diagnostico BT3, modelo 0x%08X, firma 0x%08X, fuente %s, rampas BT3 registradas %s, %d materiales, %d de %d dibujos con rampa, sin rampa:%s\n",
                        hdr, set->sig, set->live == 1 ? "editor" : set->live == 2 ? "pak (.tpal)" : set->live == 3 ? "BT3" : "ninguna", reg ? "si" : "no", (int)set->e.size(), q.hits, q.calls, ms.empty() ? " ninguno" : ms.c_str());
@@ -5003,6 +5079,7 @@ static void primitive_one(uint32_t arg) {
         toon_grp = part >= 0 ? (toon_epoch << 8) | (uint32_t)(part + 1) : 0;
         toon_face = part >= 0 && flag == 6;
         toon_tp = part >= 0 ? toon_tpal(toon_last_hdr, mat) : 0;
+        if (part >= 0 && mat >= 0 && toon_mode() == 2) for (auto& t : tpal_sets) if (t.hdr == toon_last_hdr) { int s = metal_slot(t.sig, t.src, mat); if (s >= 0) toon_tp = (toon_tp & ~0xFC00u) | (uint32_t)(s + 1) << 10; break; }   // flags bits 2..7: metal slot + 1
         static int logs = 0;
         static int last_src = -1; static float last_s[3];
         if (sun_src != last_src || std::fabs(sx - last_s[0]) + std::fabs(sy - last_s[1]) + std::fabs(sz - last_s[2]) > 0.01f) { last_src = sun_src; last_s[0] = sx; last_s[1] = sy; last_s[2] = sz; static int tot = 0; if (logs >= 1 && tot < 10) { logs = 0; tot++; } }
@@ -6547,7 +6624,7 @@ static void psp_gpu_cmd_(int c, uint32_t arg) {
             static int logs = 0;
             if (logs < 4) { logs++; printf("cel: marca de luchador %d en la lista, tinte 0x%08X\n", toon_who - 1, toon_tint); }
         }
-        else if (tag == 0xE7) { pnl_x0 = (int)(arg & 0xFF) * 2; pnl_x1 = (int)((arg >> 8) & 0xFF) * 2; }
+        else if (tag == 0xE7) { pnl_np = 0; pnl_x0 = (int)(arg & 0xFF) * 2; pnl_x1 = (int)((arg >> 8) & 0xFF) * 2; }
         else if (tag == 0xE8) {
             pnl_y0 = (int)(arg & 0xFF) * 2; pnl_y1 = (int)((arg >> 8) & 0xFF) * 2;
             float w = (float)std::max(2, pnl_x1 - pnl_x0), h = (float)std::max(2, pnl_y1 - pnl_y0);
@@ -6558,7 +6635,7 @@ static void psp_gpu_cmd_(int c, uint32_t arg) {
             memcpy(pnl_R, R, sizeof R);
             static int logs = 0;
             if (logs++ < 2) printf("gpu: panel 3D (%d, %d)-(%d, %d), escala %.3f\n", pnl_x0, pnl_y0, pnl_x1, pnl_y1, pnl_s);
-            if (m3_mode) { psp_gpu_flush_by(PC_VDEST); int ke = scale_int(); m3_r[0] = pnl_x0; m3_r[1] = pnl_y0; m3_r[2] = pnl_x1; m3_r[3] = pnl_y1; glr_m3d_copy(0, pnl_x0 * ke, pnl_y0 * ke, pnl_x1 * ke, pnl_y1 * ke); }
+            if (m3_mode) { psp_gpu_flush_by(PC_VDEST); int ke = scale_int(); m3_r[0] = pnl_x0; m3_r[1] = pnl_y0; m3_r[2] = pnl_x1; m3_r[3] = pnl_y1; glr_m3d_pin(); glr_m3d_copy(0, pnl_x0 * ke, pnl_y0 * ke, pnl_x1 * ke, pnl_y1 * ke); }
         }
         else if (tag == 0xEE) {   // game room: model k into its row's render (clipped to the drawn part), hidden when that render was not drawn this frame
             psp_gpu_flush_by(PC_VDEST);
@@ -6582,10 +6659,15 @@ static void psp_gpu_cmd_(int c, uint32_t arg) {
         }
         else if (tag == 0xE9) {
             rm_fit = false; rm_zoom = false; rm_show = false; pnl_face_age++; if (pnl_on && pnl_face[2] - pnl_face[0] >= 8.0f && pnl_face[3] - pnl_face[1] >= 8.0f) { memcpy(pnl_face_last, pnl_face, sizeof pnl_face); pnl_face_age = 0; } if (pnl_on) { psp_gpu_flush_by(PC_VDEST); memcpy(R, pnl_R, sizeof R); }
+            if (pnl_on && m3_mode) {
+                static int lg = 0;
+                if (pnl_np_last > 40 && pnl_np * 2 < pnl_np_last && lg++ < 40) printf("gpu: panel 3D casi vacio: %d primitivas (antes %d)\n", pnl_np, pnl_np_last);
+                pnl_np_last = pnl_np;
+            }
             if (pnl_on && m3_mode) {   // the 3D of this frame kept apart, the screen as it was before it
                 int ke = scale_int();
                 glr_m3d_copy(1, m3_r[0] * ke, m3_r[1] * ke, m3_r[2] * ke, m3_r[3] * ke);
-                glr_m3d_paste(0, m3_r[0] * ke, m3_r[1] * ke, m3_r[2] * ke, m3_r[3] * ke);
+                glr_m3d_paste(0, m3_r[0] * ke, m3_r[1] * ke, m3_r[2] * ke, m3_r[3] * ke, true);
                 m3_have = true;
             }
             m3_mode = false;
@@ -6596,8 +6678,10 @@ static void psp_gpu_cmd_(int c, uint32_t arg) {
             psp_gpu_flush_by(PC_VDEST);
             int ke = scale_int();
             static int logs = 0;
-            bool ok = m3_have && glr_m3d_paste(1, m3_r[0] * ke, m3_r[1] * ke, m3_r[2] * ke, m3_r[3] * ke);
+            bool ok = m3_have && glr_m3d_paste(1, m3_r[0] * ke, m3_r[1] * ke, m3_r[2] * ke, m3_r[3] * ke, false);
             if (logs++ < 2) printf("gpu: mapa 3D pegado en la pagina: %s (%d, %d)-(%d, %d)\n", ok ? "si" : "no", m3_r[0], m3_r[1], m3_r[2], m3_r[3]);
+            static int lf = 0;
+            if (!ok && lf++ < 40) printf("gpu: 3D no pegado: copia %s, destino %dx%d\n", m3_have ? "si" : "no", glr_current ? glr_current->w : 0, glr_current ? glr_current->h : 0);
         }
         else if (tag == 0xF9) sz_dbg = (int)(arg & 0xFF);
         else if (tag == 0xFB) lt_drop = (arg & 1) != 0;   // technique list (charge_list.inc): the AGS 280 draw of the game is discarded, the port draws the rows
@@ -6646,7 +6730,7 @@ static void psp_gpu_cmd_(int c, uint32_t arg) {
     }
     case 0x01: v_addr = rel(arg); return;
     case 0x02: i_addr = rel(arg); return;
-    case 0x04: primitive(arg); return;
+    case 0x04: if (pnl_on && !pnl_hide) pnl_np++; primitive(arg); return;
     case 0x13: offset_addr = arg << 8; return;
     case 0xFB: {
         int p = (int)(arg & 15), hv = p >= 5 && p <= 12 ? ((p - 5) & 3) + 1 : 0, v = hv ? hv : (p <= 4 ? p : 0);

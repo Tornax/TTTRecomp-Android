@@ -43,6 +43,26 @@ static void hs_release(uint32_t p) {
     if (pv != hs_free.begin()) { --pv; if (pv->first + pv->second == b) { b = pv->first; n += pv->second; hs_free.erase(pv); } }
     hs_free[b] = n;
 }
+// arena_room: arena record at [0x08A7D4D0] + 16 * id = {base, next, size, used}; 0x088FE410 never checks used against size.
+// Seen: Pilaf Machine (BT3) ultimate, a later node pool landed on the class 6 pool and broke its owner link (no model, endless destroy)
+static std::vector<uint32_t> ar_spill[16];
+static void ar_drop(int id) { for (uint32_t p : ar_spill[id]) hs_release(p); ar_spill[id].clear(); }
+static bool ar_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
+    uint32_t S = psp_l32(0x08A7D4D0u), id = c.r[4];
+    if (dir == 0x088FE3BCu) { for (int k = 0; k < 16; k++) ar_drop(k); return false; }
+    if (!S || id > 12 || !(psp_l32(S + 0xD8) >> (id + 1) & 1)) return false;
+    uint32_t a = S + 16 * id;
+    if (dir == 0x088FE4E8u) { ar_drop((int)id); return false; }
+    uint32_t size = (c.r[5] + 0x1Fu) & ~0x1Fu, used = psp_l32(a + 0xC), cap = psp_l32(a + 8);
+    if (!patch_arena_room.val || used + size <= cap) return false;
+    uint32_t r = hs_alloc(size, 64);
+    if (!r) return false;
+    ar_spill[id].push_back(r);
+    c.r[2] = r;
+    static int logs = 0;
+    if (logs++ < 12) { printf("memoria: arena %u llena (%u de %u bytes), %u bytes van a la reserva 0x%08X (desde 0x%08X)\n", id, used, cap, size, r, c.r[31] - 8); fflush(stdout); }
+    return true;
+}
 bool psp_heap_arena(uint32_t* a, uint32_t* e);
 // TTT_FREE_GUARD: a free of a newlib chunk that is already free (or has a broken header) is refused; a double free loops newlib for ever
 static bool fg_bad(uint32_t p, const Ctx& c) {
@@ -796,9 +816,9 @@ static bool cel_wrap(Ctx& c, void (*orig)(Ctx&)) {
     if (bt3_cel < 0) { const char* e = getenv("TTT_CEL_BT3"); bt3_cel = e && *e ? atoi(e) : 1; }
     if (nrm_only && !bt3_cel) return false;
     uint32_t ent = c.r[4], p = c.r[5];
-    int k = -1;
+    int k = ent ? sc_slot(ent) : -1;
     for (int i = 0; i < 8 && k < 0; i++) if (psp_l32(0x08B61178u + 4 * i) == ent) k = i;
-    bool rlv1 = ent && rm_lv1(ent), vlv1 = cv_lv1(ent) || rlv1, veyes = cv_blink(ent);   // Character Reference viewer / game room: level 1 textures and closed eyes on demand
+    bool rlv1 = ent && (rm_lv1(ent) || sc_lv1(ent)), vlv1 = cv_lv1(ent) || rlv1, veyes = cv_blink(ent);   // Character Reference viewer / game room: level 1 textures and closed eyes on demand
     if (rlv1) { static int logs = 0; if (logs++ < 4) printf("room3d: nivel 1, modelo %s\n", k >= 0 ? "con marcador propio" : "marcado como el visor"); }
     if (k < 0 && (cv_is(ent) || rlv1)) k = 0;
     if (k < 0 || !p || p >= 0x10000000u) return false;
@@ -1623,6 +1643,60 @@ static bool box_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
     return true;
 }
 
+// TTT_OBJ_LOG=1: object create / destroy with the pak handed in (model 002, textures 011) and the caller
+static bool obj_log_on() { static int v = -1; if (v < 0) { const char* e = getenv("TTT_OBJ_LOG"); v = e && *e == '1'; } return v == 1; }
+static uint32_t obj_be32(uint32_t a) { uint32_t v = psp_l32(a); return v >> 24 | (v >> 8 & 0xFF00u) | (v << 8 & 0xFF0000u) | v << 24; }
+static void obj_pak(char* m, size_t n, uint32_t pak) {   // a model pak as the object loader reads it (entries 3 and 0xC, 1-based)
+    uint32_t cnt = obj_be32(pak), o3 = obj_be32(pak + 12), z3 = obj_be32(pak + 16) - o3, oc = obj_be32(pak + 48), zc = obj_be32(pak + 52) - oc;
+    uint32_t e3 = pak + o3, ec = pak + oc, w = psp_l32(ec + 0x48);
+    snprintf(m, n, "pak 0x%08X: %u entradas, 002 desp %u tam %u firma %02X%02X%02X%02X huesos %u, 011 desp %u tam %u texturas %u tex0 %ux%u formato %u",
+             pak, cnt, o3, z3, psp_l8(e3), psp_l8(e3 + 1), psp_l8(e3 + 2), psp_l8(e3 + 3), psp_l32(e3 + 8), oc, zc, psp_l32(ec), 1u << (w >> 8 & 15), 1u << (w & 15), w >> 24);
+}
+static void obj_log(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
+    static int logs = 0;
+    static std::map<uint64_t, int> rep;
+    uint32_t a0 = c.r[4], rec = c.r[5], ra = c.r[31], up = psp_l32(c.r[29] + (ra == 0x088FF92Cu ? 8u : 0u));
+    uint32_t base = psp_l32(0x08A7E278u);
+    char m[320] = "";
+    if (dir == 0x088A0584u) {   // class 6 owner init: a0 owner task (data +0x38), a1 params (+0x20 skill pak)
+        uint32_t ow = psp_l32(a0 + 0x38), sk = psp_l32(rec + 0x20);
+        printf("obj: clase 6 inicio: pak de tecnica 0x%08X, %u entradas, 00 desp %u tam %u, 03 desp %u tam %u\n", sk, obj_be32(sk), obj_be32(sk + 4), obj_be32(sk + 8) - obj_be32(sk + 4),
+               obj_be32(sk + 16), obj_be32(sk + 20) - obj_be32(sk + 16));
+        orig(c);
+        uint32_t pk = psp_l32(ow + 0x324);
+        obj_pak(m, sizeof m, pk);
+        printf("obj: clase 6 tras cargar: dueno 0x%08X, +0x324 = 0x%08X (esperado 0x%08X); %s\n", ow, pk, sk + (obj_be32(sk + 4) & ~3u), m);
+        fflush(stdout);
+        if (psp_watch_nodes) psp_watch_node(0x088A0634u, a0);   // arm the write watch before anything else runs
+        return;
+    }
+    if (dir == 0x089AE1FCu) {
+        uint32_t obj = base + 0x16E0u * a0 + 0x10u;
+        int live = (int)psp_l32(obj + 0xC), n = ++rep[(uint64_t)a0 << 32 | up];
+        orig(c);
+        if (n <= 3 || n == 1000) { printf("obj: destruir id %d (ra 0x%08X, desde 0x%08X, vez %d), objeto con id %d\n", (int)a0, ra, up, n, live); fflush(stdout); }
+        return;
+    }
+    uint32_t pak = psp_l32(rec);
+    if (a0 == 1 && pak) obj_pak(m, sizeof m, pak);
+    if (up == 0x0889F8F8u) {   // class 6 model setup: node task in s3; owner = [[node + 0x20]] as 0x0889F728 reads it
+        uint32_t node = c.r[19], P = psp_l32(node + 0x20), T = psp_l32(P), dat = psp_l32(T + 0x38), cls = psp_l32(T + 0x28);
+        printf("obj: clase 6 modelo: nodo 0x%08X (clase 0x%08X), +0x20 = 0x%08X, tarea duena 0x%08X (clase 0x%08X, update 0x%08X), datos 0x%08X, +0x324 = 0x%08X, s1 en pila 0x%08X\n",
+               node, psp_l32(psp_l32(node + 0x28)), P, T, cls, psp_l32(cls), dat, psp_l32(dat + 0x324), psp_l32(c.r[29] + 4));
+        printf("obj:   datos del dueno:");
+        for (uint32_t k = 0; k < 8; k++) printf(" %08X", psp_l32(dat + 4 * k));
+        printf(" ... +0x310:");
+        for (uint32_t k = 0; k < 8; k++) printf(" %08X", psp_l32(dat + 0x310 + 4 * k));
+        printf("\n");
+    }
+    orig(c);
+    if (logs++ >= 60) return;
+    int id = (int)c.r[2];
+    uint32_t obj = id >= 0 ? base + 0x16E0u * (uint32_t)id + 0x10u : 0, pm = obj ? psp_l32(obj + 0x14) : 0;
+    printf("obj: crear tipo %u -> id %d (ra 0x%08X, desde 0x%08X), registro 0x%08X; %s; pMdl del objeto 0x%08X\n", a0, id, ra, up, rec, m, pm);
+    fflush(stdout);
+}
+
 void psp_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
     if (hw_on() != 2) { psp_wrap_body(dir, c, orig); return; }
     uint32_t ra = c.r[31], a0 = c.r[4];
@@ -1654,25 +1728,29 @@ static void psp_wrap_body(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
     }
     if (dir == 0x08A82B1Cu) { boot_credits(c, orig); return; }
     if ((dir == 0x089BFD60u || dir == 0x089BFDB0u) && hs_wrap(dir, c, orig)) return;
+    if ((dir == 0x088FE410u || dir == 0x088FE4E8u || dir == 0x088FE3BCu) && ar_wrap(dir, c, orig)) return;
+    if ((dir == 0x089AE0A4u || dir == 0x089AE1FCu || dir == 0x088A0584u) && obj_log_on()) { obj_log(dir, c, orig); return; }
     if (dir == 0x0880E0C8u) { orig(c); if (patch_bone_room.val && c.r[2] == 0x7700u) c.r[2] = 0xBC00u; return; }   // table 1 at +0x3BC0 fits bone ids up to 255
     AwScope aw_scope(dir);
     if (au_wrap(dir, c, orig)) return;
     if ((dir == 0x089BFDF4u || dir == 0x0883EE74u || dir == 0x08830274u || dir == 0x089C34ACu || (dir >= 0x08A81DC0u && dir <= 0x08A836F0u)) && cr_menu_wrap(dir, c, orig)) return;
     if ((dir == 0x08A06BB8u || dir == 0x089FC394u || dir == 0x089FCC08u) && cs_wrap(dir, c, orig)) return;
-    if (dir == 0x0881A1A0u) { s3d_a1a0_vb = psp_l32(0x08A78E14u); wt_tick(); ch_tick(c); mpm_frame(c); cr_frame(c); s3d_tick(c); m3d_tick(c); rm_tick(c); vw_tick(c); ip_trace(c); }
-    if (dir == 0x0880BBF4u) { cv_draw3d(c); s3d_draw(c); m3d_draw(c); rm_draw(c); orig(c); return; }
+    if (dir == 0x08A0A0A0u) { sm_cursor(c, orig); return; }
+    if (dir == 0x08A05634u) { if (!mp_stage_draw(c)) orig(c); return; }
+    if (dir == 0x0881A1A0u) { s3d_a1a0_vb = psp_l32(0x08A78E14u); wt_tick(); ch_tick(c); mpm_frame(c); cr_frame(c); s3d_tick(c); m3d_tick(c); rm_tick(c); sc_tick(c); vw_tick(c); ip_trace(c); }
+    if (dir == 0x0880BBF4u) { cv_draw3d(c); s3d_draw(c); m3d_draw(c); rm_draw(c); sc_draw(c); orig(c); return; }
     if (dir == 0x089D1B94u && c.r[31] == 0x089F228Cu && bh_tw_band(c, orig)) return;   // technique window band (BT3 HUD)
     if (dir == 0x089D1B94u && (c.r[31] == 0x089D8C14u || c.r[31] == 0x089D8CCCu) && sz_boost_inst(c, orig)) return;   // power-up title: SZ BBoost notice
-    if (dir == 0x089D1B94u) { if (!s3d_inst(c) && !m3d_inst(c)) orig(c); return; }
+    if (dir == 0x089D1B94u) { sm_probe_inst(c); if (!mp_title(c) && !s3d_inst(c) && !m3d_inst(c)) orig(c); return; }
     if (dir == 0x089FF8C8u) { s3d_form_draw(c, orig); return; }
-    if (dir == 0x089F9F34u) { s3d_grid_draw(c, orig); return; }
+    if (dir == 0x089F9F34u) { if (!sm_draw(c)) s3d_grid_draw(c, orig); return; }
     if (dir == 0x08832448u && c.r[31] == 0x088532CCu) { sub_depth(c, orig); return; }
     if (dir == 0x08834518u && c.r[31] == 0x088532F0u) { sub_text(c, orig); return; }
     if (dir == 0x088404D8u && c.r[31] == 0x089F8D08u && s3d_pair(c, orig)) return;
     if (dir == 0x08839268u && ac_boot_wrap(c, orig)) return;
     if (dir == 0x0881A140u) {
         ld_tick(); psp_disc_reload_poll(ld_on || net_online_on());
-        if (psp_l32(0x08A78E14u) - s3d_a1a0_vb > 2) { cv_tick(c); s3d_tick(c); m3d_tick(c); rm_tick(c); vw_tick(c); }   // net session (scene 8, mode 8 in its select): the main loop skips 0x0881A1A0, the 3D views tick from the local pad read
+        if (psp_l32(0x08A78E14u) - s3d_a1a0_vb > 2) { cv_tick(c); s3d_tick(c); m3d_tick(c); rm_tick(c); sc_tick(c); vw_tick(c); }   // net session (scene 8, mode 8 in its select): the main loop skips 0x0881A1A0, the 3D views tick from the local pad read
     }
     if (dir == 0x088566C4u) { rs_result(c); orig(c); return; }
     if ((dir == 0x0881A140u || dir == 0x08905008u) && ws_wrap(dir, c, orig)) return;
@@ -1725,11 +1803,11 @@ static void psp_wrap_body(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
     if (dir == 0x088F7140u) { moon_start(c, orig); return; }
     if (dir == 0x088871A4u) { moon_draw(c, orig); return; }
     if (dir == 0x0891A464u && pc_cut(c, orig)) return;
-    if (dir == 0x08919EB4u) pc_tick(c, c.r[4]);
+    if (dir == 0x08919EB4u) { pc_tick(c, c.r[4]); ro_fighter(c.r[4]); }
     if ((dir == 0x088F5600u || dir == 0x088F70ECu || dir == 0x088F7080u) && tfm_wrap(dir, c, orig)) return;
     if (dir == 0x088C95BCu) { ch_a_create(c, orig); return; }
     if (dir == 0x088C958Cu || dir == 0x088C9534u) { ch_a_loader(dir, c, orig); return; }
-    if (dir == 0x0880CAF4u) { LipSave ls; lip_begin(c, ls); if (!cel_wrap(c, orig)) orig(c); lip_end(ls); return; }
+    if (dir == 0x0880CAF4u) { s3d_body(c.r[4]); sc_body(c.r[4]); LipSave ls; lip_begin(c, ls); if (!cel_wrap(c, orig)) orig(c); lip_end(ls); return; }
     if (dir == 0x088B5CD0u) { cel_aura_draw(c, orig); return; }
     if (dir == 0x0880BB28u) { wat_wrap(c, orig); return; }
     if (dir == 0x08817100u || dir == 0x08817390u || dir == 0x088134ECu) {   // network: phases, errors and stopwatch of the WLAN session

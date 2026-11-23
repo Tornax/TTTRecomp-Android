@@ -28,6 +28,7 @@ static int s3d_fmode = 0;
 struct S3dSwitch { int sys = -1, n = -1, f0 = 0, created = -1, landed = -1; uint64_t t0 = 0, ms = 0; bool hit = false; };
 static S3dSwitch s3d_sw;
 
+static bool sc_blocks();
 static bool s3d_enabled() {
     static int v = 0, n = 0;
     if ((n++ & 63) == 0) { const char* e = getenv("TTT_SELECT_3D"); v = e && *e ? atoi(e) : 0; }
@@ -58,7 +59,7 @@ static int gen_env(const char* k, int d) { const char* e = getenv(k); return e &
 static int s3d_sys_of_menu(int n) {
     if (n >= 0 && n < roster::K_OLD) return roster::VANILLA[n];
     if (n < roster::FIRST_NEW) return -1;
-    for (int s = 0, r = 0; s < roster::SYS; s++) if (!roster::vanilla(s)) { if (r == n - roster::FIRST_NEW) return roster::find(s) || cr_game_char(s) >= 0 ? s : -1; r++; }
+    for (int s = 0, r = 0; s < roster::ALL; s++) if (!roster::vanilla(s)) { if (r == n - roster::FIRST_NEW) return roster::find(s) || cr_game_char(s) >= 0 ? s : -1; r++; }
     return -1;
 }
 static bool s3d_alive() { return s3d_obj && psp_l32(s3d_obj + 0x40) == s3d_vt; }
@@ -100,25 +101,25 @@ static void s3d_cache_free(const Ctx& c) {
 }
 
 // soft change from the last pose of the landing to the idle: the bone matrices blend for S3D_BLEND frames
-static const int S3D_BLEND = 32;
-static float s3d_pose[256][16];
-static int s3d_bone[256], s3d_nb = 0, s3d_blend = 0;
-static uint32_t s3d_snap_o = 0, s3d_snap_md = 0;   // the pose belongs to this object and model: never blended into another one
+static const int S3D_BLEND = 4;
+struct S3dPose { float pose[256][32]; int bone[256], nb = 0, blend = 0, f0 = -1, lf0 = -2, land = -1; uint32_t so = 0, smd = 0; float off = 0.0f, fprev = 1e9f; bool down = false; };   // last pose, blend, fall start and feet offset of one model
+static S3dPose s3d_ps;
 static uint32_t s3d_mtx(uint32_t o) {
     uint32_t mb = psp_l32(o + 0x16B0);
     return mb && mb < 0x10000000u ? psp_l32(mb + 4 * psp_l32(o + 0x16B4) + 0xC) : 0;
 }
-static void s3d_snap(uint32_t o) {
+static int s3d_fall_len = 0;
+static void s3d_snap(uint32_t o, S3dPose& P) {
     uint32_t hdr = psp_l32(o + 0x14), bt = hdr ? psp_l32(hdr + 0x50) : 0, nb = hdr ? psp_l32(hdr + 8) : 0, tb = s3d_mtx(o);
     if (bt && bt < 0x08000000u) bt += hdr;
-    s3d_nb = 0; s3d_snap_o = o; s3d_snap_md = hdr;
+    P.nb = 0; P.so = o; P.smd = hdr;
     if (!bt || !tb || tb >= 0x10000000u) return;
     for (uint32_t i = 0; i < nb && i < 256; i++) {
         int id = psp_l16(bt + 0xA0 * i + 0xA) & 0xFF;
-        if ((uint32_t)id >= nb) continue;
-        s3d_bone[s3d_nb] = id;
-        for (int k = 0; k < 16; k++) s3d_pose[s3d_nb][k] = cv_rf(tb + (uint32_t)id * 128 + 4 * (uint32_t)k);
-        s3d_nb++;
+        if (id >= 0x77) continue;   // the table holds 0x3B80 bytes: 119 ids (EBOOT_TTT 120.1)
+        P.bone[P.nb] = id;
+        for (int k = 0; k < 32; k++) P.pose[P.nb][k] = cv_rf(tb + (uint32_t)id * 128 + 4 * (uint32_t)k);   // both matrices of the bone: the draw emits the two (vertices blend between them)
+        P.nb++;
     }
 }
 // first frame of a model: its idle pose frames the camera (waist 0x03 to head 0x2F), the model is not drawn that frame
@@ -127,7 +128,7 @@ static bool s3d_probed = false, s3d_hide = false;
 static int s3d_ptries = 0, s3d_land_f = -1;
 static void s3d_mark_list(Ctx& c, uint32_t a, uint32_t b);
 static void s3d_objmark(Ctx& c, bool before) { if (s3d_hide && cv_owner() == 2) s3d_mark_list(c, before ? 0x00EA0001u : 0x00EA0000u, 0); }
-struct S3dCam { float v[4]; };
+struct S3dCam { float v[4] = {0, 0, 0, 0}; int feet[6] = {0}, nf = 0; float g = 0.0f, h = 19.0f; bool cam = false; uint32_t skip[8] = {0}; };   // skip: bones that stay on the floor under the model (ground marker)   // camera, and the foot bones with their floor level in the idle pose
 static std::map<int, S3dCam> s3d_known;   // camera measured on each character's idle: the next time it starts there
 // bone position in the pose: bind position through the skinning matrix (row vectors). TTT models keep their vertices in
 // normalized units, so the matrix carries a uniform scale (about the model height; 1 in converted BT3 models): the
@@ -219,44 +220,218 @@ static void s3d_set_want(const float* hd, const float* ws, float h) {
 }
 // the idle pose, read while the object is drawn clipped to one pixel (the game fills the matrices of what it draws): up to
 // 10 frames with only the map visible, then the fall starts with the final camera. Kept per character for the next time
+// foot bones: the lowest bones of the idle pose (not the root nor bones at the model's origin); their lowest point is the floor of the fall
+static void s3d_feet_of(uint32_t o, uint32_t tb, float h, S3dCam& k) {
+    uint32_t hdr = psp_l32(o + 0x14), bt = hdr ? psp_l32(hdr + 0x50) : 0, nb = hdr ? psp_l32(hdr + 8) : 0;
+    if (bt && bt < 0x08000000u) bt += hdr;
+    std::vector<std::pair<float, int>> lo;
+    float ox = cv_rf(o + 0x950), oz = cv_rf(o + 0x958);   // where the model stands (the BT3 scene places each side off the origin)
+    memset(k.skip, 0, sizeof k.skip);
+    for (uint32_t i = 0; bt && i < nb && i < 256; i++) {
+        int id = psp_l16(bt + 0xA0 * i + 0xA) & 0xFF;
+        if (!id || id == 0x11 || id == 0x1F || id == 0x2D || (id >= 0x34 && id <= 0x36)) continue;
+        float p[3];
+        if (!s3d_bone_pos(o, tb, id, p)) continue;
+        float dx = p[0] - ox, dz = p[2] - oz;
+        if (std::fabs(p[1]) < 0.03f * h && sqrtf(dx * dx + dz * dz) < 0.03f * h) { k.skip[id >> 5] |= 1u << (id & 31); continue; }
+        lo.push_back({p[1], id});
+    }
+    k.nf = 0;
+    if (lo.empty()) return;
+    std::sort(lo.begin(), lo.end(), [](const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.first > b.first; });
+    for (auto& x : lo) if (k.nf < 6 && x.first >= lo[0].first - 0.06f * h) k.feet[k.nf++] = x.second;
+    k.g = lo[0].first; k.h = h;
+    static int logs = 0;
+    if (logs++ < 24) { printf("select3d: personaje %d (%.1f, %.1f), pies:", cv.sys, ox, oz); for (int i = 0; i < k.nf; i++) printf(" 0x%02X", k.feet[i]); printf(", suelo %.2f (altura %.1f)\n", k.g, h); fflush(stdout); }
+}
 static void s3d_probe(uint32_t o, uint32_t tb) {
     float h = cv.h > 1.0f ? cv.h : 19.0f, hd[3] = {0, 0, 0}, ws[3] = {0, 0, 0}, sc[3] = {0, 0, 0};
     bool ok = s3d_bone_pos(o, tb, 0x2F, hd, sc) && s3d_bone_pos(o, tb, 0x03, ws) && s3d_valid(hd, ws, h);
     s3d_hide = true;
     if (!ok && ++s3d_ptries < 10) return;
     s3d_probed = true; s3d_hide = false;
-    if (ok) { s3d_set_want(hd, ws, h); memcpy(s3d_known[cv.sys].v, s3d_want, sizeof s3d_want); }
+    if (ok) { s3d_set_want(hd, ws, h); memcpy(s3d_known[cv.sys].v, s3d_want, sizeof s3d_want); s3d_known[cv.sys].cam = true; s3d_feet_of(o, tb, h, s3d_known[cv.sys]); }
     static int logs = 0;
     if (logs++ < 24) { printf("select3d: personaje %d, reposo %s: cabeza (%.1f, %.1f, %.1f), cintura (%.1f, %.1f, %.1f), escalas %.1f %.1f %.1f, altura %.1f, centro y %.1f, distancia %.1f, %d cuadros\n", cv.sys,
                                ok ? "medido" : "no valido", hd[0], hd[1], hd[2], ws[0], ws[1], ws[2], sc[0], sc[1], sc[2], h, s3d_want[1], s3d_want[3], s3d_ptries + 1); fflush(stdout); }
 }
+// 3x3 part of a bone matrix (rows scaled per axis) -> unit quaternion (x, y, z, w) and the row scales; the inverse is in s3d_body
+static bool s3d_dec(const float* m, float* q, float* sc) {
+    float r[9];
+    for (int row = 0; row < 3; row++) {
+        sc[row] = sqrtf(m[4 * row] * m[4 * row] + m[4 * row + 1] * m[4 * row + 1] + m[4 * row + 2] * m[4 * row + 2]);
+        if (!std::isfinite(sc[row]) || sc[row] < 1e-6f) return false;
+        for (int col = 0; col < 3; col++) r[3 * row + col] = m[4 * row + col] / sc[row];
+    }
+    float det = r[0] * (r[4] * r[8] - r[5] * r[7]) - r[1] * (r[3] * r[8] - r[5] * r[6]) + r[2] * (r[3] * r[7] - r[4] * r[6]);
+    if (det < 0) for (int col = 0; col < 3; col++) r[col] = -r[col];   // mirrored bone: the flip stays in the part before the rotation
+    float tr = r[0] + r[4] + r[8];
+    if (tr > 0) { float s = sqrtf(tr + 1.0f) * 2; q[3] = 0.25f * s; q[0] = (r[5] - r[7]) / s; q[1] = (r[6] - r[2]) / s; q[2] = (r[1] - r[3]) / s; }
+    else if (r[0] > r[4] && r[0] > r[8]) { float s = sqrtf(1.0f + r[0] - r[4] - r[8]) * 2; q[3] = (r[5] - r[7]) / s; q[0] = 0.25f * s; q[1] = (r[3] + r[1]) / s; q[2] = (r[6] + r[2]) / s; }
+    else if (r[4] > r[8]) { float s = sqrtf(1.0f + r[4] - r[0] - r[8]) * 2; q[3] = (r[6] - r[2]) / s; q[0] = (r[3] + r[1]) / s; q[1] = 0.25f * s; q[2] = (r[7] + r[5]) / s; }
+    else { float s = sqrtf(1.0f + r[8] - r[0] - r[4]) * 2; q[3] = (r[1] - r[3]) / s; q[0] = (r[6] + r[2]) / s; q[1] = (r[7] + r[5]) / s; q[2] = 0.25f * s; }
+    return std::isfinite(q[0] + q[1] + q[2] + q[3]);
+}
+static uint32_t s3d_seq = 0, s3d_seq_done = 0;   // one pose edit per drawn frame (the body draw can run more than once)
 static void s3d_predraw(uint32_t o) {
     if (cv_owner() != 2) return;
+    s3d_seq++;
     uint32_t tb = s3d_mtx(o);
     bool bad = !tb || tb >= 0x10000000u;
     if (s3d_phase == 0 && !s3d_probed) {
         if (!bad) s3d_probe(o, tb);
         else { s3d_hide = true; if (++s3d_ptries >= 10) { s3d_probed = true; s3d_hide = false; } }
+    }
+}
+// body draw of the select model (0x0880CAF4, the bone matrices of this frame are already built): the fall's feet and the blend to idle
+static void s3d_edit(uint32_t o, S3dPose& P, int phase, int sys, int frame) {
+    uint32_t tb = s3d_mtx(o);
+    if (!tb || tb >= 0x10000000u) return;
+    uint32_t hdr = psp_l32(o + 0x14), nb = hdr && hdr < 0x10000000u ? psp_l32(hdr + 8) : 0;
+    if (phase == 1) {   // falling: the feet never go under the floor, and in the last part of the fall they are taken down onto it
+        P.off = 0.0f;
+        auto kn = s3d_known.find(sys);
+        if (kn != s3d_known.end() && kn->second.nf && nb) {
+            float fy = -1e9f, fa = -1e9f, p[3];
+            for (int i = 0; i < kn->second.nf; i++) if (s3d_bone_pos(o, tb, kn->second.feet[i], p)) fy = std::max(fy, p[1]);
+            uint32_t bt0 = psp_l32(hdr + 0x50);
+            if (bt0 && bt0 < 0x08000000u) bt0 += hdr;
+            for (uint32_t i = 0; bt0 && i < nb && i < 256; i++) {   // the lowest bone of the body: nothing goes under the floor
+                int id = psp_l16(bt0 + 0xA0 * i + 0xA) & 0xFF;
+                if (!id || id == 0x11 || id == 0x1F || id == 0x2D || (id >= 0x34 && id <= 0x36) || (kn->second.skip[id >> 5] >> (id & 31) & 1)) continue;
+                if (s3d_bone_pos(o, tb, id, p)) fa = std::max(fa, p[1]);
+            }
+            if (fy > -1e8f) {
+                float g = kn->second.g, hh = std::max(1.0f, kn->second.h), w = 0.0f;
+                if (fa < fy) fa = fy;
+                if (P.lf0 != P.f0) { P.lf0 = P.f0; P.land = -1; P.fprev = 1e9f; P.down = false; }
+                float dv = P.fprev < 1e8f ? fy - P.fprev : 0.0f;   // world Y down: the feet descend while it grows
+                if (dv > 0.01f * hh) P.down = true;
+                if (P.land < 0 && (fa >= g || (P.down && dv < 0.002f * hh))) P.land = frame;   // touchdown: on the floor, or the feet stopped descending
+                P.fprev = fy;
+                if (s3d_fall_len > 8 && P.f0 >= 0) { float t = ((float)(frame - P.f0) - 0.55f * s3d_fall_len) / (0.45f * s3d_fall_len); t = std::min(1.0f, std::max(0.0f, t)); w = t * t * (3.0f - 2.0f * t); }
+                if (P.land >= 0) { float t = std::min(1.0f, (frame - P.land + 1) / 4.0f); w = std::max(w, t * t * (3.0f - 2.0f * t)); }
+                P.off = std::min(w * (g - fy), g - fa);
+                uint32_t bt2 = psp_l32(hdr + 0x50);
+                if (bt2 && bt2 < 0x08000000u) bt2 += hdr;
+                if (P.off != 0.0f && bt2) for (uint32_t b = 0; b < nb && b < 256; b++) for (uint32_t h2 = 0; h2 < 128; h2 += 64) {   // every bone id of the model (physics bones have ids above the count)
+                    uint32_t bid = psp_l16(bt2 + 0xA0 * b + 0xA) & 0xFFu, a = tb + bid * 128 + h2 + 4 * 13; if (bid < 0x77) cv_wf(a, cv_rf(a) + P.off);
+                }
+            }
+        }
         return;
     }
-    if (bad) return;
-    if (s3d_blend <= 0 || !s3d_nb) return;
-    uint32_t hdr = psp_l32(o + 0x14), nb = hdr && hdr < 0x10000000u ? psp_l32(hdr + 8) : 0;
-    if (o != s3d_snap_o || hdr != s3d_snap_md) {
+    if (P.blend <= 0 || !P.nb) return;
+    if (o != P.so || hdr != P.smd) {
         static int logs = 0;
-        if (logs++ < 20) printf("select3d: mezcla de pose descartada: el objeto cambio (0x%08X -> 0x%08X, modelo 0x%08X -> 0x%08X)\n", s3d_snap_o, o, s3d_snap_md, hdr);
-        s3d_blend = 0; return;
+        if (logs++ < 20) printf("select3d: mezcla de pose descartada: el objeto cambio (0x%08X -> 0x%08X, modelo 0x%08X -> 0x%08X)\n", P.so, o, P.smd, hdr);
+        P.blend = 0; return;
     }
-    float t = 1.0f - (float)s3d_blend / (float)(S3D_BLEND + 1);
+    float t = 1.0f - (float)P.blend / (float)(S3D_BLEND + 1);
     t = t * t * (3.0f - 2.0f * t);
-    for (int i = 0; i < s3d_nb; i++) {
-        if ((uint32_t)s3d_bone[i] >= nb) continue;
-        for (int k = 0; k < 16; k++) {
-            uint32_t a = tb + (uint32_t)s3d_bone[i] * 128 + 4 * (uint32_t)k;
-            cv_wf(a, s3d_pose[i][k] + (cv_rf(a) - s3d_pose[i][k]) * t);
+    // by the skeleton: each bone's rotation blends as a quaternion and its joint keeps its offset from the parent (blended in the parent's
+    // frame), so bones keep their length and the parts stay attached; the root's position blends in a line
+    uint32_t bt = psp_l32(hdr + 0x50);
+    if (bt && bt < 0x08000000u) bt += hdr;
+    if (!bt || nb > 256) { P.blend--; return; }
+    static float R0[256][9], R1[256][9], RB[256][9], P0[256][3], P1[256][3], PB[256][3];
+    static bool okb[256];
+    int snap_of[256], par[256], st[64], sp = 0;
+    for (int i = 0; i < 256; i++) snap_of[i] = -1;
+    for (int i = 0; i < P.nb; i++) snap_of[P.bone[i] & 255] = i;
+    auto rot = [](const float* q, float* r) {
+        float x = q[0], y = q[1], z = q[2], w = q[3];
+        r[0] = 1 - 2 * (y * y + z * z); r[1] = 2 * (x * y + z * w); r[2] = 2 * (x * z - y * w);
+        r[3] = 2 * (x * y - z * w); r[4] = 1 - 2 * (x * x + z * z); r[5] = 2 * (y * z + x * w);
+        r[6] = 2 * (x * z + y * w); r[7] = 2 * (y * z - x * w); r[8] = 1 - 2 * (x * x + y * y);
+    };
+    auto mul = [](const float* v, const float* r, float* o) { for (int c = 0; c < 3; c++) o[c] = v[0] * r[c] + v[1] * r[3 + c] + v[2] * r[6 + c]; };
+    auto mulT = [](const float* v, const float* r, float* o) { for (int c = 0; c < 3; c++) o[c] = v[0] * r[3 * c] + v[1] * r[3 * c + 1] + v[2] * r[3 * c + 2]; };
+    // a bone matrix is X * R: R the rotation, X whatever comes before it (the model box scale, a bone's own scale or shear, as in hair);
+    // R blends as a quaternion, X in a line, so both ends of the blend are exact for any matrix
+    auto nrm = [](const float* m, float* o) { for (int r = 0; r < 3; r++) { float n = sqrtf(m[4 * r] * m[4 * r] + m[4 * r + 1] * m[4 * r + 1] + m[4 * r + 2] * m[4 * r + 2]); n = n > 1e-9f ? 1.0f / n : 0.0f; for (int c = 0; c < 3; c++) o[3 * r + c] = m[4 * r + c] * n; } };
+    auto unit = [](float* q) { float n = 1.0f / sqrtf(std::max(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3], 1e-12f)); for (int k = 0; k < 4; k++) q[k] *= n; };
+    // out 4x4 rows 0..2 = lerp(M0 R0^T, M1 R1^T) Rb; returns the row-normalized result in nb9
+    auto build = [&](const float* m0, const float* r0, const float* m1, const float* r1, const float* rb, float* o12, float* nb9) {
+        for (int r = 0; r < 3; r++) {
+            float x[3];
+            for (int c = 0; c < 3; c++) {
+                float a0 = m0[4 * r] * r0[3 * c] + m0[4 * r + 1] * r0[3 * c + 1] + m0[4 * r + 2] * r0[3 * c + 2];
+                float a1 = m1[4 * r] * r1[3 * c] + m1[4 * r + 1] * r1[3 * c + 1] + m1[4 * r + 2] * r1[3 * c + 2];
+                x[c] = a0 + (a1 - a0) * t;
+            }
+            for (int c = 0; c < 3; c++) o12[4 * r + c] = x[0] * rb[c] + x[1] * rb[3 + c] + x[2] * rb[6 + c];
         }
+        nrm(o12, nb9);
+    };
+    for (uint32_t i = 0; i < nb; i++) {
+        uint32_t rec = bt + 0xA0 * i;
+        int id = psp_l16(rec + 0xA) & 0xFF;
+        par[i] = sp > 0 ? st[sp - 1] : -1;
+        if (sp < 64) st[sp] = (int)i;
+        int ind = (int)psp_l32(rec + 4) & 0xFFFF;
+        if (ind > 0) { sp -= ind; if (sp < -1) sp = i == 0 ? -1 : 0; }
+        sp++;
+        if (sp < 0) sp = 0;
+        okb[i] = false;
+        int k0 = id < 0x77 ? snap_of[id] : -1;   // by id: physics bones (hair, cloth) have ids above the bone count
+        if (k0 < 0) continue;
+        uint32_t a = tb + (uint32_t)id * 128;
+        const float* m0 = P.pose[k0];
+        float m[16], q0[4], q1[4], s0[3], s1[3], bp[3], v[3], n0[9], n1[9], o[12], nn[9];
+        for (int k = 0; k < 16; k++) m[k] = cv_rf(a + 4 * (uint32_t)k);
+        for (int k = 0; k < 3; k++) bp[k] = cv_rf(rec + 0x10 + 4 * (uint32_t)k);
+        if (!s3d_dec(m0, q0, s0) || !s3d_dec(m, q1, s1)) continue;
+        unit(q0); unit(q1);
+        rot(q0, R0[i]); rot(q1, R1[i]);
+        nrm(m0, n0); nrm(m, n1);
+        mul(bp, n0, v); for (int k = 0; k < 3; k++) P0[i][k] = v[k] + m0[12 + k];
+        mul(bp, n1, v); for (int k = 0; k < 3; k++) P1[i][k] = v[k] + m[12 + k];
+        if (q0[0] * q1[0] + q0[1] * q1[1] + q0[2] * q1[2] + q0[3] * q1[3] < 0) for (int k = 0; k < 4; k++) q1[k] = -q1[k];
+        float q[4];
+        for (int k = 0; k < 4; k++) q[k] = q0[k] + (q1[k] - q0[k]) * t;
+        unit(q);
+        rot(q, RB[i]);
+        int pr = par[i];
+        if (pr >= 0 && okb[pr]) {
+            float d0[3], d1[3], w0[3], w1[3], d[3];
+            for (int k = 0; k < 3; k++) { w0[k] = P0[i][k] - P0[pr][k]; w1[k] = P1[i][k] - P1[pr][k]; }
+            mulT(w0, R0[pr], d0); mulT(w1, R1[pr], d1);
+            for (int k = 0; k < 3; k++) d[k] = d0[k] + (d1[k] - d0[k]) * t;
+            mul(d, RB[pr], v);
+            for (int k = 0; k < 3; k++) PB[i][k] = PB[pr][k] + v[k];
+        } else for (int k = 0; k < 3; k++) PB[i][k] = P0[i][k] + (P1[i][k] - P0[i][k]) * t;
+        okb[i] = true;
+        build(m0, R0[i], m, R1[i], RB[i], o, nn);
+        mul(bp, nn, v);
+        for (int row = 0; row < 3; row++) for (int col = 0; col < 3; col++) cv_wf(a + 4 * (uint32_t)(4 * row + col), o[4 * row + col]);
+        for (int col = 0; col < 3; col++) cv_wf(a + 4 * (uint32_t)(12 + col), PB[i][col] - v[col]);
+        // second matrix of the bone (the other end of its weighted vertices): its own rotation blended, held at the same joint
+        float m2[16], p0[4], p1[4], t0[3], t1[3], ra[9], rb[9], rm[9], qa[3], qb[3];
+        for (int k = 0; k < 16; k++) m2[k] = cv_rf(a + 64 + 4 * (uint32_t)k);
+        if (!s3d_dec(m0 + 16, p0, t0) || !s3d_dec(m2, p1, t1)) continue;
+        unit(p0); unit(p1);
+        rot(p0, ra); rot(p1, rb);
+        nrm(m0 + 16, n0); nrm(m2, n1);
+        mul(bp, n0, v); for (int k = 0; k < 3; k++) qa[k] = v[k] + m0[28 + k] - P0[i][k];
+        mul(bp, n1, v); for (int k = 0; k < 3; k++) qb[k] = v[k] + m2[12 + k] - P1[i][k];
+        if (p0[0] * p1[0] + p0[1] * p1[1] + p0[2] * p1[2] + p0[3] * p1[3] < 0) for (int k = 0; k < 4; k++) p1[k] = -p1[k];
+        float pq[4];
+        for (int k = 0; k < 4; k++) pq[k] = p0[k] + (p1[k] - p0[k]) * t;
+        unit(pq);
+        rot(pq, rm);
+        build(m0 + 16, ra, m2, rb, rm, o, nn);
+        mul(bp, nn, v);
+        for (int row = 0; row < 3; row++) for (int col = 0; col < 3; col++) cv_wf(a + 64 + 4 * (uint32_t)(4 * row + col), o[4 * row + col]);
+        for (int col = 0; col < 3; col++) cv_wf(a + 64 + 4 * (uint32_t)(12 + col), PB[i][col] + qa[col] + (qb[col] - qa[col]) * t - v[col]);
     }
-    s3d_blend--;
+    P.blend--;
+}
+
+static void s3d_body(uint32_t o) {
+    if (cv_owner() != 2 || cv.cur < 0 || o != cv_objp(cv.obj[cv.cur]) || s3d_seq == s3d_seq_done) return;
+    s3d_seq_done = s3d_seq;
+    s3d_edit(o, s3d_ps, s3d_phase, cv.sys, s3d_frame);
 }
 
 static uint32_t s3d_file(const char* name) {
@@ -337,7 +512,7 @@ static void s3d_frame_of(uint32_t o) {
     float h = cv_height(o), hd[3], ws[3];
     cv.h = h;
     auto it = s3d_known.find(cv.sys);
-    if (it != s3d_known.end()) { memcpy(s3d_want, it->second.v, sizeof s3d_want); s3d_probed = true; s3d_hide = false; return; }
+    if (it != s3d_known.end() && it->second.cam) { memcpy(s3d_want, it->second.v, sizeof s3d_want); s3d_probed = true; s3d_hide = false; return; }
     if (s3d_bind_pos(o, 0x2F, hd) && s3d_bind_pos(o, 0x03, ws) && s3d_valid(hd, ws, h)) { s3d_set_want(hd, ws, h); return; }
     s3d_want[0] = 0.0f; s3d_want[1] = -0.62f * h; s3d_want[2] = 0.0f; s3d_want[3] = 0.42f * h / std::max(0.05f, s3d_cam_t0);
     if (s3d_full) { float z[3] = {0, 0, 0}; s3d_set_want(z, z, h); }
@@ -455,14 +630,161 @@ static void tn_fill(const Ctx& c) {
     if (got < roster::K_OLD / 2) { wait = 60; return; }   // the system text is not loaded yet
     psp_tn_char_names(v);
 }
+// select voice (item 79): one of the two Character Reference samples of the character chosen, when its colour selector opens
+// item 80: teleport entrance (TTT_SEL3D_ENTRY=1): the game's own vanish lines module, run in the select view. Manager 0x08A7CE68
+// (update 0x088D673C, post 0x088D6810, draw 0x088D6E8C), request 0x088D4CE0(entity slot, kind 0 vanish / 1 appear), work
+// [0x08B40854] (0 outside battle: the port's own work is put there only during its calls), texture common entry 0x266
+static int s3d_entry() { const char* e = getenv("TTT_SEL3D_ENTRY"); return e && *e ? atoi(e) : 0; }
+static uint32_t tp_w = 0;
+static uint64_t tp_t = 0;
+static bool tp_failed = false;
+static uint32_t tp_g(uint32_t a) { return a && a < 0x10000000u ? psp_l32(a) : 0; }
+static bool tp_ensure(const Ctx& c) {
+    if (tp_w || tp_failed) return tp_w != 0;
+    uint32_t pk = tp_g(0x08A7F280u) ? tp_g(tp_g(0x08A7F280u)) : 0;
+    if (!pk) { tp_failed = true; printf("tp: sin paquete comun de batalla: no hay efecto\n"); fflush(stdout); return false; }
+    uint32_t m = psp_reserve(0x60 + 0x50 + 0x4B00 + 0x48 + 64);
+    if (!m) { tp_failed = true; printf("tp: sin memoria para el efecto\n"); fflush(stdout); return false; }
+    m = (m + 15) & ~15u;
+    memset(psp_p(m), 0, 0x60 + 0x50 + 0x4B00 + 0x48);
+    uint32_t rq = m + 0x60, ln = rq + 0x50, tx = ln + 0x4B00;
+    psp_s32(m, rq); psp_s32(m + 4, ln); psp_s32(m + 0x50, tx);
+    uint32_t data = mpm_call(c, 0x0887BB40u, 0x266);
+    mpm_call(c, 0x08902C10u, tx, data);
+    tp_w = m;
+    printf("tp: efecto del juego listo: trabajo 0x%08X, textura entrada 0x266 en 0x%08X, %u texturas\n", m, data, psp_l32(tx + 0x40)); fflush(stdout);
+    return true;
+}
+// the module finds its object in the entity table 0x08B61178 (8 slots); the viewer's objects are put in slots 6 and 7 only during its calls
+struct TpAlias { uint32_t o = 0; int id = -1; };
+static TpAlias tp_al[2];
+static uint32_t tp_alive(int k) { return tp_al[k].o && cv_objp(tp_al[k].id) == tp_al[k].o ? tp_al[k].o : 0; }
+static uint32_t tp_call(const Ctx& c, uint32_t fn, uint32_t a0 = 0, uint32_t a1 = 0) {
+    uint32_t keep = psp_l32(0x08B40854u), k6 = psp_l32(0x08B61178u + 24), k7 = psp_l32(0x08B61178u + 28);
+    psp_s32(0x08B40854u, tp_w); psp_s32(0x08B61178u + 24, tp_alive(0)); psp_s32(0x08B61178u + 28, tp_alive(1));
+    uint32_t r = mpm_call(c, fn, a0, a1);
+    psp_s32(0x08B40854u, keep); psp_s32(0x08B61178u + 24, k6); psp_s32(0x08B61178u + 28, k7);
+    return r;
+}
+void psp_snd_tp(float gain);
+static void tp_sound() {
+    static float v = -1.0f;
+    if (v < 0.0f) { const char* e = getenv("TTT_SEL3D_TP_VOL"); v = e && *e ? (float)atof(e) : 0.2f; }
+    psp_snd_tp(v);
+}
+static int tp_age[4] = {0, 0, 0, 0}, tp_hid = -1, tp_show = -1;
+static uint32_t tp_hid_o = 0;
+static uint64_t tp_hid_t = 0;
+static void tp_slots(char* b, size_t n) {
+    uint32_t rq = psp_l32(tp_w);
+    int k = 0;
+    for (uint32_t i = 0; i < 4; i++) k += snprintf(b + k, n - (size_t)k, "%s[%u 0x%X %u %u]", i ? " " : "", psp_l32(rq + 0x14 * i), psp_l32(rq + 0x14 * i + 0x10), psp_l32(rq + 0x14 * i + 4), psp_l32(rq + 0x14 * i + 8));
+}
+static void tp_req(const Ctx& c, int vid, int kind, bool view = true) {
+    uint32_t o = cv_objp(vid);
+    if (!o || !tp_ensure(c)) { static int logs = 0; if (logs++ < 10) { printf("tp: peticion sin objeto (visor %d)\n", vid); fflush(stdout); } return; }
+    int k = tp_al[0].o == o ? 0 : tp_al[1].o == o ? 1 : -1;
+    if (k < 0) {
+        uint32_t rq = psp_l32(tp_w);
+        bool used[2] = {false, false};
+        for (uint32_t i = 0; i < 4; i++) { uint32_t q = psp_l32(rq + 0x14 * i); if (psp_l32(rq + 0x14 * i + 0x10) && (q == 6 || q == 7)) used[q - 6] = true; }
+        k = !used[0] ? 0 : !used[1] ? 1 : (tp_al[0].o == tp_hid_o ? 1 : 0);
+        tp_al[k].o = o; tp_al[k].id = vid;
+    }
+    int id = 6 + k;
+    uint32_t r = tp_call(c, 0x088D4CE0u, (uint32_t)id, (uint32_t)kind);
+    tp_t = psp_time_us();
+    static bool gone = false;   // one sound per change: at the vanish, or at the appear when nothing vanished
+    if (r && (kind == 0 || !gone)) tp_sound();
+    if (r) gone = kind == 0;
+    if (kind == 1) {
+        if (tp_show < 0) { const char* e = getenv("TTT_SEL3D_TP_SHOW"); tp_show = e && *e ? atoi(e) : 2; }
+        if (r && tp_show > 0 && view) { tp_hid = id; tp_hid_o = o; tp_hid_t = tp_t; s3d_hide = true; }
+    }
+    static int logs = 0;
+    if (logs++ < 40) {
+        char b[160]; tp_slots(b, sizeof b);
+        printf("tp: peticion %s, objeto %d (visor %d), personaje %d, resultado %u, ranuras %s, lineas %u, pausa 0x%08X\n", kind ? "aparecer" : "desaparecer", id, vid, cv.sys, r, b, psp_l32(tp_w + 8), psp_l32(0x08B48A20u + 0x5C60));
+        fflush(stdout);
+    }
+}
+static bool tp_ready(uint32_t o) {   // the appear of o reached the body lines (TTT_SEL3D_TP_SHOW steps), or none runs for it
+    int k = tp_al[0].o == o ? 0 : tp_al[1].o == o ? 1 : -1;
+    if (!tp_w || k < 0) return true;
+    uint32_t rq = psp_l32(tp_w);
+    for (uint32_t i = 0; i < 4; i++) if ((int)psp_l32(rq + 0x14 * i) == 6 + k && (psp_l32(rq + 0x14 * i + 0x10) & 2)) return (int)psp_l32(rq + 0x14 * i + 8) >= tp_show;
+    return true;
+}
+static void tp_tick(const Ctx& c) {
+    if (!tp_w) return;
+    uint32_t rq = psp_l32(tp_w), busy = psp_l32(tp_w + 8);
+    for (uint32_t i = 0; i < 4; i++) {
+        uint32_t f = psp_l32(rq + 0x14 * i + 0x10), id = psp_l32(rq + 0x14 * i);
+        if (f && (id < 6 || id > 7 || !tp_alive((int)id - 6) || tp_age[i] > 12)) {
+            static int logs = 0;
+            if (logs++ < 20) { printf("tp: ranura %u liberada (objeto %u, banderas 0x%X, %d pasos, entidad 0x%08X)\n", i, id, f, tp_age[i], id == 6 || id == 7 ? tp_alive((int)id - 6) : 0); fflush(stdout); }
+            psp_s32(rq + 0x14 * i + 0x10, 0); f = 0;
+        }
+        if (!f) tp_age[i] = 0;
+        busy |= f;
+    }
+    uint64_t now = psp_time_us();
+    if (tp_hid >= 0) {   // the new model stays hidden until its appear sequence reaches the body lines (TTT_SEL3D_TP_SHOW steps)
+        bool show = now - tp_hid_t > 400000 || !cv.visible || cv.cur < 0 || cv_objp(cv.obj[cv.cur]) != tp_hid_o;
+        bool found = false;
+        for (uint32_t i = 0; i < 4; i++) if ((int)psp_l32(rq + 0x14 * i) == tp_hid && (psp_l32(rq + 0x14 * i + 0x10) & 2)) { found = true; if ((int)psp_l32(rq + 0x14 * i + 8) >= tp_show) show = true; }
+        if (!found) show = true;
+        if (show) { if (cv.visible && cv.cur >= 0 && cv_objp(cv.obj[cv.cur]) == tp_hid_o) s3d_hide = false; tp_hid = -1; }
+    }
+    if (!busy) return;
+    for (int g = 0; now - tp_t >= 33333 && g < 2; g++) {
+        tp_t += 33333;
+        tp_call(c, 0x088D673Cu);
+        if (tp_g(0x08A7D7D8u)) tp_call(c, 0x088D6810u);
+        for (uint32_t i = 0; i < 4; i++) if (psp_l32(rq + 0x14 * i + 0x10)) tp_age[i]++;
+    }
+    if (now - tp_t > 100000) tp_t = now;
+}
+static void tp_draw(Ctx& c) {
+    static uint32_t was = 0;
+    uint32_t nl = tp_w ? psp_l32(tp_w + 8) : 0;
+    if (nl && !was) { static int logs = 0; if (logs++ < 40) { printf("tp: dibujo del juego: %u lineas\n", nl); fflush(stdout); } }
+    was = nl;
+    if (!nl) return;
+    uint32_t list = mpm_call(c, 0x08838054u, 0);
+    tp_call(c, 0x088D6E8Cu);
+    if (list) { mpm_call(c, 0x08838120u, list); mpm_call(c, 0x08837F54u, 0x08B4E690u, list, 0); }
+}
+
+static int sv_on() { static int v = -1, n = 0; if ((n++ & 255) == 0 || v < 0) { const char* e = getenv("TTT_SEL_VOICE"); v = e && *e ? atoi(e) : 1; } return v; }
+static int sv_sample_id(int s) {   // the list id of the Character Reference samples: a renamed original keeps its new id
+    for (auto& r : roster::defs().renames) if (r.sysid == s && r.newid >= 0 && r.newid != s) return r.newid < 161 ? r.newid : -1;
+    return s >= 0 && s < 161 ? s : -1;
+}
+static void sv_tick(const Ctx& c) {
+    if (sv_req >= 0) {
+        int s = sv_req, b = sv_sample_id(s);
+        sv_req = -1;
+        if (cr_on() && sv_on() && b >= 0 && cv_owner() != 1) {
+            std::string n = cv_sample_name(b, rand() % 2);
+            if (psp_cr_voice(n) < 0) n = cv_sample_name(b, 0);
+            if (psp_cr_voice(n) >= 0) { cr_vplay_file(n, 2); cr_vsys = s; }
+            static int logs = 0;
+            if (logs++ < 20) { printf("seleccion: voz %s del personaje %d%s\n", n.c_str(), s, psp_cr_voice(n) >= 0 ? "" : " (no esta en el mod)"); fflush(stdout); }
+        }
+    }
+    if (cr_on() && cv_owner() != 1 && (cr_vplay || cr_vkill || !cr_vname.empty())) cr_vtick(c);
+}
 static void s3d_tick(const Ctx& c) {
+    tp_tick(c);
     s3d_frame++;
     tn_fill(c);
-    if (cv_owner() == 3 || cv_owner() == 4) return;   // the game room, the map select 3D (map3d.inc); the game room's models (room3d.inc) until it closes
+    sv_tick(c);
+    if (cv_owner() == 3 || cv_owner() == 4 || cv_owner() == 5) return;   // the game room, the map select 3D (map3d.inc), the BT3 style scene (scene3d.inc)
     if (!gen_run && !s3d_enabled() && s3d_alive() && gen_env("TTT_GEN_RENDERS", 0)) { int cn = s3d_cursor(c); if (cn >= 0) s3d_n = cn; }   // without the 3D the big render still follows the colour
     if (s3d_alive() && s3d_rn >= 0 && cv_owner() != 1 && !cv_busy()) gen_check(c);
     if (gen_run && !s3d_alive()) gen_end(c, "interrumpida (select cerrada)");
-    bool live = (s3d_enabled() || gen_run) && s3d_alive() && s3d_rn >= 0 && s3d_frame - s3d_seen <= 3;
+    bool live = !sc_blocks() && (s3d_enabled() || gen_run) && s3d_alive() && s3d_rn >= 0 && s3d_frame - s3d_seen <= 3;
     if (!live) {
         if (cv_owner() == 2 && !cv_busy()) { s3d_report(", select cerrada"); cv_term(c); s3d_cache_free(c); s3d_last_obj = -1; s3d_last_n = -1;  s3d_n = -1; s3d_hide = false; printf("select3d: cerrado\n"); fflush(stdout); }
         return;
@@ -513,6 +835,7 @@ static void s3d_tick(const Ctx& c) {
         s3d_report(s3d_sw.landed < 0 ? ", cambiado antes de aterrizar" : "");
         s3d_sw.sys = s; s3d_sw.n = s3d_n; s3d_sw.f0 = s3d_frame; s3d_sw.t0 = psp_time_us();
         s3d_hit = false; s3d_req = s3d_sw.t0;
+        if (!gen_run && s3d_entry() == 1 && cv.visible && cv.cur >= 0 && s3d_phase == 2) tp_req(c, cv.obj[cv.cur], 0);
         cv_show_sys(c, s, s3d_colour, w2, -1); s3d_phase = 0; s3d_yaw = S3D_YAW;
     }
     if (s >= 0 && s == cv.sys && s3d_colour == cv.colour && cv.dmg != 2) cv.dmg = want_dmg == 1 && cv.has1 ? 1 : 0;   // level 1: same model, its textures
@@ -522,22 +845,25 @@ static void s3d_tick(const Ctx& c) {
         if (s3d_sw.sys == cv.sys) { s3d_sw.created = s3d_frame; s3d_sw.ms = (psp_time_us() - s3d_sw.t0) / 1000; s3d_sw.hit = s3d_hit; }
         if (!psp_l32(o + 0x738 + 4 * 7) && s3d_idle) { psp_s32(o + 0x738 + 4 * 7, s3d_idle); mpm_call(c, 0x089B14C8u, o, 7, 2); }
         s3d_base_sp = cv_rf(o + 0xCA0);
-        cv.framed = false; s3d_blend = 0; s3d_phase = 0; s3d_probed = false; s3d_ptries = 0; s3d_land_f = -1;
+        cv.framed = false; s3d_ps.blend = 0; s3d_phase = 0; s3d_probed = false; s3d_ptries = 0; s3d_land_f = -1;
         s3d_newobj = true;
+        tp_hid = -1;
     }
     if (o && s3d_phase == 0 && s3d_probed) {
         if (s3d_recolour) { s3d_recolour = false; s3d_phase = 2; s3d_land_f = s3d_frame; }
-        else if (s3d_fall && s3d_fmode != 2 && !gen_run) {
-            psp_s32(o + 0x738 + 4 * 6, s3d_fall); mpm_call(c, 0x089B14C8u, o, 6, 1); s3d_phase = 1;
+        else if (s3d_fall && s3d_fmode != 2 && !gen_run && s3d_entry() != 1) {
+            psp_s32(o + 0x738 + 4 * 6, s3d_fall); mpm_call(c, 0x089B14C8u, o, 6, 1); s3d_phase = 1; s3d_ps.f0 = s3d_frame; s3d_ps.off = 0.0f;
             cv_wf(o + 0xCA0, s3d_base_sp * s3d_fspeed);
-        } else { s3d_phase = 2; s3d_land_f = s3d_frame; if (s3d_sw.sys == cv.sys) { s3d_sw.landed = s3d_frame; s3d_report(", sin caida"); } }
+        } else { s3d_phase = 2; s3d_land_f = s3d_frame; if (!gen_run && s3d_entry() == 1) tp_req(c, cv.obj[cv.cur], 1); if (s3d_sw.sys == cv.sys) { s3d_sw.landed = s3d_frame; s3d_report(", sin caida"); } }
     }
     if (o && s3d_phase == 1 && psp_l32(o + 0xC94) == 0) {   // landed: idle, blended from the last pose
         s3d_phase = 2; s3d_land_f = s3d_frame;
+        if (s3d_ps.f0 >= 0 && s3d_frame - s3d_ps.f0 > 8) s3d_fall_len = s3d_frame - s3d_ps.f0;   // the same file and speed for everyone: the next falls know when the landing comes
         cv_wf(o + 0xCA0, s3d_base_sp);
-        s3d_snap(o);
+        s3d_snap(o, s3d_ps);
+        s3d_ps.off = 0.0f;
         if (psp_l32(o + 0x738 + 4 * 7)) mpm_call(c, 0x089B14C8u, o, 7, 2);
-        s3d_blend = S3D_BLEND;
+        s3d_ps.blend = S3D_BLEND;
         if (s3d_sw.sys == cv.sys) { s3d_sw.landed = s3d_frame; s3d_report(""); }
     }
     if (gen_run) gen_tick(c);
@@ -651,6 +977,7 @@ static void s3d_draw(Ctx& c) {
     cel_force_now = cap && gen_env("TTT_GEN_CEL", 0) > 0;
     cv_scene(c, o, eye, ctr);
     cel_force_now = false;
+    if (!cap) tp_draw(c);
     if (cap) { s3d_mark_list(c, 0x00EC0000u, 0); gen_state = 3; gen_tries = 0; }
     s3d_mark_list(c, 0x00E90000u, 0);
     if (gen_run) return;
