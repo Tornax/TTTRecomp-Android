@@ -194,7 +194,8 @@ static int filtro_modo() {
 static int filtro_gl() { return filtro_modo() == 0 ? GL_NEAREST : GL_LINEAR; }
 static float nitidez_var = -1.0f;
 static float sharpness() {
-    if (nitidez_var < 0.0f) { const char* e = getenv("TTT_SHARPNESS"); nitidez_var = e ? (float)atof(e) : 0.0f; }
+    static int abv = -1; if (abv < 0) { const char* e = getenv("TTT_AB"); abv = e && *e ? 1 : 0; }
+    if (nitidez_var < 0.0f || abv) { const char* e = getenv("TTT_SHARPNESS"); nitidez_var = e ? (float)atof(e) : 0.0f; }
     return nitidez_var;
 }
 

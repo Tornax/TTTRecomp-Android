@@ -921,7 +921,7 @@ static const char* GLR_VS =
 static const char* GLR_FS =
     "#version 330 core\n"
     "in vec2 vuv; in vec4 vcol; in vec2 vtoon; in vec4 vtint; in vec4 vext; in vec4 vtp; in vec4 vwat; in vec4 vn; in vec4 vl; in vec4 vpo;\n"
-    "uniform vec4 toon_px; uniform vec4 fx_lp[4]; uniform vec4 fx_lc[4];\n"
+    "uniform vec4 toon_px; uniform vec4 fx_lp[4]; uniform vec4 fx_lc[4]; uniform vec4 ki_a; uniform float ki_cut;\n"
     "uniform vec4 water_c; uniform vec4 water_w; uniform vec4 wet_k; uniform vec4 chg_k;\n"
     "float wnz(vec2 q){ vec2 i = floor(q), f = fract(q); f = f*f*(3.0 - 2.0*f); vec4 h = fract(sin(vec4(dot(i, vec2(127.1, 311.7)), dot(i + vec2(1.0, 0.0), vec2(127.1, 311.7)), dot(i + vec2(0.0, 1.0), vec2(127.1, 311.7)), dot(i + vec2(1.0, 1.0), vec2(127.1, 311.7))))*43758.5453); return mix(mix(h.x, h.y, f.x), mix(h.z, h.w, f.x), f.y); }\n"
     "uniform int toon_mode; uniform float toon_edge; uniform vec4 toon_k; uniform vec4 toon_k2; uniform vec4 toon_k3; uniform vec4 toon_k4; uniform float toon_tphl; uniform int toon_tpx; uniform vec4 toon_bolt;\n"
@@ -1031,14 +1031,20 @@ static const char* GLR_FS =
     "    if(tf_dbl == 1) col.rgb *= 2.0;\n"
     "  }\n"
     "  if(vtoon.x < -2.0 && vtoon.y > 0.5) col.rgb += col.rgb * (vec3(0.85,0.93,1.0) * toon_bolt.w + vext.rgb * 1.5);\n"
+    // ki_a: per light the most it can add (strength x brightest channel x gain; 0 = unused slot; the lights come packed first); where all
+    // of them together add less than ki_cut (half a step of 8 bits) the light cannot change the pixel and the rest is skipped (far scenery)
     "  if(vpo.w > 0.5 && toon_px.z > 0.5){\n"
-    "    vec3 fn = cross(dFdx(vpo.xyz), dFdy(vpo.xyz)); float fl = dot(fn,fn); fn = fl > 1e-20 ? fn*inversesqrt(fl) : vec3(0.0); if(dot(fn, vpo.xyz) > 0.0) fn = -fn;\n"
+    "    vec3 qx = dFdx(vpo.xyz), qy = dFdy(vpo.xyz);\n"
+    "    vec4 r2v = vec4(0.0), rrv = vec4(0.0); float kb = 0.0;\n"
+    "    for(int i=0;i<4;i++){ if(ki_a[i] <= 0.0) continue; vec3 d = fx_lp[i].xyz - vpo.xyz; r2v[i] = dot(d,d); rrv[i] = fx_lp[i].w*fx_lp[i].w; kb += ki_a[i]*rrv[i]/(rrv[i] + r2v[i] + 1e-20); }\n"
+    "    if(kb >= ki_cut){\n"
+    "    vec3 fn = cross(qx, qy); float fl = dot(fn,fn); fn = fl > 1e-20 ? fn*inversesqrt(fl) : vec3(0.0); if(dot(fn, vpo.xyz) > 0.0) fn = -fn;\n"
     "    vec3 kl = vec3(0.0);\n"
-    "    for(int i=0;i<4;i++){ if(fx_lc[i].w <= 0.0) continue; vec3 d = fx_lp[i].xyz - vpo.xyz; float r2 = dot(d,d), rr = fx_lp[i].w*fx_lp[i].w;\n"
+    "    for(int i=0;i<4;i++){ if(ki_a[i] <= 0.0) continue; vec3 d = fx_lp[i].xyz - vpo.xyz; float r2 = r2v[i], rr = rrv[i];\n"
     "      float wr = 0.35 + 0.65*max(dot(fn, d*inversesqrt(max(r2,1e-12))), 0.0); kl += fx_lc[i].rgb * (fx_lc[i].w * wr * rr/(rr + r2)); }\n"
     "    vec3 kc = col.rgb + min(kl*toon_px.w, vec3(1.0))*(0.35 + 0.65*col.rgb);\n"
     "    vec3 ov = max(kc - 0.75, 0.0); col.rgb = min(kc, vec3(0.75)) + ov/(1.0 + ov*4.0);\n"
-    "  }\n"
+    "  }}\n"
     "  if(toon_mode > 0 && vtoon.x > -2.0){\n"
     "    vec3 b = col.rgb;\n"
     "    float mx = max(max(b.r,b.g),b.b), sat = mx > 0.001 ? (mx - min(min(b.r,b.g),b.b))/mx : 0.0;\n"
@@ -1145,7 +1151,7 @@ static const char* GLR_FS =
 static const char* GLR_FS_LITE =
     "#version 330 core\n"
     "in vec2 vuv; in vec4 vcol; in vec4 vwat; in vec4 vpo;\n"
-    "uniform vec4 toon_px; uniform vec4 fx_lp[4]; uniform vec4 fx_lc[4];\n"
+    "uniform vec4 toon_px; uniform vec4 fx_lp[4]; uniform vec4 fx_lc[4]; uniform vec4 ki_a; uniform float ki_cut;\n"
     "uniform sampler2D tex0; uniform sampler2D texm[7];\n"
     "vec4 tex_m(vec2 q){ int s = int(vwat.w + 0.5); if(s <= 0) return texture(tex0, q); vec2 gx = dFdx(q), gy = dFdy(q);\n"
     "  if(s == 1) return textureGrad(texm[0], q, gx, gy); if(s == 2) return textureGrad(texm[1], q, gx, gy); if(s == 3) return textureGrad(texm[2], q, gx, gy);\n"
@@ -1162,14 +1168,20 @@ static const char* GLR_FS_LITE =
     "    else { col.rgb = mix(vcol.rgb, tc.rgb, tc.a); col.a = vcol.a; }\n"
     "    if(tf_dbl == 1) col.rgb *= 2.0; }\n"
     // ki light on the map (same as the full program): the scenery keeps this program while auras and blasts light it
+    // ki_a: per light the most it can add (strength x brightest channel x gain; 0 = unused slot; the lights come packed first); where all
+    // of them together add less than ki_cut (half a step of 8 bits) the light cannot change the pixel and the rest is skipped (far scenery)
     "  if(vpo.w > 0.5 && toon_px.z > 0.5){\n"
-    "    vec3 fn = cross(dFdx(vpo.xyz), dFdy(vpo.xyz)); float fl = dot(fn,fn); fn = fl > 1e-20 ? fn*inversesqrt(fl) : vec3(0.0); if(dot(fn, vpo.xyz) > 0.0) fn = -fn;\n"
+    "    vec3 qx = dFdx(vpo.xyz), qy = dFdy(vpo.xyz);\n"
+    "    vec4 r2v = vec4(0.0), rrv = vec4(0.0); float kb = 0.0;\n"
+    "    for(int i=0;i<4;i++){ if(ki_a[i] <= 0.0) continue; vec3 d = fx_lp[i].xyz - vpo.xyz; r2v[i] = dot(d,d); rrv[i] = fx_lp[i].w*fx_lp[i].w; kb += ki_a[i]*rrv[i]/(rrv[i] + r2v[i] + 1e-20); }\n"
+    "    if(kb >= ki_cut){\n"
+    "    vec3 fn = cross(qx, qy); float fl = dot(fn,fn); fn = fl > 1e-20 ? fn*inversesqrt(fl) : vec3(0.0); if(dot(fn, vpo.xyz) > 0.0) fn = -fn;\n"
     "    vec3 kl = vec3(0.0);\n"
-    "    for(int i=0;i<4;i++){ if(fx_lc[i].w <= 0.0) continue; vec3 d = fx_lp[i].xyz - vpo.xyz; float r2 = dot(d,d), rr = fx_lp[i].w*fx_lp[i].w;\n"
+    "    for(int i=0;i<4;i++){ if(ki_a[i] <= 0.0) continue; vec3 d = fx_lp[i].xyz - vpo.xyz; float r2 = r2v[i], rr = rrv[i];\n"
     "      float wr = 0.35 + 0.65*max(dot(fn, d*inversesqrt(max(r2,1e-12))), 0.0); kl += fx_lc[i].rgb * (fx_lc[i].w * wr * rr/(rr + r2)); }\n"
     "    vec3 kc = col.rgb + min(kl*toon_px.w, vec3(1.0))*(0.35 + 0.65*col.rgb);\n"
     "    vec3 ov = max(kc - 0.75, 0.0); col.rgb = min(kc, vec3(0.75)) + ov/(1.0 + ov*4.0);\n"
-    "  }\n"
+    "  }}\n"
     "  col.rgb = clamp(col.rgb, 0.0, 1.0);\n"
     "  if(at_on == 1){\n"
     "    int a = int(col.a*255.0+0.5) & at_msk; int rf = at_ref & at_msk; bool p;\n"
@@ -1246,7 +1258,7 @@ static T_pu1i gl_pu1i = nullptr; static T_pu1f gl_pu1f = nullptr;
 typedef void(__stdcall* T_pu4f)(GLuint, GLint, GLfloat, GLfloat, GLfloat, GLfloat);
 typedef void(__stdcall* T_pu4fv)(GLuint, GLint, GLsizei, const GLfloat*);
 static T_pu4f gl_pu4f = nullptr; static T_pu4fv gl_pu4fv = nullptr;
-static GLint gll_tpx = -1, gll_fxlp = -1, gll_fxlc = -1; static bool glr_lite_ki = false;   // the light program also draws the ki-lit scenery
+static GLint gll_tpx = -1, gll_fxlp = -1, gll_fxlc = -1, gll_kia = -1, gll_kicut = -1, glu_kia = -1, glu_kicut = -1; static bool glr_lite_ki = false;   // the light program also draws the ki-lit scenery
 static GLuint glr_lite = 0;
 static GLint gll_use, gll_mode, gll_alpha, gll_dbl, gll_aton, gll_atfn, gll_atref, gll_atmsk, gll_ston, gll_stref, gll_adouble;
 static bool glr_st_soft = false, glr_soft_on = false;   // the current state samples a fighter silhouette with the soft taps (its own GPU zone)
@@ -1614,7 +1626,7 @@ static bool glr_init() {
         gll_ston = glGetUniformLocation(glr_lite, "st_on"); gll_stref = glGetUniformLocation(glr_lite, "st_ref"); gll_adouble = glGetUniformLocation(glr_lite, "alfa_doble");
         gl_pu1i(glr_lite, glGetUniformLocation(glr_lite, "tex0"), 0);
         gl_pu4f = (T_pu4f)gl_proc("glProgramUniform4f"); gl_pu4fv = (T_pu4fv)gl_proc("glProgramUniform4fv");
-        gll_tpx = glGetUniformLocation(glr_lite, "toon_px"); gll_fxlp = glGetUniformLocation(glr_lite, "fx_lp"); gll_fxlc = glGetUniformLocation(glr_lite, "fx_lc");
+        gll_tpx = glGetUniformLocation(glr_lite, "toon_px"); gll_fxlp = glGetUniformLocation(glr_lite, "fx_lp"); gll_fxlc = glGetUniformLocation(glr_lite, "fx_lc"); gll_kia = glGetUniformLocation(glr_lite, "ki_a"); gll_kicut = glGetUniformLocation(glr_lite, "ki_cut");
         const char* e = getenv("TTT_LITE_KI");
         glr_lite_ki = gl_pu4f && gl_pu4fv && gll_tpx >= 0 && gll_fxlp >= 0 && gll_fxlc >= 0 && !(e && *e == '0');
         if (gl_pu4f) gl_pu4f(glr_lite, gll_tpx, 0.0f, 0.0f, 0.0f, 0.0f);
@@ -1709,6 +1721,7 @@ static bool glr_init() {
     glu_occon = glGetUniformLocation(glr_prog, "occ_on");
     glu_fxlp = glGetUniformLocation(glr_prog, "fx_lp");
     glu_fxlc = glGetUniformLocation(glr_prog, "fx_lc");
+    glu_kia = glGetUniformLocation(glr_prog, "ki_a"); glu_kicut = glGetUniformLocation(glr_prog, "ki_cut");
     glu_wc = glGetUniformLocation(glr_prog, "water_c");
     glu_ww = glGetUniformLocation(glr_prog, "water_w");
     glu_wetk = glGetUniformLocation(glr_prog, "wet_k");
@@ -5362,13 +5375,21 @@ static void glr_flush_queue() {
         float lp[16] = {0}, lc[16] = {0}, top = 0;
         for (int j = 0; j < 4; j++) if (map_l[j].e > top) { top = map_l[j].e; mvh = map_l[j].vh; }
         mon = top > 0 && FX_BLOOM > 0 && FX_VFXMAP > 0;
-        if (mon) for (int j = 0; j < 4; j++) {
-            const MapL& m = map_l[j];
+        int jn = 0;   // the lights in use packed first: the shaders stop at the first empty slot
+        if (mon) for (int jm = 0; jm < 4; jm++) {
+            const MapL& m = map_l[jm];
             if (m.e <= 0 || m.vh != mvh) continue;
+            int j = jn++;
             lp[j * 4] = m.p[0]; lp[j * 4 + 1] = m.p[1]; lp[j * 4 + 2] = m.p[2]; lp[j * 4 + 3] = FX_VFXR * std::fabs(m.p[2]) + 1e-3f;
             lc[j * 4] = m.c[0]; lc[j * 4 + 1] = m.c[1]; lc[j * 4 + 2] = m.c[2]; lc[j * 4 + 3] = m.e * FX_VFXMAP * FX_VFXK;
         }
         glUniform4fv(glu_fxlp, 4, lp);
+        float ka[4] = {0, 0, 0, 0};   // the most each light can add to a channel (wr <= 1, 0.35 + 0.65*c <= 1, before the gain's clamp)
+        for (int j = 0; j < 4; j++) if (lc[j * 4 + 3] > 0) ka[j] = lc[j * 4 + 3] * std::max(std::max(lc[j * 4], lc[j * 4 + 1]), lc[j * 4 + 2]) * FX_VFXGAIN;
+        static float kcut = 0.5f / 255.0f; static int kn = 0;
+        if ((kn++ & 255) == 0 || ab_live()) { const char* e = getenv("TTT_KI_CUT"); kcut = e && *e ? (float)atof(e) / 255.0f : 0.5f / 255.0f; }   // in steps of 1/255; 0 = every pixel
+        if (glu_kia >= 0) { glUniform4fv(glu_kia, 1, ka); glUniform1f(glu_kicut, kcut); }
+        if (glr_lite_ki && gll_kia >= 0) { gl_pu4f(glr_lite, gll_kia, ka[0], ka[1], ka[2], ka[3]); gl_pu1f(glr_lite, gll_kicut, kcut); }
         glUniform4fv(glu_fxlc, 4, lc);
         glUniform4f(glu_tpix, TOON_PIXEL > 0 ? 1.0f : 0.0f, TOON_FILL, mon ? 1.0f : 0.0f, FX_VFXGAIN);
         if (glr_lite_ki) { gl_pu4fv(glr_lite, gll_fxlp, 4, lp); gl_pu4fv(glr_lite, gll_fxlc, 4, lc); gl_pu4f(glr_lite, gll_tpx, TOON_PIXEL > 0 ? 1.0f : 0.0f, TOON_FILL, mon ? 1.0f : 0.0f, FX_VFXGAIN); }
@@ -5862,11 +5883,13 @@ static void glr_flush_queue() {
             size_t ib = (size_t)t.y0, ni = (size_t)t.y1;
             bool hgr = t.gr >= 0;
             static int mgl = -1; if (mgl < 0) { const char* e = getenv("TTT_MG_LITE"); mgl = e && *e ? atoi(e) : 1; }
+            bool glk = glr_lite_ki;   // the light program also does the ki light on the map (port): ki-lit groups keep it, as in glr_vtx_plain
+            if (glk && ab_live()) { const char* e = getenv("TTT_LITE_KI"); glk = !(e && *e == '0'); }
             auto gplain = [&](const Job& q) {   // a static map group: the per-vertex flags of the lite check come from its row
                 if (q.gr < 0 || q.toon || q.fig || mgl <= 0) return false;
                 const float* P = gr_pt.data() + (size_t)q.gr * GR_PT * 4;
                 float tf = P[42 * 4 + 3], pf = P[43 * 4 + 3], wet = P[44 * 4], wu = P[44 * 4 + 1];
-                return !(wet > 0.0f || pf > 0.5f || (pf > 0.2f && glr_chg_x > 0.0f) || wu > 0.5f || (tf > 0.5f && glr_bolt_w != 0.0f));
+                return !(wet > 0.0f || (pf > 0.5f && !glk) || (pf > 0.2f && glr_chg_x > 0.0f) || wu > 0.5f || (tf > 0.5f && glr_bolt_w != 0.0f));
             };
             bool gpl = hgr && gplain(t);
             while (i + 1 < queue.size() && i + 1 != cdk_at) {
