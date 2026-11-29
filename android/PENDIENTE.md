@@ -1,7 +1,31 @@
 # Pendiente (lista para retomar)
 
-Actualizado: 2026-11-29. Rama `android-port`: commit local 39cf925 + merge de upstream 00d908b (sin push). Detalle de cada tema en `PLAN_HILO_GE.md`, `NOTAS.md` y
+Actualizado: 2026-11-29 (tarde). Rama `android-port`: commits locales hasta ad8fea7 (sin push). Detalle de cada tema en `PLAN_HILO_GE.md`, `NOTAS.md` y
 `ROADMAP_ANDROID.md`. Orden sugerido de arriba abajo.
+
+## 00. Optimización de GPU tras el merge (2026-11-29 tarde, APK 16:51)
+
+Registro del teléfono con la APK 13:44 (`run_android.1344.log`): 60 fps casi siempre, 0 errores GL, luchadores nativos
+(5-8 cuerpos, ~1000 prims por cuadro); GPU 85-98 % ocupada a 607-734 MHz (~10 M ciclos por cuadro), tramos a 58-59.
+Medido con A/B por cuadro en el driver nativo (demo, ajustes del teléfono), % de ciclos de GPU en combate:
+- Bloom apagado -35 %: casi todo es la **luz del ki en el mapa** (va colgada del bloom): -25 % antes del arreglo.
+  El bloom en sí 2-5 %, atmósfera 2 %, sombras suaves 4 %, nitidez del escalado 2-3 %, Catmull-Rom frente a bilineal 3-5 %,
+  cel 3 frente a 0 2-10 % (A/B de 4 s), contorno propio del juego ~4-5 % (pasadas 1+2 ~2 %, pasada 3 ~2 %),
+  efectos 3D 6-9 %, mapa 3-5 %, luchadores 0-4 %.
+- Ojo: las pruebas de «no dibujar una categoría» que incluyen el borrado de pantalla dejan la profundidad sin borrar y la
+  escena siguiente falla la prueba de profundidad: el «2D -18 %» era eso. Medir siempre con borrados intactos.
+Hecho (commits locales, sin cambio visual):
+- [x] `a5b4113`: la comprobación de upstream para grupos del mapa residentes (`gplain`) sacaba del programa ligero todo lo
+      que lleva luz del ki; aquí el ligero ya la calcula. **-16/17 %**. Más cota por píxel (`ki_a`, `ki_cut` = medio paso
+      de 8 bits, `TTT_KI_CUT`) que salta el cálculo donde no puede cambiar el píxel: -2/4 %. Probado: `break` en los
+      bucles del shader lo empeora (sin desenrollar); con `continue` bien.
+- [x] `ad8fea7`: el juego borra la pantalla en 15 columnas de 32 px (modo 0x701); una serie de sprites de borrado que
+      cubre la tijera es un `glClear` (`TTT_CLR_STRIPS=0` lo apaga). **-2/3 %**.
+- Probado y descartado: `glInvalidateFramebuffer` de profundidad al final del cuadro (0 %); borrar el destino entero sin
+  tijera (0 en combate, -6/9 % solo en menús); dibujar 1 de las 3 capas de la pasada 3 del contorno (≤2 %).
+- [ ] Teléfono: probar la APK 16:51 (fps en combate largo con calor, luz del ki en el suelo, nada raro al empezar cuadro).
+- Siguientes candidatos: efectos 3D (6-9 %), luz del ki aún 16-20 % (10 de luz real cerca; el test por píxel ~7 %: se
+  podría saltar por dibujo con cajas en la CPU), escalado final (Catmull 9 lecturas + nitidez 4).
 
 ## 0. Merge con upstream a53eed8 (2026-11-29) y después optimización de GPU
 
