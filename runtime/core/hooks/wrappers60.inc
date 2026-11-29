@@ -1737,7 +1737,7 @@ static void psp_wrap_body(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
     if ((dir == 0x08A06BB8u || dir == 0x089FC394u || dir == 0x089FCC08u) && cs_wrap(dir, c, orig)) return;
     if (dir == 0x08A0A0A0u) { sm_cursor(c, orig); return; }
     if (dir == 0x08A05634u) { if (!mp_stage_draw(c)) orig(c); return; }
-    if (dir == 0x0881A1A0u) { s3d_a1a0_vb = psp_l32(0x08A78E14u); wt_tick(); ch_tick(c); mpm_frame(c); cr_frame(c); s3d_tick(c); m3d_tick(c); rm_tick(c); sc_tick(c); vw_tick(c); ip_trace(c); }
+    if (dir == 0x0881A1A0u) { s3d_a1a0_vb = psp_l32(0x08A78E14u); wt_tick(); ch_tick(c); tp_tick(c); mpm_frame(c); cr_frame(c); s3d_tick(c); m3d_tick(c); rm_tick(c); sc_tick(c); vw_tick(c); ip_trace(c); }
     if (dir == 0x0880BBF4u) { cv_draw3d(c); s3d_draw(c); m3d_draw(c); rm_draw(c); sc_draw(c); orig(c); return; }
     if (dir == 0x089D1B94u && c.r[31] == 0x089F228Cu && bh_tw_band(c, orig)) return;   // technique window band (BT3 HUD)
     if (dir == 0x089D1B94u && (c.r[31] == 0x089D8C14u || c.r[31] == 0x089D8CCCu) && sz_boost_inst(c, orig)) return;   // power-up title: SZ BBoost notice
@@ -1994,6 +1994,28 @@ static void psp_wrap_body(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
         float p[3] = { lf(cb + 0x40), lf(cb + 0x44), lf(cb + 0x48) };
         orig(c);
         if (c.r[2] != 1) for (int i = 0; i < 3; i++) ef(cb + 0x40 + i * 4, p[i] + (lf(cb + 0x40 + i * 4) - p[i]) * 0.5f);
+        return;
+    }
+    if (dir == 0x0893F0A8u) {                 // target velocity (+0x80 of the fighter it names) into a1: per tick, so half at 60
+        uint32_t out = c.r[5], ra = c.r[31];
+        orig(c);
+        // ambush teleports (0x0894545C: actions 49 and 96..99; 0x08945718: action 50) predict where the target flies after a
+        // count of 30 Hz frames and, below 4.63 per tick, take its back direction instead of its flight: a launched fighter
+        // flies at 6.48 per 30 Hz tick, 3.24 at 60, so at 60 they appeared behind it whenever it did not face the attacker
+        static int fix = -1; if (fix < 0) { const char* e = getenv("TTT_AMBUSH60"); fix = e ? atoi(e) : 1; }
+        if (fix && (ra == 0x089454F8u || ra == 0x089457B4u))
+            for (int i = 0; i < 3; i++) ef(out + 4 * i, lf(out + 4 * i) * 2.0f);
+        return;
+    }
+    if (dir == 0x0893F304u) {                 // the same target velocity getter, by fighter index pointer: per tick, half at 60
+        uint32_t out = c.r[5], ra = c.r[31];
+        orig(c);
+        // 0x08947E48 (only action 52's handler, 0x08968598: triangle chase rising before the dive 169 that slams the rival
+        // to the ground) aims at target position + velocity x 13 frames (4 rise + 9 dive, 30 Hz constants): at 60 it aimed
+        // at half the lead and the dive landed behind a launched rival
+        static int fix = -1; if (fix < 0) { const char* e = getenv("TTT_AMBUSH60"); fix = e ? atoi(e) : 1; }
+        if (fix && ra == 0x08947EB4u)
+            for (int i = 0; i < 3; i++) ef(out + 4 * i, lf(out + 4 * i) * 2.0f);
         return;
     }
     if (dir == 0x08944A48u) {                 // facing turn +0x54 toward the movement direction: half the turn

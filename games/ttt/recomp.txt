@@ -14,6 +14,7 @@
 0x089D839C                        # power-up prompt show (BT3 HUD message 4 replaces it)
 0x089D1788 0x089DADDC             # UI counter readers
 0x08944A48                        # facing turn
+0x0893F0A8 0x0893F304             # target velocity getters: the ambush teleports and the action 52 dive predict with them at 30 Hz units
 0x089056BC                        # round clock
 0x089B1A58                        # animation events
 0x08930378                        # aura bit

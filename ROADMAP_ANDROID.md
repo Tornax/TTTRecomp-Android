@@ -145,6 +145,17 @@ Termux y APK 14:57. Detalle en `android/PENDIENTE.md` (sección 4).
       VFPU (productos escalares y vectoriales, matrices) que van en línea en el código traducido: 20 objetos traducidos y `vfpu.o`
       tenían FMA (f_16: 1013). `#pragma clang fp contract(off)` en `cpu/vfpu_exec.h`. El PC (x86-64 sin FMA) ya redondeaba dos veces.
       Posible causa de direcciones raras (signo de un producto cerca de cero); ver el teletransporte en las notas.
+- [x] Teletransporte de emboscada (círculo tras un golpe que lanza al rival; acciones 49, 50 y 96-99) a 60 fps (2026-11-25):
+      aparecía detrás del rival y el golpe fallaba. Fallo de la capa de 60 fps del repo: el juego predice dónde estará el rival
+      con su velocidad por tick × cuadros de 30 Hz y, por debajo de 4,63 por tick, usa su espalda en lugar de su vuelo. A 60 la
+      velocidad por tick es la mitad (vuelo 3,24 en vez de 6,48), así que siempre usaba la espalda. Envoltura de `0x0893F0A8`
+      (`wrappers60.inc`): dobla la velocidad solo para `0x0894545C` y `0x08945718` (`TTT_AMBUSH60=0` lo quita). Comprobado en
+      Termux: 9 de 9 emboscadas delante del rival y con impacto. Parche: `android/upstream/ambush60_fix.patch` (sin enviar).
+      Teléfono (APK 23:38): 9 de 9 emboscadas con impacto.
+- [x] Picado tras la persecución con triángulo (acciones 52 → 169, empuja al rival al suelo) a 60 fps (2026-11-26): contra un
+      rival lanzado caía detrás de él. Misma causa: `0x08947E48` apunta a posición + velocidad × 13 cuadros de 30 Hz con la
+      velocidad por tick de `0x0893F304`. La envoltura de `0x0893F304` la dobla solo para esa llamada. Termux: 4 de 4 conectan
+      (antes ninguno). En el mismo parche `ambush60_fix.patch`.
 
 - [x] El acelerómetro del teléfono no cuenta como mando (`SDL_HINT_ACCELEROMETER_AS_JOYSTICK=0`; el mapeo supuesto exige
       ≥4 botones): con la APK 03:14 inclinar el teléfono movía el stick y el modo de entrada saltaba entre mando y táctil.

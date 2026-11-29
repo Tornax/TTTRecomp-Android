@@ -1,12 +1,17 @@
 # Pendiente (lista para retomar)
 
-Actualizado: 2026-11-23. Rama `android-port`: commit local 39cf925 + merge de upstream 00d908b (sin push). Detalle de cada tema en `PLAN_HILO_GE.md`, `NOTAS.md` y
+Actualizado: 2026-11-25. Rama `android-port`: commit local 39cf925 + merge de upstream 00d908b (sin push). Detalle de cada tema en `PLAN_HILO_GE.md`, `NOTAS.md` y
 `ROADMAP_ANDROID.md`. Orden sugerido de arriba abajo.
 
 ## 1. Seguir probando en el teléfono (APK 14:57, 2026-11-23: merge con upstream)
 
 APK 14:57 = la 13:21 + upstream 732dd81 (selección BT3, fase de mapa BT3, personajes con clave, creador de mods...).
-- [ ] Partida normal y un combate: que nada se haya roto con el merge.
+- [x] Partida normal y combates: nada roto con el merge (confirmado por el usuario, 2026-11-24). Registro guardado en
+      `run_android.1457.log`: ~28 min, 12 combates en 10 mapas (aldea Namek incluida), mediana 60 fps, p10 58,3. Bajón a
+      45-49 fps unos 35 s (perf 267-271, ruinas de la ciudad) = calor: GPU fijada a 389-443 MHz, 98 % ocupada, 59-60 °C;
+      se recupera sola a 60. Picos de ~390 ms = carga de cada combate (uno por mapa, como antes). Luz del ki en el mapa:
+      30 líneas, ninguna fuente fuera de 2·N+20 (máx. 211 unidades). Avisos `stencil sin reflejo en alfa` = los mismos 30
+      que en registros anteriores. Al final: segundo plano → «el sistema cierra la app» → «volviendo» (preguntar qué se hizo).
 - [ ] Opcional: `TTT_SEL_STYLE=1` en `graphics.cfg` y Entrenamiento → Free Training (selección estilo BT3).
 
 
@@ -84,8 +89,30 @@ El usuario prefiere terminarla del todo, pensando en un posible modo de 120 fps.
 
 ## 5. Otros pendientes del roadmap (sin prisa)
 
-- [ ] Teletransporte con triángulo tras un golpe fuerte que salía en mala dirección: se arregló la FMA de la VFPU. Falta que
-      el usuario lo repita (y, si sigue, compararlo con PPSSPP).
+- [ ] Teletransporte: **arreglada la emboscada (círculo) a 60 fps** (2026-11-25, APK 23:38). Registro del teléfono de la APK 23:27
+      (`run_android.2327.log`): de 5 emboscadas (acciones 96/97), 2 dejaban al luchador detrás del rival (cos −1) y el rival se
+      alejaba. Causa en `0x0894545C` (acciones 49 y 96-99; gemela `0x08945718`, acción 50): predice con la velocidad del rival
+      (`0x0893F0A8`) × cuadros de 30 Hz y, si es < 4,63 por tick, usa la dirección de su espalda. A 60 fps la velocidad por tick es
+      la mitad (3,24 frente a 6,48 a 30 fps, medido), así que siempre usaba la espalda: bien si el rival miraba al atacante, mal si
+      no. Arreglo: envoltura nueva de `0x0893F0A8` en `recomp.txt` + `wrappers60.inc` (dobla la velocidad solo para esas dos
+      llamadas; `TTT_AMBUSH60=0` lo quita). Termux: 9/9 emboscadas delante del rival y el rival rebota al llegar (impacto).
+      Parche `android/upstream/ambush60_fix.patch` (contra origin/main 052ead0; sin enviar). `f_13.cpp` se editó a mano igual que
+      lo haría el generador: al regenerar sale igual.
+      **Teléfono, APK 23:38** (`run_android.2338.log`): 9 emboscadas (96/98), todas delante del rival y con impacto: arreglada.
+      **Picado tras el triángulo arreglado a 60 fps** (2026-11-26, APK 09:31): contra un rival lanzado (acción 227), la
+      persecución 45 → 52 (subida) → 169 (picado que lo empuja al suelo, 204/205) caía por detrás y no conectaba. Causa: el
+      manejador de la 52 (`0x08968598`) apunta con `0x08947E48` = posición del rival + velocidad × 13 cuadros (4 de subida +
+      9 de picado, constantes de 30 Hz) y la velocidad sale de `0x0893F304` (gemela de `0x0893F0A8`), por tick: a 60 la mitad
+      de adelanto. Arreglo: envoltura de `0x0893F304` que la dobla solo para la llamada de `0x08947E48` (ra `0x08947EB4`;
+      `TTT_AMBUSH60=0` lo quita también). Termux: antes 0 de 3, después 4 de 4 picados conectan. Va en el mismo
+      `android/upstream/ambush60_fix.patch`. `f_13.cpp` editado a mano como el generador (`f_0893F304_orig` + envoltura).
+      Detalle: a 60 la subida de la 52 dura 4 ticks (32,35 por tick), o sea la mitad de tiempo que a 30; no impide el golpe.
+      Otras llamadas de `0x0893F304` (`0x08941A0C`, `0x089462DC`, `0x0894723C`, `0x0896D530`) sin tocar: no multiplican por
+      cuadros fijos (producto escalar, módulo, un cuadro). `tp_diag.inc`: ahora también 52/169 con `TTT_TP_LOG=2`, y
+      `TTT_TP_EVERY=1` registra cada tick (por defecto cada 3).
+      Herramienta nueva en `tp_diag.inc`: `TTT_TP_LOG=2` registra cada escritura del juego que mueve o gira a un luchador en
+      45/96-99 con su pc, función y últimas llamadas (gancho en `psp_st_slow` y `psp_fn_count_slow`). Quitar `tp_diag.inc`, su
+      llamada, el include y los ganchos (`step_census.inc`, `traces.inc`) al cerrar el tema.
 - [ ] Nombre del rival sobre su barra pequeña: arreglado, falta verlo en el teléfono (con upstream llega su propio arreglo).
 - [ ] Volver de segundo plano con el juego vivo (registro `ciclo:`): en el último registro el sistema cerró la app.
 - [ ] Mando Bluetooth genérico del usuario (`gamecontrollerdb.txt`, `input: mapeo supuesto`).

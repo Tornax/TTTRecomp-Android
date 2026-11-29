@@ -196,7 +196,12 @@ void psp_fn_ring_report() {
     }
 }
 
+// temporary teleport diagnosis (tp_diag.inc, TTT_TP_LOG=2): last guest calls of the battle thread
+static bool tp_calls = false;
+static int tp_call_th = -1;
+static uint32_t tp_cdir[64], tp_cra[64], tp_cn = 0;
 void psp_fn_count_slow(uint32_t dir, uint32_t ra) {
+    if (tp_calls && psp_thread_current() == tp_call_th) { tp_cdir[tp_cn & 63] = dir; tp_cra[tp_cn & 63] = ra; tp_cn++; }
     if (psp_windows_on > 0) win_fn(dir);
     if (psp_stall_on) {
         psp_stall_fn.store(dir, std::memory_order_relaxed); psp_stall_ra.store(ra, std::memory_order_relaxed);
