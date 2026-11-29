@@ -66,6 +66,7 @@ inline uint64_t perf_swap_par = 0, perf_swap_par_n = 0;   // window swaps done w
 inline uint64_t perf_frames_base = 0;
 inline double perf_t0 = 0;
 inline int perf_period = 0;
+inline void (*perf_frame_hook)() = nullptr;   // benchmark: once per presented frame, zones and this frame's subs up to date
 inline uint64_t perf_every = 0;
 
 // peak detection: the 6 slowest frames of each window are kept with
@@ -112,6 +113,8 @@ struct PerfSub { const char* name; uint64_t cyc, n; };
 inline PerfSub perf_sub[64];
 inline int perf_sub_n = 0, perf_pico_lines = 0, perf_pico_big = 0;
 inline double perf_pico_ms = -1;
+inline int perf_pico_win = 0, perf_pico_tot = 0;
+inline float perf_fms[64];
 inline int perf_sub_id(const char* name) {
     for (int i = 0; i < perf_sub_n; i++) if (perf_sub[i].name == name || !strcmp(perf_sub[i].name, name)) return i;
     if (perf_sub_n >= 64) return 63;
@@ -237,6 +240,7 @@ inline void perf_report(const char* label) {
 
 inline void perf_reset() {
     perf_peaks_n = 0;
+    perf_pico_win = 0;
     perf_t_frame = 0;
     for (int i = 0; i < PZ_N; i++) perf_z_prev[i] = 0;
     perf_cmd_prev = perf_prim_prev = perf_tex_prev = perf_hle_prev = 0;
@@ -251,6 +255,7 @@ inline void perf_reset() {
 
 inline void perf_note_peak() {
     perf_mark(perf_zone);
+    if (perf_frame_hook) perf_frame_hook();
     double now_t = perf_seconds();
     if (perf_t_frame > 0) {
         PerfPeak p;
@@ -261,9 +266,15 @@ inline void perf_note_peak() {
         p.prim = perf_count[PC_PRIM] - perf_prim_prev;
         p.tex = perf_count[PC_TEXSUB] - perf_tex_prev;
         p.hle = perf_count[PC_HLE] - perf_hle_prev;
+        perf_fms[p.frame & 63] = (float)p.ms;
         if (perf_pico_ms < 0) { const char* e = getenv("TTT_PICO_MS"); perf_pico_ms = e && *e ? atof(e) : 24.0; }
-        if (perf_pico_ms > 0 && p.ms >= perf_pico_ms && (perf_pico_lines < 30 || (p.ms >= 100.0 && perf_pico_big < 40))) {   // freezes of 100 ms or more always reach the log
-            if (perf_pico_lines < 30) perf_pico_lines++; else perf_pico_big++;
+        bool pk = false;   // 30 first lines, then 6 per window of TTT_PERF_N frames (300 at most), freezes of 100 ms or more always
+        if (perf_pico_ms > 0 && p.ms >= perf_pico_ms) {
+            if (perf_pico_lines < 30) { perf_pico_lines++; pk = true; }
+            else if (perf_pico_win < 6 && perf_pico_tot < 300) { perf_pico_win++; perf_pico_tot++; pk = true; }
+            else if (p.ms >= 100.0 && perf_pico_big < 40) { perf_pico_big++; pk = true; }
+        }
+        if (pk) {
             uint64_t tot = 0; for (int k = 0; k < PZ_N; k++) tot += p.z[k];
             double mpc = tot ? p.ms / (double)tot : 0;
             static const char* NZ[PZ_N] = {"generado", "resolucion", "hle", "ge", "raster", "texturas", "presenta", "planif", "espera", "intercambio", "espera GE"};
@@ -310,6 +321,7 @@ inline void perf_frame() {
 
 #else
 inline void (*perf_block_hook)(const char*) = nullptr;
+inline void (*perf_frame_hook)() = nullptr;
 
 struct PerfZone { explicit PerfZone(int) {} };
 #define PERF_SUB(name) ((void)0)

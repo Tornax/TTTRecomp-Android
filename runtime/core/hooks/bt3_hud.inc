@@ -36,6 +36,14 @@ template <class P> static void bh_drop(P pick) {
     for (auto it = bh_tex.begin(); it != bh_tex.end();) if (pick(it->first)) { psp_free(it->second.a); it = bh_tex.erase(it); } else ++it;
     if (!bh_tex.count("gauge_06")) bh_loaded = false;
 }
+static void bh_menu_free() {   // a menu ran short of pool memory: the battle HUD goes back whole, the next battle start loads it again
+    if (bh_tex.empty() && !bh_sz_kit) return;
+    uint32_t u0 = psp_alloc_used();
+    bh_drop([](const std::string&) { return true; });
+    sz_release();
+    bh_sz_kit = false;
+    printf("hud bt3: memoria del HUD devuelta para el menu (%u KB, en uso %u KB)\n", (u0 - psp_alloc_used()) / 1024, psp_alloc_used() / 1024);
+}
 static bool bh_late = false;   // set after the warm-up: anything built later costs a combat frame
 static void bh_late_log(const char* what, const char* name, std::chrono::steady_clock::time_point t0) {
     static int logs = 0;

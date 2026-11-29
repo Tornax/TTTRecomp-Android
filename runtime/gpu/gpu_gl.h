@@ -13,6 +13,12 @@
 
 // port-side copy of the GL state the passes save and restore (a glGet stalls the driver thread)
 struct GlShadow { uint32_t en = 0; bool vpk = false; GLint vp[4] = {0, 0, 0, 0}; GLboolean cm[4] = {1, 1, 1, 1}; GLboolean dm = 1; GLuint sm = 0xFFFFFFFFu, prog = 0, vao = 0; GLenum at = 0x84C0, df = 0x0201; };
+static uint64_t gx_n[4]; static GLuint gx_fb_last = 0xFFFFFFFFu;   // target changes, repeated binds, clears, program changes
+static void gq_seg(int tag);   // detail mode: GPU timestamps around each target change, clear, barrier and copy (tag 8 = the draws before it)
+static inline void gx_bfb(GLenum t, GLuint f) { if (f != gx_fb_last) { gx_n[0]++; gx_fb_last = f; gq_seg(8); glBindFramebuffer(t, f); gq_seg(9); return; } gx_n[1]++; glBindFramebuffer(t, f); }
+static inline void gx_clr(GLbitfield m) { gx_n[2]++; gq_seg(8); glClear(m); gq_seg(10); }
+static inline void gx_blit(GLint a, GLint b, GLint c, GLint d, GLint e, GLint f, GLint g, GLint h, GLbitfield m, GLenum fl) { gq_seg(8); glBlitFramebuffer(a, b, c, d, e, f, g, h, m, fl); gq_seg(12); }
+static inline void gx_copy(GLenum t, GLint l, GLint a, GLint b, GLint x, GLint y, GLsizei w, GLsizei h) { gq_seg(8); glCopyTexSubImage2D(t, l, a, b, x, y, w, h); gq_seg(12); }
 static thread_local GlShadow gls;
 static inline int gls_bit(GLenum c) { return c == GL_SCISSOR_TEST ? 1 : c == GL_DEPTH_TEST ? 2 : c == GL_BLEND ? 4 : c == GL_STENCIL_TEST ? 8 : c == GL_CULL_FACE ? 16 : 0; }
 static inline void gls_enable(GLenum c) { gls.en |= gls_bit(c); glEnable(c); }
@@ -21,10 +27,12 @@ static inline void gls_viewport(GLint x, GLint y, GLsizei w, GLsizei h) { gls.vp
 static inline void gls_cmask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) { gls.cm[0] = r; gls.cm[1] = g; gls.cm[2] = b; gls.cm[3] = a; glColorMask(r, g, b, a); }
 static inline void gls_dmask(GLboolean m) { gls.dm = m; glDepthMask(m); }
 static inline void gls_smask(GLuint m) { gls.sm = m; glStencilMask(m); }
-static inline void gls_prog(GLuint p) { gls.prog = p; glUseProgram(p); }
+static inline void gls_prog(GLuint p) { if (p != gls.prog) gx_n[3]++; gls.prog = p; glUseProgram(p); }
 static inline void gls_vao(GLuint v) { gls.vao = v; glBindVertexArray(v); }
 static inline void gls_unit(GLenum u) { gls.at = u; glActiveTexture(u); }
 static inline void gls_dfunc(GLenum f) { gls.df = f; glDepthFunc(f); }
+#define glBindFramebuffer(t, f) gx_bfb(t, f)
+#define glClear(m) gx_clr(m)
 #define glEnable(c) gls_enable(c)
 #define glDisable(c) gls_disable(c)
 #define glViewport(x, y, w, h) gls_viewport(x, y, w, h)
@@ -200,18 +208,21 @@ static bool glr_dtex_on() { if (glr_dtex_var < 0) { const char* e = getenv("TTT_
 static inline bool ddirect(const DestGL* d) { return d->dtex && d->cfbo && !d->mfbo; }   // the passes read the target depth directly
 static long dd_n[2];   // depth blits skipped, done
 // GPU time per zone (GL_TIME_ELAPSED, read 3 frames later; optional functions): TTT_GPU_PROF=0 turns it off
-enum { GQ_DRAW, GQ_FX, GQ_CDK, GQ_OL, GQ_COPY, GQ_RES, GQ_FXAA, GQ_SM, GQ_VIEW, GQ_FIG, GQ_MAP, GQ_FX3, GQ_2D, GQ_SHD, GQ_ATM, GQ_OUT, GQ_N };
-static const char* GQ_NOM[GQ_N] = {"dibujos", "efectos de pantalla", "oscuridad de carga", "borde", "copias", "resolucion msaa", "fxaa", "suave", "vistas", "luchadores", "mapa", "efectos 3D", "2D", "sombras suaves", "atmosfera y carga", "fuera de zonas"};
+enum { GQ_DRAW, GQ_FX, GQ_CDK, GQ_OL, GQ_COPY, GQ_RES, GQ_FXAA, GQ_SM, GQ_VIEW, GQ_FIG, GQ_MAP, GQ_FX3, GQ_2D, GQ_SHD, GQ_ATM, GQ_FIGR, GQ_FIGRC, GQ_FIGP, GQ_SMALL, GQ_OUT, GQ_N };
+static const char* GQ_NOM[GQ_N] = {"dibujos", "efectos de pantalla", "oscuridad de carga", "borde", "copias", "resolucion msaa", "fxaa", "suave", "vistas", "luchadores cel", "mapa", "efectos 3D", "2D", "sombras suaves", "atmosfera y carga", "luchadores residentes", "luchadores residentes cel", "luchadores", "destinos pequenos", "fuera de zonas"};
 static int gq_cat = GQ_DRAW, gq_next = GQ_DRAW;   // category of the draws being batched (set per job in the flush loop)
 typedef void(__stdcall* T_gqGen)(GLsizei, GLuint*);
 typedef void(__stdcall* T_gqBegin)(GLenum, GLuint);
 typedef void(__stdcall* T_gqEnd)(GLenum);
 typedef void(__stdcall* T_gqGetiv)(GLuint, GLenum, GLint*);
 typedef void(__stdcall* T_gqGet64)(GLuint, GLenum, unsigned long long*);
+typedef void(__stdcall* T_gqCounter)(GLuint, GLenum);
+static T_gqCounter gq_cnt = nullptr; static GLuint gq_sp[16][128]; static int gq_spn[16]; static double bm_sp_ms = 0; static long bm_sp_n = 0; static GLuint gq_ts[16]; static bool gq_ts_on[16]; static unsigned long long gq_ts_last = 0; static double bm_ts_ms = 0, bm_ts_worst = 0; static long bm_ts_n = 0;
 static T_gqGen gq_gen = nullptr; static T_gqBegin gq_beg = nullptr; static T_gqEnd gq_endf = nullptr; static T_gqGetiv gq_getiv = nullptr; static T_gqGet64 gq_get64 = nullptr;
 static int gq_ok = -1, gq_slot = 0, gq_active = -1;
 static int gq_every = -1; static bool gq_samp = true; static long gq_rf = 0, gq_rf0 = 0;   // GPU timing in 1 frame of TTT_GPU_PROF_N (4): queries and areas cost CPU in the driver
-static GLuint gq_ids[16][768]; static uint8_t gq_z[16][768]; static int gq_n[16]; static uint8_t gq_ab[16];
+static GLuint gq_ids[16][768]; static uint8_t gq_z[16][768]; static int16_t gq_zb[16][768]; static int gq_n[16]; static uint8_t gq_ab[16];
+static uint64_t gq_sf[16]; static double gq_spx[16][GQ_N]; static int gq_sdn[16][GQ_N]; static long long gq_scp[16][2]; static int gq_pk_n = 0;   // per frame slot: frame number, fragments and draws per zone, copies
 static double gq_ms[GQ_N], gq_max = 0; static long gq_frames = 0, gq_lost = 0; static long long gq_cp0 = 0, gq_px0 = 0;
 static std::thread::id gq_tid; static bool gq_tid_set = false;   // queries belong to one GL context: the one that presents (gq_frame)
 // TTT_GPU_PROF=2: each zone between two glFinish, timed on the CPU clock (tilers such as Adreno run a pass only when it is
@@ -220,18 +231,19 @@ static bool gq_fin = false;
 static bool gq_ready() {
     if (!gq_tid_set || std::this_thread::get_id() != gq_tid) return false;
     if (gq_ok < 0) {
-        const char* e = getenv("TTT_GPU_PROF");
+        const char* e = getenv("TTT_GPU_PROF"); const char* bm = getenv("TTT_BENCHMARK");
         gq_ok = 0;
-        if (e && *e == '0') return false;
         if (e && *e == '2') { gq_fin = true; gq_ok = 1; printf("gpu: medicion por zonas con glFinish\n"); return true; }
-        if (gl_is_es() && !(e && *e == '1')) return false;   // GLES (Adreno): timer queries come back wrong and the per-zone flushes cost frames; only with TTT_GPU_PROF=1
+        if (e && *e ? *e == '0' : !(bm && *bm == '2')) return false;   // only in the detail benchmark or with TTT_GPU_PROF=1: each zone flush makes the driver wait (GLES/Adreno: timer queries come back wrong)
         gq_gen = (T_gqGen)gl_proc("glGenQueries"); gq_beg = (T_gqBegin)gl_proc("glBeginQuery"); gq_endf = (T_gqEnd)gl_proc("glEndQuery");
-        gq_getiv = (T_gqGetiv)gl_proc("glGetQueryObjectiv"); gq_get64 = (T_gqGet64)gl_proc("glGetQueryObjectui64v");
-        if (!gq_getiv) gq_getiv = (T_gqGetiv)gl_proc("glGetQueryObjectuiv");   // GLES 3 (GL_EXT_disjoint_timer_query): the 64-bit read has the EXT name
+        gq_getiv = (T_gqGetiv)gl_proc("glGetQueryObjectiv"); gq_get64 = (T_gqGet64)gl_proc("glGetQueryObjectui64v"); gq_cnt = (T_gqCounter)gl_proc("glQueryCounter");
+        if (!gq_getiv) gq_getiv = (T_gqGetiv)gl_proc("glGetQueryObjectuiv");   // GLES 3 (GL_EXT_disjoint_timer_query): the 64-bit read and the counter have EXT names
         if (!gq_get64) gq_get64 = (T_gqGet64)gl_proc("glGetQueryObjectui64vEXT");
+        if (!gq_cnt) gq_cnt = (T_gqCounter)gl_proc("glQueryCounterEXT");
         if (gq_gen && gq_beg && gq_endf && gq_getiv && gq_get64) {
             while (glGetError()) {}
             for (int k = 0; k < 16; k++) gq_gen(768, gq_ids[k]);
+            if (gq_cnt) { gq_gen(16, gq_ts); for (int k = 0; k < 16; k++) gq_gen(128, gq_sp[k]); }
             gq_beg(0x88BF, gq_ids[0][0]); gq_endf(0x88BF);
             GLenum er = glGetError();
             gq_ok = er ? 0 : 1;
@@ -272,8 +284,17 @@ static int nq_mode() {
     }
     return m;
 }
+static bool gq_flush() { static int v = -1; if (v < 0) { const char* e = getenv("TTT_GPU_PROF_FLUSH"); v = !(e && *e == '0'); } return v > 0; }
+struct GqSpan {   // GPU timeline of one GL flush (draws, uploads, clears, binds), sampled frames only
+    int sl = -1;
+    GqSpan() { if (!gq_samp || !gq_ready() || !gq_cnt) return; int s = gq_slot; if (gq_spn[s] >= 126) return; gq_cnt(gq_sp[s][gq_spn[s]++], 0x8E28); sl = s; }
+    ~GqSpan() { if (sl >= 0 && sl == gq_slot) gq_cnt(gq_sp[sl][gq_spn[sl]++], 0x8E28); else if (sl >= 0 && gq_spn[sl] > 0) gq_spn[sl]--; }
+};
+static GLuint gq_sg[16][2048]; static uint8_t gq_sgt[16][2048]; static int gq_sgn[16]; static double gq_sgms[64]; static long gq_sgc[64], gq_sglost = 0; static long gq_sgf = 0;   // GPU segments inside each flush
+static void gq_seg(int tag) { if (!gq_samp || !gq_ready() || !gq_cnt) return; int s = gq_slot; if (gq_sgn[s] >= 2046) { gq_sglost++; return; } if (!gq_sg[s][0]) gq_gen(2048, gq_sg[s]); gq_cnt(gq_sg[s][gq_sgn[s]], 0x8E28); gq_sgt[s][gq_sgn[s]++] = (uint8_t)tag; }
+struct GqSegFl { GqSegFl() { gq_seg(0); } ~GqSegFl() { gq_seg(5); } };
 struct GqZone {
-    bool own = false; int fz = 0; uint64_t ft = 0;
+    bool own = false; int fz = 0; uint64_t ft = 0; int zn = 0;
     explicit GqZone(int z) {
         if (gq_active >= 0 || !gq_samp || !gq_ready()) return;
         if (gq_fin) {
@@ -281,17 +302,18 @@ struct GqZone {
             fz = z; gq_active = 0; own = true; return;
         }
         int s = gq_slot; if (gq_n[s] >= 768) return;
-        gq_z[s][gq_n[s]] = (uint8_t)z; gq_beg(0x88BF, gq_ids[s][gq_n[s]]); gq_active = gq_n[s]++; own = true;
+        gq_seg(16 + z); gq_z[s][gq_n[s]] = (uint8_t)z; gq_zb[s][gq_n[s]] = -1; gq_beg(0x88BF, gq_ids[s][gq_n[s]]); gq_active = gq_n[s]++; own = true; zn = z;
     }
     ~GqZone() {
         if (!own) return;
         if (gq_fin) { glFinish(); gq_ms[fz] += (perf_clock() - ft) / 1e6; gq_active = -1; return; }
-        gq_endf(0x88BF); gq_active = -1; glFlush();
+        gq_endf(0x88BF); gq_seg(40 + zn); gq_active = -1; if (gq_flush()) glFlush();
     }   // flushed at once: a later flush would add the emulation time in between to the zone
 };
 // glTextureBarrier: a full-screen pass that reads only its own pixel samples the target directly, no copy (TTT_TBAR=0 = always copy)
 typedef void(__stdcall* T_tbar)();
 static T_tbar gl_tbar_fn = nullptr; static int gl_tbar_ok = -1, gl_tbar_n = 0;
+static inline void gx_tbar() { gq_seg(8); gl_tbar_fn(); gq_seg(11); }
 static bool gl_tbar() {
     if (gl_tbar_ok < 0) {
         gl_tbar_ok = 0;
@@ -356,7 +378,7 @@ static void glr_resolve(DestGL* d, const int* box = nullptr) {
     glDisable(GL_SCISSOR_TEST);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, d->mfbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, d->fbo);
-    if (!box) glBlitFramebuffer(0, 0, d->w, d->mh, 0, 0, d->w, d->mh, GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST);
+    if (!box) gx_blit(0, 0, d->w, d->mh, 0, 0, d->w, d->mh, GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST);
     glBindFramebuffer(GL_FRAMEBUFFER, d->fbo);
     if (box) glViewport(box[0], box[1], box[2] - box[0], box[3] - box[1]);   // the fullscreen triangle covers only the box; texelFetch uses window coordinates
     else glViewport(0, 0, d->w, d->mh);
@@ -630,12 +652,13 @@ static void box_half(const std::vector<uint32_t>& s, int w, int h, std::vector<u
             o[(size_t)y * W + x] = r;
         }
 }
+static bool tex_pool_on(); static GLuint tex_pool_take(int w, int h); static void tex_pool_put(GLuint n, int w, int h);
 // GL side: all the levels of a chain into texture t (the decode side gave it its name)
 static void glr_upload_chain_gl(const Chain& c, GLuint t) {
     PERF(PZ_TEX);
     PERF_N(PC_TEXSUB, 1);
     glBindTexture(GL_TEXTURE_2D, t);
-    int up = glr_up_of(c.aw[0], c.ah[0]), px0 = c.aw[0] * c.ah[0];
+    int up = c.dyn ? 0 : glr_up_of(c.aw[0], c.ah[0]), px0 = c.aw[0] * c.ah[0];
     static std::vector<uint32_t> s1, s2;
     if (up == 2) { xbrz_scale(c.px[0], c.aw[0], c.ah[0], 4, s2); box_half(s2, c.aw[0] * 4, c.ah[0] * 4, s1); }
     else if (up == 1) xbrz_scale(c.px[0], c.aw[0], c.ah[0], 2, s1);
@@ -651,14 +674,41 @@ static void glr_upload_chain_gl(const Chain& c, GLuint t) {
 }
 // decode side: names the texture and hands the upload over (with the split, on a copy: the cache entry may change first)
 static GLuint glr_upload_chain(const Chain& c, GLuint reuse, int* aw, int* ah) {
-    GLuint t = reuse ? reuse : gl_name_take();
+    GLuint t = reuse;
+    if (t && tf_mode() && (c.glw != c.aw[0] || c.glh != c.ah[0])) { glr_tex_free(t, c.glw, c.glh); t = 0; }   // a new size on a texture the GPU may still read stalls the driver: another name instead
+    if (!t && tex_pool_on()) t = tex_pool_take(c.aw[0], c.ah[0]);
+    if (!t) t = gl_name_take();
     *aw = c.aw[0]; *ah = c.ah[0];
     if (!gl_split_on()) glr_upload_chain_gl(c, t);
     else { std::shared_ptr<Chain> cp = std::make_shared<Chain>(c); gl_post([cp, t] { glr_upload_chain_gl(*cp, t); }); }
     return t;
 }
 
-static void glr_tex_free(unsigned t) { GLuint g = t; if (g) gl_post([g] { glDeleteTextures(1, &g); }); }
+// freed texture names wait in a pool by size before reuse or deletion: deleting or re-sizing a name the GPU may still read
+// made the driver wait 0.5-1 ms per texture (TTT_TEX_POOL=0: old behaviour). Decode side (names only; deletes are handed to
+// the GL side in order); 4 frames, not 3: with the GL thread a flush runs up to a frame after the decode side packed it
+struct TexFree { GLuint n; int w, h; uint64_t fr; };
+static std::vector<TexFree> tex_pool;
+static bool tex_pool_on() { static int v = -1; if (v < 0) { const char* e = getenv("TTT_TEX_POOL"); v = e && *e ? atoi(e) : 1; } return v > 0; }
+static GLuint tex_pool_take(int w, int h) {
+    for (size_t i = 0; i < tex_pool.size(); i++)
+        if (tex_pool[i].w == w && tex_pool[i].h == h && sc_frame - tex_pool[i].fr >= 4) { GLuint n = tex_pool[i].n; tex_pool[i] = tex_pool.back(); tex_pool.pop_back(); return n; }
+    return 0;
+}
+static void tex_pool_put(GLuint n, int w, int h) {
+    if (!n) return;
+    tex_pool.push_back({n, w, h, sc_frame});
+    if (tex_pool.size() < 384) return;
+    std::vector<GLuint> del;
+    size_t k = 0;
+    for (size_t i = 0; i < tex_pool.size(); i++) {
+        bool old = sc_frame - tex_pool[i].fr >= 4;
+        if ((old && del.size() < 128) || tex_pool.size() - del.size() > 1024) del.push_back(tex_pool[i].n); else tex_pool[k++] = tex_pool[i];
+    }
+    tex_pool.resize(k);
+    if (!del.empty()) gl_post([del = std::move(del)] { glDeleteTextures((GLsizei)del.size(), del.data()); });
+}
+static void glr_tex_free(unsigned t, int w, int h) { GLuint g = t; if (!g) return; if (tex_pool_on()) tex_pool_put(g, w, h); else gl_post([g] { glDeleteTextures(1, &g); }); }
 
 // first use of a texture: the original level goes up at once, mipmaps and the filtered copies are made on a worker
 // and swapped in by the GL thread at the next flush (same texture name, so queued states keep working)
@@ -691,6 +741,8 @@ static void glr_upload_async(Chain& c, int slot) {
     PERF(PZ_TEX);
     PERF_N(PC_TEXSUB, 1);
     GLuint t = c.gl;
+    if (t && tf_mode() && (c.glw != c.aw[0] || c.glh != c.ah[0])) { glr_tex_free(t, c.glw, c.glh); t = 0; }   // a new size on a texture the GPU may still read stalls the driver: another name instead
+    if (!t && tex_pool_on()) t = tex_pool_take(c.aw[0], c.ah[0]);
     if (!t) t = gl_name_take();
     c.gl = t;
     {
@@ -701,7 +753,7 @@ static void glr_upload_async(Chain& c, int slot) {
     }
     PERF_N(PC_TEXPX, (uint64_t)c.aw[0] * c.ah[0]);
     c.glw = c.aw[0]; c.glh = c.ah[0];
-    int up = glr_up_of(c.aw[0], c.ah[0]), mm = glr_mips();
+    int up = c.dyn ? 0 : glr_up_of(c.aw[0], c.ah[0]), mm = c.dyn ? 0 : glr_mips();
     c.bytes = (size_t)c.aw[0] * c.ah[0] * 4 * (mm ? 4 : 3) / 3 + (size_t)c.aw[0] * c.ah[0] * 4 * (up == 2 ? 20 : up == 1 ? 4 : 0);
     if (!up && !mm) return;
     static bool started = false;
@@ -718,6 +770,7 @@ static void glr_upload_async(Chain& c, int slot) {
 // to the GL side in order before the flush that may use them
 static void glr_tex_apply() {
     if (!tj_pending.load(std::memory_order_relaxed)) return;
+    PERF_SUB("vaciado: texturas aplicadas");
     std::vector<TexJob*> v;
     { std::lock_guard<std::mutex> g(tj_mx); v.swap(tj_out); }
     uint64_t budget = 6u << 20, done_px = 0;
@@ -821,7 +874,7 @@ static GLuint glr_copy_fb(DestGL* d) {
     }
     int cw = d->w, ch = d->h, ke = scale_int();
     if (glr_copy_part() && d->w >= 480 * ke) { cw = std::min(cw, 480 * ke); ch = std::min(ch, 272 * ke); }   // the displayed part: rows below 272 are never shown
-    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, cw, ch);
+    gx_copy(GL_TEXTURE_2D, 0, 0, 0, 0, 0, cw, ch);
     if (d->mfbo) glBindFramebuffer(GL_READ_FRAMEBUFFER, glr_current ? dfbo(glr_current) : d->mfbo);
     glr_copies++;
     glr_copy_px += (long long)cw * ch;
@@ -842,7 +895,7 @@ static void glr_copy_box(DestGL* d, float x0, float y0, float x1, float y1) {
     }
     glActiveTexture((GL_TEXTURE0 + 7));
     glBindTexture(GL_TEXTURE_2D, glr_copy);
-    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, ix0, iy0, ix0, iy0, ix1 - ix0, iy1 - iy0);
+    gx_copy(GL_TEXTURE_2D, 0, ix0, iy0, ix0, iy0, ix1 - ix0, iy1 - iy0);
     glActiveTexture(GL_TEXTURE0);
     if (d->mfbo) glBindFramebuffer(GL_READ_FRAMEBUFFER, glr_current ? dfbo(glr_current) : d->mfbo);
     glr_copies++;
@@ -872,7 +925,10 @@ static const char* GLR_FS =
     "uniform vec4 water_c; uniform vec4 water_w; uniform vec4 wet_k; uniform vec4 chg_k;\n"
     "float wnz(vec2 q){ vec2 i = floor(q), f = fract(q); f = f*f*(3.0 - 2.0*f); vec4 h = fract(sin(vec4(dot(i, vec2(127.1, 311.7)), dot(i + vec2(1.0, 0.0), vec2(127.1, 311.7)), dot(i + vec2(0.0, 1.0), vec2(127.1, 311.7)), dot(i + vec2(1.0, 1.0), vec2(127.1, 311.7))))*43758.5453); return mix(mix(h.x, h.y, f.x), mix(h.z, h.w, f.x), f.y); }\n"
     "uniform int toon_mode; uniform float toon_edge; uniform vec4 toon_k; uniform vec4 toon_k2; uniform vec4 toon_k3; uniform vec4 toon_k4; uniform float toon_tphl; uniform int toon_tpx; uniform vec4 toon_bolt;\n"
-    "uniform sampler2D tex0;\n"
+    "uniform sampler2D tex0; uniform sampler2D texm[7];\n"
+    "vec4 tex_m(vec2 q){ int s = int(vwat.w + 0.5); if(s <= 0) return texture(tex0, q); vec2 gx = dFdx(q), gy = dFdy(q);\n"
+    "  if(s == 1) return textureGrad(texm[0], q, gx, gy); if(s == 2) return textureGrad(texm[1], q, gx, gy); if(s == 3) return textureGrad(texm[2], q, gx, gy);\n"
+    "  if(s == 4) return textureGrad(texm[3], q, gx, gy); if(s == 5) return textureGrad(texm[4], q, gx, gy); if(s == 6) return textureGrad(texm[5], q, gx, gy); return textureGrad(texm[6], q, gx, gy); }\n"
     "uniform sampler2D pal0;\n"
     "uniform sampler2D ramp0;\n"
     "uniform sampler2D metal0; uniform vec4 metal_nf[16];\n"
@@ -967,7 +1023,7 @@ static const char* GLR_FS =
     "        tc = mix(texelFetch(pal0, ivec2(0,0), 0), texelFetch(pal0, ivec2(clut_masc & 255, 0), 0), s/13.0); }\n"
     "      else tc = clut_at(ivec2(q), tam);\n"
     "    } else if(soft_r > 0.0){ vec2 ts = vec2(textureSize(tex0,0)); tc = texture(tex0, vuv); for(int i=0;i<12;i++) tc += texture(tex0, vuv + SOFT[i]*soft_r/ts); tc /= 13.0; }\n"
-    "    else tc = texture(tex0, vuv);\n"
+    "    else tc = tex_m(vuv);\n"
     "    if(tf_modo == 0) { col.rgb = vcol.rgb*tc.rgb; col.a = (tf_alfa==1)? vcol.a*tc.a : vcol.a; }\n"
     "    else if(tf_modo == 3) { col.rgb = tc.rgb; col.a = (tf_alfa==1)? tc.a : vcol.a; }\n"
     "    else if(tf_modo == 4) { col.rgb = vcol.rgb+tc.rgb; col.a = (tf_alfa==1)? vcol.a*tc.a : vcol.a; }\n"
@@ -1088,14 +1144,18 @@ static const char* GLR_FS =
 // light program for plain draws (texture * colour, alpha test, stencil alpha): no toon, ki light, water, CLUT target, ABSDIFF or pixel mask
 static const char* GLR_FS_LITE =
     "#version 330 core\n"
-    "in vec2 vuv; in vec4 vcol; in vec4 vpo;\n"
+    "in vec2 vuv; in vec4 vcol; in vec4 vwat; in vec4 vpo;\n"
     "uniform vec4 toon_px; uniform vec4 fx_lp[4]; uniform vec4 fx_lc[4];\n"
-    "uniform sampler2D tex0; uniform int usar_tex; uniform int tf_modo, tf_alfa, tf_dbl; uniform int at_on, at_fn, at_ref, at_msk; uniform int st_on; uniform float st_ref; uniform int alfa_doble;\n"
+    "uniform sampler2D tex0; uniform sampler2D texm[7];\n"
+    "vec4 tex_m(vec2 q){ int s = int(vwat.w + 0.5); if(s <= 0) return texture(tex0, q); vec2 gx = dFdx(q), gy = dFdy(q);\n"
+    "  if(s == 1) return textureGrad(texm[0], q, gx, gy); if(s == 2) return textureGrad(texm[1], q, gx, gy); if(s == 3) return textureGrad(texm[2], q, gx, gy);\n"
+    "  if(s == 4) return textureGrad(texm[3], q, gx, gy); if(s == 5) return textureGrad(texm[4], q, gx, gy); if(s == 6) return textureGrad(texm[5], q, gx, gy); return textureGrad(texm[6], q, gx, gy); }\n"
+    "uniform int usar_tex; uniform int tf_modo, tf_alfa, tf_dbl; uniform int at_on, at_fn, at_ref, at_msk; uniform int st_on; uniform float st_ref; uniform int alfa_doble;\n"
     "layout(location=0, index=0) out vec4 salida;\n"
     "layout(location=0, index=1) out vec4 salida_mezcla;\n"
     "void main(){\n"
     "  vec4 col = vcol;\n"
-    "  if(usar_tex != 0){ vec4 tc = texture(tex0, vuv);\n"
+    "  if(usar_tex != 0){ vec4 tc = tex_m(vuv);\n"
     "    if(tf_modo == 0) { col.rgb = vcol.rgb*tc.rgb; col.a = (tf_alfa==1)? vcol.a*tc.a : vcol.a; }\n"
     "    else if(tf_modo == 3) { col.rgb = tc.rgb; col.a = (tf_alfa==1)? tc.a : vcol.a; }\n"
     "    else if(tf_modo == 4) { col.rgb = vcol.rgb+tc.rgb; col.a = (tf_alfa==1)? vcol.a*tc.a : vcol.a; }\n"
@@ -1196,15 +1256,23 @@ static long glr_lite_n = 0, glr_draw_n = 0, glr_clr_n = 0; static double glr_a0_
 static int glr_clr_var = -1, glr_a0_var = -1;
 static bool glr_clr_on() { if (glr_clr_var < 0) { const char* e = getenv("TTT_GL_CLEAR"); glr_clr_var = e && *e ? atoi(e) : 1; } return glr_clr_var > 0; }   // clear-mode sprites covering the scissor become glClear
 static bool glr_a0_on() { if (glr_a0_var < 0) { const char* e = getenv("TTT_SKIP_A0"); glr_a0_var = e && *e ? atoi(e) : 1; } return glr_a0_var > 0; }   // alpha-blended 2D draws with alpha 0 everywhere are not drawn
-static double gq_px[16]; static long gq_dn[16];   // fragments (Mpx, before depth/alpha test) and draws per zone
+static double gq_px[GQ_N]; static long gq_dn[GQ_N];   // fragments (Mpx, before depth/alpha test) and draws per zone
 static uint32_t glr_st_tdir = 0; static int glr_st_tw = 0, glr_st_th = 0, glr_st_bl = 0;
-struct BigDraw { uint32_t dir; int w, h, bl; double px; long n; };
+// 2D with several textures per draw (TTT_GL_MULTITEX): slot 0 = unit 0, slots 1..7 = units 24..30, slot per vertex in wpad
+static float glr_mt_slot = 0.0f; static int glr_mt_n = 0, glr_mt_max = -1; static GLuint glr_mt_tex[8]; static uint32_t glr_mt_key[8]; static uint64_t glr_mt_st[3];
+static int glr_mt_on() { static int v = -1; if (v < 0) { const char* e = getenv("TTT_GL_MULTITEX"); v = e && *e ? atoi(e) : 1; } return v; }
+struct BigDraw { uint32_t dir; int w, h, bl; double px; long n; double ms; long nl; };
 static BigDraw gq_big[64]; static int gq_big_n = 0;
 static int glr_lite_var = -1;
 static bool glr_lite_on() {
     if (glr_lite_var < 0) { const char* e = getenv("TTT_GPU_LITE"); glr_lite_var = e && *e ? atoi(e) : 1; }
     return glr_lite_var > 0 && glr_lite != 0;
 }
+static bool glr_lite_keep = false;   // inside the job loop the light program stays bound between draws: glr_state writes by program
+static inline void glm_1i(GLint loc, int v) { if (gl_pu1i && glr_lite) gl_pu1i(glr_prog, loc, v); else glUniform1i(loc, v); }
+static inline void glm_1f(GLint loc, float v) { if (gl_pu1f && glr_lite) gl_pu1f(glr_prog, loc, v); else glUniform1f(loc, v); }
+static inline void glm_4f(GLint loc, float x, float y, float z, float w) { if (gl_pu4f && glr_lite) gl_pu4f(glr_prog, loc, x, y, z, w); else glUniform4f(loc, x, y, z, w); }
+static inline void glr_use_draw(bool lite) { GLuint p = lite ? glr_lite : glr_prog; if (gls.prog != p) glUseProgram(p); }
 static inline void gll_1i(GLint loc, int v) { if (glr_lite && loc >= 0) gl_pu1i(glr_lite, loc, v); }
 static inline void gll_1f(GLint loc, float v) { if (glr_lite && loc >= 0) gl_pu1f(glr_lite, loc, v); }
 
@@ -1221,10 +1289,12 @@ static void gq_area(int cat, const VtxGL* v, const uint32_t* idx, size_t n) {
         double x0 = cx(t[0]), y0 = cy(t[0]), x1 = cx(t[1]), y1 = cy(t[1]), x2 = cx(t[2]), y2 = cy(t[2]);
         a += std::fabs((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)) * 0.5;
     }
-    gq_px[cat] += a; gq_dn[cat]++;
+    gq_px[cat] += a; gq_dn[cat]++; gq_spx[gq_slot][cat] += a; gq_sdn[gq_slot][cat]++;
     if (cat != GQ_2D) return;
-    for (int i = 0; i < gq_big_n; i++) if (gq_big[i].dir == glr_st_tdir && gq_big[i].w == glr_st_tw && gq_big[i].h == glr_st_th && gq_big[i].bl == glr_st_bl) { gq_big[i].px += a; gq_big[i].n++; return; }
-    if (gq_big_n < 64) gq_big[gq_big_n++] = {glr_st_tdir, glr_st_tw, glr_st_th, glr_st_bl, a, 1};
+    int bi = -1; bool lt = glr_lite && gls.prog == glr_lite;
+    for (int i = 0; i < gq_big_n; i++) if (gq_big[i].dir == glr_st_tdir && gq_big[i].w == glr_st_tw && gq_big[i].h == glr_st_th && gq_big[i].bl == glr_st_bl) { gq_big[i].px += a; gq_big[i].n++; gq_big[i].nl += lt; bi = i; break; }
+    if (bi < 0 && gq_big_n < 64) { bi = gq_big_n; gq_big[gq_big_n++] = {glr_st_tdir, glr_st_tw, glr_st_th, glr_st_bl, a, 1, 0.0, (long)lt}; }
+    if (bi >= 0 && gq_active >= 0) gq_zb[gq_slot][gq_active] = (int16_t)bi;
 }
 static bool glr_vtx_plain(const VtxGL* v, size_t n, bool ki = true) {
     bool lk = ki && glr_lite_ki;
@@ -1291,6 +1361,28 @@ static void gv_tn_fit() {
     gv_tn = n; gv_tn_cap = need;
 }
 struct GvX { uint32_t key, fn; };   // cel: vertex identity hash and the model normal (BT3), per gv vertex
+// GPU resident skinned draws (TTT_GPU_RES): decoded vertices stay on the GPU; at the flush one transform feedback pass writes their
+// VtxGL after the CPU vertices; their indices are local until then (gr_jobs)
+static const int GR_PT = 52, GR_CT = 36, GR_MT = 7;
+struct GrUp { uint32_t slot, n, off; };
+static std::vector<float> gr_pt, gr_ct, gr_mstage;
+static std::vector<float> gr_bt;   // native groups: bone matrices of the bodies in this flush (3 texels each), after the constants
+static uint32_t gr_gen = 1;
+static std::vector<float> gr_ft;   // cel prims: lowest bone box corner along up (view x, y, z, d)
+static float gr_tu[24];   // cel constants of the flush for the shader
+static std::vector<GrUp> gr_up;
+static std::vector<int> gr_jobs;
+static std::vector<VtxGL> gr_ref;
+static std::vector<float> gr_smp;   // per prim samples: view position and vertex weight (water)
+static std::vector<uint32_t> gr_so, gr_sn;
+static uint32_t gr_nv = 0, gr_np = 0, gr_nc = 0, gr_mcap = 0, gr_pcap = 0;
+static uint64_t gr_cgen = 0;
+static bool gr_reset = false, gr_cnow = false, gr_refok = false;
+static int gr_ok = -1;
+static uint32_t gr_cn = 0; static uint64_t gr_cnext = 0;
+static void gr_clear_draws();
+static uint32_t gr_mtop = 0;   // decode side: next free mesh slot of the resident buffer
+static uint64_t gr_st[12];   // prims, vertices, new draws, decoded vertices, content changes, dynamic refusals, resets, hashed bytes, checks, prim cycles, flush cycles, full prims
 static std::vector<GvX, GvAlloc<GvX>> gv_x;
 // phase 2 (android/PLAN_HILO_GE.md): one flush handed from the decode side to the GL side. psp_gpu_flush_by swaps the
 // batch into a packet (the decode side gets back empty vectors that kept their capacity) and the GL side runs it; from
@@ -1317,6 +1409,9 @@ struct FlushPkt {
     std::vector<VtxGL, GvAlloc<VtxGL>> gv_vtx; std::vector<uint32_t> gv_idx; std::vector<GvAg> gv_agv; std::vector<GvX, GvAlloc<GvX>> gv_x;
     float* gv_tn = nullptr; size_t gv_tn_cap = 0;   // per triangle, parallel to gv_idx (written by the vertex workers)
     int dest_n = 0;                                  // targets registered when it was packed (glr_dest_sync)
+    // GPU resident draws of this flush: filled by gr_try* on the decode side, run by gr_run on the GL side (gr_tu stays GL-side)
+    std::vector<float> gr_pt, gr_ct, gr_mstage, gr_bt, gr_ft, gr_smp; std::vector<GrUp> gr_up; std::vector<int> gr_jobs; std::vector<VtxGL> gr_ref;
+    std::vector<uint32_t> gr_so, gr_sn; uint32_t gr_nv = 0, gr_np = 0, gr_nc = 0; bool gr_refok = false;
 };
 static FlushPkt fq;   // the flush the GL side is running
 static std::mutex pk_mx; static std::vector<FlushPkt*> pk_free;
@@ -1329,6 +1424,14 @@ static FlushPkt* pk_pack() {   // decode side
     p->gv_vtx.swap(gv_vtx); p->gv_idx.swap(gv_idx); p->gv_agv.swap(gv_agv); p->gv_x.swap(gv_x);
     std::swap(p->gv_tn, gv_tn); std::swap(p->gv_tn_cap, gv_tn_cap);
     p->dest_n = glr_dest_n;
+    p->gr_pt.swap(gr_pt); p->gr_ct.swap(gr_ct); p->gr_mstage.swap(gr_mstage); p->gr_bt.swap(gr_bt); p->gr_ft.swap(gr_ft); p->gr_smp.swap(gr_smp);
+    p->gr_up.swap(gr_up); p->gr_jobs.swap(gr_jobs); p->gr_ref.swap(gr_ref); p->gr_so.swap(gr_so); p->gr_sn.swap(gr_sn);
+    p->gr_nv = gr_nv; p->gr_np = gr_np; p->gr_nc = gr_nc; p->gr_refok = gr_refok;
+    {   // the decode-side end of the resident batch (upstream gr_end): the vectors it got back were cleared by the GL side
+        gr_nv = gr_np = gr_nc = 0; gr_cgen = 0; gr_refok = false; gr_gen++;
+        gr_pt.clear(); gr_ct.clear(); gr_mstage.clear(); gr_bt.clear(); gr_ft.clear(); gr_smp.clear(); gr_up.clear(); gr_jobs.clear(); gr_ref.clear(); gr_so.clear(); gr_sn.clear();
+        if (gr_reset) { gr_reset = false; gr_mtop = 0; gr_st[6]++; gr_clear_draws(); }   // slots reused from the next flush on: GL runs the uploads after this packet's draws
+    }
     pk_snap(p);
     return p;
 }
@@ -1340,6 +1443,23 @@ static FlushPkt* pk_pack() {   // decode side
 #define gv_x fq.gv_x
 #define gv_tn fq.gv_tn
 #define gv_tn_cap fq.gv_tn_cap
+#define gr_pt fq.gr_pt
+#define gr_ct fq.gr_ct
+#define gr_mstage fq.gr_mstage
+#define gr_bt fq.gr_bt
+#define gr_ft fq.gr_ft
+#define gr_smp fq.gr_smp
+#define gr_up fq.gr_up
+#define gr_jobs fq.gr_jobs
+#define gr_ref fq.gr_ref
+#define gr_so fq.gr_so
+#define gr_sn fq.gr_sn
+#define gr_nv fq.gr_nv
+#define gr_np fq.gr_np
+#define gr_nc fq.gr_nc
+#define gr_refok fq.gr_refok
+// GL side: one resident row's flags as the Job loop sets them
+static void gr_job_k(int pi, float tf, float pf, float wet) { float* P = gr_pt.data() + (size_t)pi * GR_PT * 4; P[42 * 4 + 3] = tf; P[43 * 4 + 3] = pf; P[44 * 4] = wet; }
 static GLuint gv_vao = 0, gv_vbo = 0, gv_ibo = 0;
 // Debug option, off by default: TTT_GLGUARD=1 with the split: every GL entry point of the X list checks its thread and reports calls made from the decode
 // (GE) thread, which has no context there; once per function and call site
@@ -1540,6 +1660,16 @@ static bool glr_init() {
     glActiveTexture(GL_TEXTURE0);
     glUseProgram(glr_prog);
     glu_tex0 = glGetUniformLocation(glr_prog, "tex0");
+    {
+        GLint mu = 0; glGetIntegerv(0x8872, &mu);   // GL_MAX_TEXTURE_IMAGE_UNITS
+        glr_mt_max = mu >= 31 ? 7 : 0;
+        for (int k = 0; k < 7 && glr_mt_max; k++) {
+            char nm[16]; snprintf(nm, sizeof nm, "texm[%d]", k);
+            glUniform1i(glGetUniformLocation(glr_prog, nm), 24 + k);
+            if (glr_lite) gl_pu1i(glr_lite, glGetUniformLocation(glr_lite, nm), 24 + k);
+        }
+        printf("gl: 2D con varias texturas %s (%d unidades de textura)\n", !glr_mt_on() ? "apagado" : glr_mt_max ? "activo, 7 ranuras extra" : "no disponible", (int)mu);
+    }
     glu_pal0 = glGetUniformLocation(glr_prog, "pal0");
     glu_ramp0 = glGetUniformLocation(glr_prog, "ramp0");
     glu_use = glGetUniformLocation(glr_prog, "usar_tex");
@@ -1643,7 +1773,7 @@ static void glr_copy_rect(DestGL* d, int x, int y, int w, int h) {
     if (x + w > d->w) w = d->w - x;
     if (y + h > d->h) h = d->h - y;
     if (w <= 0 || h <= 0) return;
-    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, x, y, x, y, w, h);
+    gx_copy(GL_TEXTURE_2D, 0, x, y, x, y, w, h);
     glr_copies++;
     glr_copy_px += (long long)w * h;
 }
@@ -1654,27 +1784,58 @@ static bool glr_mask_partial(uint32_t m) {
 }
 
 static bool kk_rec = false; static GLuint kk_fbo = 0; static DestGL* kk_d = nullptr;   // bars behind: their draws again on the layer target
+static uint64_t glr_db_acc[4];   // copy, upload, draw, vertices (for the slow flush log)
 static void glr_draw_batch() {
     if (glr_vtx.empty()) return;
     const bool cpe = cp_on();
     uint64_t c0 = cpe ? perf_clock() : 0;
+    uint64_t q0 = perf_clock();
     glr_pend_copy(glr_vtx.data(), nullptr, glr_vtx.size());
+    uint64_t q1 = perf_clock(); glr_db_acc[0] += q1 - q0; glr_db_acc[3] += glr_vtx.size();
     GqZone gqz_(glr_st_soft ? (int)GQ_SHD : gq_cat);
     bool lite = glr_st_lite && glr_lite_on() && glr_vtx_plain(glr_vtx.data(), glr_vtx.size());
     bool litec = !lite && glr_st_litec && glr_litec_on() && glr_vtx_plain(glr_vtx.data(), glr_vtx.size(), false);
-    glr_draw_n++; if (lite) { glr_lite_n++; glUseProgram(glr_lite); } else if (litec) { glr_litec_n++; glr_litec_use(); }
+    glr_draw_n++; if (lite) glr_lite_n++; else if (litec) glr_litec_n++;
+    if (litec) glr_litec_use(); else if (glr_lite_keep) glr_use_draw(lite); else if (lite) glUseProgram(glr_lite);
     gq_area(glr_st_soft ? (int)GQ_SHD : gq_cat, glr_vtx.data(), nullptr, glr_vtx.size());
     uint64_t c1 = cpe ? perf_clock() : 0;
     glBindBuffer(GL_ARRAY_BUFFER, glr_vbo);
+    uint64_t q2 = perf_clock();
     glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(glr_vtx.size() * sizeof(VtxGL)), glr_vtx.data(), GL_STREAM_DRAW);
     uint64_t c2 = cpe ? perf_clock() : 0;
+    uint64_t q3 = perf_clock(); glr_db_acc[1] += q3 - q2;
     glDrawArrays(GL_TRIANGLES, 0, (GLsizei)glr_vtx.size());
     occ_touch();
     if (kk_rec && glr_current == kk_d) { glBindFramebuffer(GL_FRAMEBUFFER, kk_fbo); glDrawArrays(GL_TRIANGLES, 0, (GLsizei)glr_vtx.size()); glBindFramebuffer(GL_FRAMEBUFFER, dfbo(glr_current)); }
+    glr_db_acc[2] += perf_clock() - q3;
     if (cpe) { uint64_t c3 = perf_clock(); cp_db[0]++; cp_db[1] += glr_vtx.size(); cp_db[2] += c1 - c0; cp_db[3] += c2 - c1; cp_db[4] += c3 - c2; }
-    if (lite || litec) glUseProgram(glr_prog);
+    if (litec || (lite && !glr_lite_keep)) glUseProgram(glr_prog);
     glr_vtx.clear();
     if (glr_current && glr_current->mfbo) glr_current->dirty = true;
+}
+
+static inline void glr_lod_bias(float b) {   // GLES has no texture LOD bias parameter (GL_INVALID_ENUM): skipped there
+#ifndef _WIN32
+    if (gl_is_es()) return;
+#endif
+    glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, b);
+}
+static void glr_tex_par(const TexState& e, int use, bool soft) {   // sampling parameters of the bound texture
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (e.wrap & 1) ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (e.wrap & 0x100) ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+    int mm = glr_mips();
+    bool mips = mm != 0 && use == 1 && e.chain != nullptr && e.ch_nn > 1 && (mm == 2 ? true : e.mip);   // ch_*: the chain as packed (the decode side may reuse the entry)
+    GLint mag = e.bilinear || (soft && use == 1) ? GL_LINEAR : GL_NEAREST;
+    GLint min = mips ? (e.bilinear ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR) : mag;
+    bool upc = use == 1 && e.chain && !e.ch_dyn && glr_up_of(e.ch_aw, e.ch_ah);
+    if (!mips && upc) min = e.bilinear ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_NEAREST;   // filtered copies: never sample the big level when minified
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag);
+    if (upc && !mips) { glr_aniso(); glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, std::min(glr_aniso_max, 16.0f)); glr_lod_bias(TF_BIAS); }   // sharp at grazing angles
+    else {
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, mips ? glr_aniso() : 1.0f);
+        glr_lod_bias(mips ? glr_bias() : 0.0f);
+    }
 }
 
 static DestGL* cap_main = nullptr;   // the screen of the capture under way (gpu.cpp cap_*)
@@ -1790,6 +1951,14 @@ static void glr_state(const TexState& e) {
         }
         glClear(bits);
     }
+    if (m3_zclr && e.ztest && !e.cleared && d->w >= 480 * scale_int()) {   // 3D panel (select scene, map select): depth of the panel rect to the far end of its first depth test
+        int ke = scale_int(), f = e.zfun & 7;
+        m3_zclr = false;
+        glEnable(GL_SCISSOR_TEST); glScissor(m3_r[0] * ke, m3_r[1] * ke, (m3_r[2] - m3_r[0]) * ke, (m3_r[3] - m3_r[1]) * ke);
+        glDepthMask(GL_TRUE); glClearDepth(f == 6 || f == 7 ? 0.0 : 1.0); glClear(GL_DEPTH_BUFFER_BIT);
+        static int logs = 0;
+        if (logs++ < 2) printf("gpu: profundidad del panel 3D limpiada (prueba %d)\n", f);
+    }
     glViewport(0, 0, d->w, d->h);
     glEnable(GL_SCISSOR_TEST);
     int sx0 = e.sx0 < 0 ? 0 : e.sx0, sy0 = e.sy0 < 0 ? 0 : e.sy0;
@@ -1820,15 +1989,15 @@ static void glr_state(const TexState& e) {
     if (pm && e.blend && !pm_bl) { pm = false; glr_warning("mascara de bits junto a mezcla ABSDIFF", (int)e.mrgb); }
     if (pm_bl && glr_new(0xB1E40000u ^ (e.bmode & 0x7FF) ^ (e.mrgb << 11)))
         printf("gl: mascara de bits 0x%06X con mezcla en el shader (fuente %d destino %d ecuacion %d)\n", e.mrgb, e.bmode & 15, (e.bmode >> 4) & 15, (e.bmode >> 8) & 7);
-    glUniform1i(glu_blon, pm_bl ? 1 : 0);
+    glm_1i(glu_blon, pm_bl ? 1 : 0);
     if (pm_bl) {
-        auto fx = [](uint32_t c, GLint u) { glUniform4f(u, (c & 0xFF) / 255.0f, ((c >> 8) & 0xFF) / 255.0f, ((c >> 16) & 0xFF) / 255.0f, 1.0f); };
-        glUniform1i(glu_bla, e.bmode & 15); glUniform1i(glu_blb, (e.bmode >> 4) & 15); glUniform1i(glu_bleq, (e.bmode >> 8) & 7);
+        auto fx = [](uint32_t c, GLint u) { glm_4f(u, (c & 0xFF) / 255.0f, ((c >> 8) & 0xFF) / 255.0f, ((c >> 16) & 0xFF) / 255.0f, 1.0f); };
+        glm_1i(glu_bla, e.bmode & 15); glm_1i(glu_blb, (e.bmode >> 4) & 15); glm_1i(glu_bleq, (e.bmode >> 8) & 7);
         fx(e.fixed_a, glu_blfa); fx(e.fixed_b, glu_blfb);
     }
-    glUniform1i(glu_pmon, pm ? 1 : 0);
+    glm_1i(glu_pmon, pm ? 1 : 0);
     if (pm) {
-        glUniform1i(glu_pmrgb, (GLint)e.mrgb);
+        glm_1i(glu_pmrgb, (GLint)e.mrgb);
         glActiveTexture(GL_TEXTURE2);
         glr_copy_rect(d, sx0, sy0, sw, sh);
         glActiveTexture(GL_TEXTURE0);
@@ -1860,7 +2029,7 @@ static void glr_state(const TexState& e) {
             glActiveTexture(GL_TEXTURE0);
         }
     } else glr_pend_abs = false;
-    glUniform1i(glu_mprog, prog ? 1 : 0);
+    glm_1i(glu_mprog, prog ? 1 : 0);
     if (!cleared && e.blend && !prog && !pm_bl) {
         int fs = e.bmode & 15, fd = (e.bmode >> 4) & 15, eq = eqp;
         GLenum gs = glr_factor(fs, true, &doubled), gd = glr_factor(fd, false, &doubled);
@@ -1880,12 +2049,12 @@ static void glr_state(const TexState& e) {
         } else glBlendFunc(gs, gd);
     } else glDisable(GL_BLEND);
 
-    glUniform1i(glu_aton, (!cleared && e.atest) ? 1 : 0); gll_1i(gll_aton, (!cleared && e.atest) ? 1 : 0);
-    glUniform1i(glu_atfn, e.atst & 7); gll_1i(gll_atfn, e.atst & 7);
-    glUniform1i(glu_atref, (e.atst >> 8) & 0xFF); gll_1i(gll_atref, (e.atst >> 8) & 0xFF);
-    glUniform1i(glu_atmsk, (e.atst >> 16) & 0xFF); gll_1i(gll_atmsk, (e.atst >> 16) & 0xFF);
+    glm_1i(glu_aton, (!cleared && e.atest) ? 1 : 0); gll_1i(gll_aton, (!cleared && e.atest) ? 1 : 0);
+    glm_1i(glu_atfn, e.atst & 7); gll_1i(gll_atfn, e.atst & 7);
+    glm_1i(glu_atref, (e.atst >> 8) & 0xFF); gll_1i(gll_atref, (e.atst >> 8) & 0xFF);
+    glm_1i(glu_atmsk, (e.atst >> 16) & 0xFF); gll_1i(gll_atmsk, (e.atst >> 16) & 0xFF);
 
-    glUniform1i(glu_ston, st_reemp ? 1 : 0); gll_1i(gll_ston, st_reemp ? 1 : 0);
+    glm_1i(glu_ston, st_reemp ? 1 : 0); gll_1i(gll_ston, st_reemp ? 1 : 0);   // with doubled alpha too: the shader writes the stencil value after the blend alpha (salida_mezcla)
     // the GL stencil tracks the same count as alpha: one serves the test, the other the palette
     static const GLenum OPS[8] = {GL_KEEP, GL_ZERO, GL_REPLACE, GL_INVERT, GL_INCR, GL_DECR, GL_KEEP, GL_KEEP};
     if (cleared) {
@@ -1902,8 +2071,8 @@ static void glr_state(const TexState& e) {
         glDisable(GL_STENCIL_TEST);
         glStencilMask(0);
     }
-    glUniform1f(glu_stref, ((e.stst >> 8) & 0xFF) / 255.0f); gll_1f(gll_stref, ((e.stst >> 8) & 0xFF) / 255.0f);
-    glUniform1i(glu_adouble, doubled ? 1 : 0); gll_1i(gll_adouble, doubled ? 1 : 0);
+    glm_1f(glu_stref, ((e.stst >> 8) & 0xFF) / 255.0f); gll_1f(gll_stref, ((e.stst >> 8) & 0xFF) / 255.0f);
+    glm_1i(glu_adouble, doubled ? 1 : 0); gll_1i(gll_adouble, doubled ? 1 : 0);
 
     glr_soft_on = false;
     int use = 0; bool lite_ok = !pm && !prog && !glr_verlod();
@@ -1918,37 +2087,23 @@ static void glr_state(const TexState& e) {
         }
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, tx);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (e.wrap & 1) ? GL_CLAMP_TO_EDGE : GL_REPEAT);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (e.wrap & 0x100) ? GL_CLAMP_TO_EDGE : GL_REPEAT);
-        int mm = glr_mips();
-        bool mips = mm != 0 && use == 1 && e.chain != nullptr && e.ch_nn > 1 && (mm == 2 ? true : e.mip);
         int cm = (e.clutf >> 8) & 0xFF;
         bool sh_rt = use == 2 && e.gltex_rtfmt == 2 && cm && !(cm & (cm - 1)) && e.t.fmt >= 4;   // fighter shadow: one silhouette bit of the 4444 shadow target
         bool soft = ((cm == 1 && e.t.fmt >= 4 && e.t.w == 64 && e.t.h == 64) || sh_rt) && glr_soft();
         if (soft || use == 2) lite_ok = false;
         glr_soft_on = soft;
         if (sh_rt) { static int sl = 0; static uint32_t seen = 0; if (sl < 8 && !(seen & (1u << (cm & 31)))) { sl++; seen |= 1u << (cm & 31); printf("sombra: silueta leida del destino 0x%08X, mascara %d, desplazamiento %d, textura %dx%d, suave %s\n", e.t.dir, cm, (int)((e.clutf >> 2) & 0x1F), e.gltex_w, e.gltex_h, soft ? "si" : "no"); } }
-        GLint mag = e.bilinear || (soft && use == 1) ? GL_LINEAR : GL_NEAREST;
-        GLint min = mips ? (e.bilinear ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR) : mag;
-        bool upc = use == 1 && e.chain && glr_up_of(e.ch_aw, e.ch_ah);
-        if (!mips && upc) min = e.bilinear ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_NEAREST;   // filtered copies: never sample the big level when minified
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag);
-        if (upc && !mips) { glr_aniso(); glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, std::min(glr_aniso_max, 16.0f)); glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, TF_BIAS); }   // sharp at grazing angles
-        else {
-            glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, mips ? glr_aniso() : 1.0f);
-            glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, mips ? glr_bias() : 0.0f);
-        }
+        glr_tex_par(e, use, soft);
         if (use == 2) {
             glActiveTexture(GL_TEXTURE1);
             glBindTexture(GL_TEXTURE_2D, e.glpal);
             glActiveTexture(GL_TEXTURE0);
-            glUniform1i(glu_rtfmt, e.gltex_rtfmt);
-            glUniform1i(glu_cshift, (e.clutf >> 2) & 0x1F);
-            glUniform1i(glu_cmask, (e.clutf >> 8) & 0xFF);
+            glm_1i(glu_rtfmt, e.gltex_rtfmt);
+            glm_1i(glu_cshift, (e.clutf >> 2) & 0x1F);
+            glm_1i(glu_cmask, (e.clutf >> 8) & 0xFF);
         }
-        glUniform1f(glu_soft, soft ? (use == 2 ? SH_R * (float)scale_int() : SH_R) : 0.0f);
-        glUniform1i(glu_softbl, SH_BL);
+        glm_1f(glu_soft, soft ? (use == 2 ? SH_R * (float)scale_int() : SH_R) : 0.0f);
+        glm_1i(glu_softbl, SH_BL);
         int sgv = -1;
         if (soft && use == 2) {   // channel and bit of the silhouette bit for textureGather (4444 and 8888 targets; TTT_SHADOW_GATHER=0 = per texel)
             const char* g = getenv("TTT_SHADOW_GATHER"); int gv = g && *g ? atoi(g) : 1;
@@ -1959,7 +2114,7 @@ static void glr_state(const TexState& e) {
                 else if (e.gltex_rtfmt == 3 && b < 32) { ch = b >> 3; bit = b & 7; }
             }
             sgv = ch < 0 ? -1 : ch * 16 + bit;
-            glUniform1i(glu_softg, sgv);
+            glm_1i(glu_softg, sgv);
         }
         {   // occupancy map: only with clamped coordinates (repeat would wrap the taps into other blocks)
             int occ = 0;
@@ -1967,16 +2122,16 @@ static void glr_state(const TexState& e) {
                 int tw = 0, th = 0; for (int i = 0; i < glr_dest_made; i++) if (glr_dest[i].tex == tx) { tw = glr_dest[i].w; th = glr_dest[i].h; break; }
                 if (tw > 0 && sh_occ_build(tx, tw, th, e.gltex_rtfmt, (int)((e.clutf >> 2) & 0x1F), (int)((e.clutf >> 8) & 0xFF), sgv)) occ = 1;
             }
-            glUniform1i(glu_occon, occ);
+            glm_1i(glu_occon, occ);
         }
         if (((e.clutf >> 8) & 0xFF) == 1 && e.t.fmt >= 4 && e.t.w == 64 && glr_new(0x5AD00000u ^ (uint32_t)use))
             printf("sombra: textura 0x%08X leida por %s, %dx%d, suave %s\n", e.t.dir, use == 2 ? "el destino de GL con CLUT" : "la cadena decodificada", e.gltex_w, e.gltex_h, soft ? "si" : "no");
     }
-    glUniform1i(glu_use, use); gll_1i(gll_use, use);
-    glUniform1i(glu_verlod, glr_verlod());
-    glUniform1i(glu_mode, e.tf & 7); gll_1i(gll_mode, e.tf & 7);
-    glUniform1i(glu_alpha, (e.tf >> 8) & 1); gll_1i(gll_alpha, (e.tf >> 8) & 1);
-    glUniform1i(glu_dbl, (e.tf >> 16) & 1); gll_1i(gll_dbl, (e.tf >> 16) & 1);
+    glm_1i(glu_use, use); gll_1i(gll_use, use);
+    glm_1i(glu_verlod, glr_verlod());
+    glm_1i(glu_mode, e.tf & 7); gll_1i(gll_mode, e.tf & 7);
+    glm_1i(glu_alpha, (e.tf >> 8) & 1); gll_1i(gll_alpha, (e.tf >> 8) & 1);
+    glm_1i(glu_dbl, (e.tf >> 16) & 1); gll_1i(gll_dbl, (e.tf >> 16) & 1);
     glr_st_litec = use == 2 && !glr_soft_on && !pm && !glr_verlod();
     if (glr_st_litec) {
         int v[13] = {(int)(e.tf & 7), (int)((e.tf >> 8) & 1), (int)((e.tf >> 16) & 1), (!cleared && e.atest) ? 1 : 0, (int)(e.atst & 7), (int)((e.atst >> 8) & 0xFF), (int)((e.atst >> 16) & 0xFF),
@@ -1984,6 +2139,7 @@ static void glr_state(const TexState& e) {
         memcpy(glc_v, v, sizeof(v)); glc_stref = ((e.stst >> 8) & 0xFF) / 255.0f;
     }
     glr_st_lite = lite_ok; glr_st_soft = use && e.texture && !cleared && glr_soft_on;
+    glr_mt_n = 1; glr_mt_slot = 0.0f; glr_mt_tex[0] = use == 1 ? e.gltex : 0; glr_mt_key[0] = (e.wrap & 0x101) | (uint32_t)e.bilinear << 1 | (uint32_t)e.mip << 2;
     glr_st_tdir = use ? e.t.dir : 0; glr_st_tw = use ? e.t.w : 0; glr_st_th = use ? e.t.h : 0; glr_st_bl = (!cleared && e.blend) ? (int)(e.bmode & 0xFFF) : -1;
 }
 
@@ -2001,7 +2157,7 @@ static inline void glr_push(std::vector<VtxGL>& v, float x, float y, float z, fl
     o.v = (vv * w) / th;
     o.col = col;
     o.tl = tl; o.tf = tf; o.tint = tint; o.ext = ext; o.tp = tp;
-    o.wd = wd; o.wc = wc; o.wet = wet; o.wpad = 0.0f;
+    o.wd = wd; o.wc = wc; o.wet = wet; o.wpad = glr_mt_slot;
     o.nrm = nrm; o.lgt = lgt; o.pf = pf;
     if (vp) { o.px = vp[0]; o.py = vp[1]; o.pz = vp[2]; } else o.px = o.py = o.pz = 0.0f;
     v.push_back(o);
@@ -2062,7 +2218,7 @@ static void glr_alpha_keep(bool save) {
         glr_resolve(d);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, d->fbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, ak_fbo);
-        glBlitFramebuffer(0, 0, d->w, d->h, 0, 0, d->w, d->h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        gx_blit(0, 0, d->w, d->h, 0, 0, d->w, d->h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
         glBindFramebuffer(GL_FRAMEBUFFER, dfbo(d));
         glEnable(GL_SCISSOR_TEST);
         ak_saved = true;
@@ -2124,19 +2280,19 @@ static bool glr_view_copy(uint32_t dir, int width, int x0, int y0, int x1, int y
     else {
         glBindFramebuffer(GL_READ_FRAMEBUFFER, save ? d->fbo : glr_sv_fbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, save ? glr_sv_fbo : d->fbo);
-        glBlitFramebuffer(x0, y0, x1, y1, x0, y0, x1, y1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        gx_blit(x0, y0, x1, y1, x0, y0, x1, y1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     }
     glBindFramebuffer(GL_FRAMEBUFFER, glr_current ? dfbo(glr_current) : 0);
     glEnable(GL_SCISSOR_TEST);
     return true;
 }
 
-// map select 3D: two same-size copies of the target, 0 = the screen before the panel's 3D, 1 = the 3D (rect copies and pastes)
-static GLuint m3_fbo[2] = {0, 0}, m3_tex[2] = {0, 0};
+// map select 3D: same-size copies of the target, 0 = the screen before the panel's 3D, 1 = the 3D, 2 = the BT3 map phase's 2D image
+static GLuint m3_fbo[3] = {0, 0, 0}, m3_tex[3] = {0, 0, 0};
 static int m3_w = 0, m3_h = 0;
 static bool glr_m3d_ready(DestGL* d) {
-    if (m3_fbo[1] && m3_w == d->w && m3_h == d->h) return true;
-    for (int k = 0; k < 2; k++) {
+    if (m3_fbo[2] && m3_w == d->w && m3_h == d->h) return true;
+    for (int k = 0; k < 3; k++) {
         if (!m3_tex[k]) glGenTextures(1, &m3_tex[k]);
         glBindTexture(GL_TEXTURE_2D, m3_tex[k]);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, d->w, d->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
@@ -2155,9 +2311,27 @@ static DestGL* m3_dst = nullptr;   // the screen the 3D panel is drawn on: a mod
 static void glr_m3d_pin() {
     if (gl_hop()) { gl_sync([] { glr_m3d_pin(); }); return; }
     if (glr_current && glr_current->w >= 480 * scale_int()) m3_dst = glr_current; }
-static void glr_m3d_copy(int k, int x0, int y0, int x1, int y1) {
-    if (gl_hop()) { gl_sync([&] { glr_m3d_copy(k, x0, y0, x1, y1); }); return; }
-    DestGL* d = m3_dst ? m3_dst : glr_current;
+static uint32_t glr_cur_px(int x, int y) {   // one pixel of the target being drawn (probe)
+    if (gl_hop()) { uint32_t r = 0; gl_sync([&] { r = glr_cur_px(x, y); }); return r; }
+    uint8_t p[4] = {0, 0, 0, 0};
+    DestGL* d = glr_current;
+    if (!d) return 0;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, d->fbo); glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p);
+    glBindFramebuffer(GL_FRAMEBUFFER, dfbo(d));
+    return (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
+}
+static uint32_t glr_m3d_px(int k, int x, int y) {   // one pixel of copy k (probe)
+    if (gl_hop()) { uint32_t r = 0; gl_sync([&] { r = glr_m3d_px(k, x, y); }); return r; }
+    uint8_t p[4] = {0, 0, 0, 0};
+    if (!m3_fbo[k]) return 0;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, m3_fbo[k]); glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p);
+    glBindFramebuffer(GL_FRAMEBUFFER, glr_current ? dfbo(glr_current) : 0);
+    return (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
+}
+static void glr_m3d_copy(int k, int x0, int y0, int x1, int y1, bool cur = false) {
+    if (gl_hop()) { gl_sync([&] { glr_m3d_copy(k, x0, y0, x1, y1, cur); }); return; }
+    DestGL* d = cur && glr_current ? glr_current : m3_dst ? m3_dst : glr_current;   // cur: the target being drawn now (the page's own)
+    if (cur && d && m3_fbo[2] && (m3_w != d->w || m3_h != d->h)) return;
     if (!d || !glr_m3d_ready(d)) return;
     x0 = std::max(0, x0); y0 = std::max(0, y0); x1 = std::min(d->w, x1); y1 = std::min(d->h, y1);
     if (x1 <= x0 || y1 <= y0) return;
@@ -2166,7 +2340,7 @@ static void glr_m3d_copy(int k, int x0, int y0, int x1, int y1) {
     glr_resolve(d);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, d->fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m3_fbo[k]);
-    glBlitFramebuffer(x0, y0, x1, y1, x0, y0, x1, y1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    gx_blit(x0, y0, x1, y1, x0, y0, x1, y1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     glBindFramebuffer(GL_FRAMEBUFFER, dfbo(glr_current ? glr_current : d));
     glEnable(GL_SCISSOR_TEST);
 }
@@ -2182,11 +2356,53 @@ static bool glr_m3d_paste(int k, int x0, int y0, int x1, int y1, bool pin = fals
     else {
         glBindFramebuffer(GL_READ_FRAMEBUFFER, m3_fbo[k]);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, d->fbo);
-        glBlitFramebuffer(x0, y0, x1, y1, x0, y0, x1, y1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        gx_blit(x0, y0, x1, y1, x0, y0, x1, y1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     }
     glBindFramebuffer(GL_FRAMEBUFFER, dfbo(glr_current ? glr_current : d));
     glEnable(GL_SCISSOR_TEST);
     return true;
+}
+// copy k's rect grown by z about the point (px, py), down to row ylim (Sparking map select: the zoom into the map)
+static GLuint mzo_prog = 0, mzo_vao = 0; static GLint mzo_u[4] = {-1, -1, -1, -1};
+static bool glr_m3d_zoom(int k, int sx0, int sy0, int sx1, int sy1, float px, float py, float z, int ylim) {
+    DestGL* d = glr_current;
+    if (!d || !m3_fbo[k] || m3_w != d->w || m3_h != d->h || z <= 1.0f || sx1 <= sx0 || sy1 <= sy0) return false;
+    int x0 = std::max(0, (int)std::floor(px - (px - sx0) * z)), x1 = std::min(d->w, (int)std::ceil(px + (sx1 - px) * z));
+    int y0 = std::max(0, (int)std::floor(py - (py - sy0) * z)), y1 = std::min(std::min(d->h, ylim), (int)std::ceil(py + (sy1 - py) * z));
+    if (x1 <= x0 || y1 <= y0) return false;
+    if (!mzo_prog) {
+        mzo_prog = gl_program("#version 330 core\nvoid main(){ vec2 p = vec2((gl_VertexID & 1) * 4.0 - 1.0, (gl_VertexID >> 1) * 4.0 - 1.0); gl_Position = vec4(p, 0.0, 1.0); }\n",
+                              "#version 330 core\nuniform sampler2D src; uniform vec4 pz; uniform vec4 lim; uniform vec2 isz; out vec4 o; void main(){ vec2 s = clamp(pz.xy + (gl_FragCoord.xy - pz.xy) * pz.z, lim.xy, lim.zw); o = texture(src, s * isz); }\n");
+        glGenVertexArrays(1, &mzo_vao);
+        mzo_u[0] = glGetUniformLocation(mzo_prog, "src"); mzo_u[1] = glGetUniformLocation(mzo_prog, "pz"); mzo_u[2] = glGetUniformLocation(mzo_prog, "lim"); mzo_u[3] = glGetUniformLocation(mzo_prog, "isz");
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, dfbo(d));
+    glViewport(0, 0, d->w, d->mfbo ? d->mh : d->h);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glEnable(GL_SCISSOR_TEST); glScissor(x0, y0, x1 - x0, y1 - y0);
+    glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_STENCIL_TEST);
+    glUseProgram(mzo_prog); glBindVertexArray(mzo_vao);
+    glActiveTexture(GL_TEXTURE0 + 6); glBindTexture(GL_TEXTURE_2D, m3_tex[k]);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glUniform1i(mzo_u[0], 6); glUniform4f(mzo_u[1], px, py, 1.0f / z, 0.0f);
+    glUniform4f(mzo_u[2], sx0 + 0.5f, sy0 + 0.5f, sx1 - 0.5f, sy1 - 0.5f); glUniform2f(mzo_u[3], 1.0f / m3_w, 1.0f / m3_h);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glActiveTexture(GL_TEXTURE0);
+    glUseProgram(glr_prog); glBindVertexArray(glr_vao);
+    if (d->mfbo) d->dirty = true;
+    return true;
+}
+
+// the BT3 map phase's 2D image pasted into the panel before its models are drawn: the GL state of the 3D is given back
+static bool glr_m3d_under(int x0, int y0, int x1, int y1) {
+    GlShadow g = gls;
+    bool ok = glr_m3d_paste(2, x0, y0, x1, y1, true);
+    if (g.vpk) glViewport(g.vp[0], g.vp[1], g.vp[2], g.vp[3]);
+    const GLenum caps[4] = {GL_SCISSOR_TEST, GL_DEPTH_TEST, GL_BLEND, GL_STENCIL_TEST};
+    for (int i = 0; i < 4; i++) { if (g.en & (1u << i)) glEnable(caps[i]); else glDisable(caps[i]); }
+    glColorMask(g.cm[0], g.cm[1], g.cm[2], g.cm[3]);
+    glUseProgram(g.prog); glBindVertexArray(g.vao); glActiveTexture(g.at);
+    return ok;
 }
 
 // tunables TTT_CEL_*: fill, edge, shade, tint, aura, skin, merge, sphere, face, soft, highlight, warm, bounce, vfx, map
@@ -2241,7 +2457,7 @@ static void wk_save(DestGL* d) {
     glr_resolve(d);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, d->fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, wk_fbo);
-    glBlitFramebuffer(0, 0, d->w, d->h, 0, 0, d->w, d->h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    gx_blit(0, 0, d->w, d->h, 0, 0, d->w, d->h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     glBindFramebuffer(GL_FRAMEBUFFER, dfbo(d));
     if (sc) glEnable(GL_SCISSOR_TEST);
     wk_f = toon_fno;
@@ -3207,7 +3423,7 @@ static void atm_pass(DestGL* d, int w, int h) {
     glBindFramebuffer(GL_READ_FRAMEBUFFER, dfbo(d));
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, at_dfbo);
     { int bw = d->w, bh = sh, ke_ = scale_int(); if (glr_copy_part() && d->w >= 480 * ke_) { bw = std::min(bw, 480 * ke_); bh = std::min(bh, 272 * ke_); }   // the displayed part only
-      glBlitFramebuffer(0, 0, bw, bh, 0, 0, bw, bh, GL_DEPTH_BUFFER_BIT, GL_NEAREST); }
+      gx_blit(0, 0, bw, bh, 0, 0, bw, bh, GL_DEPTH_BUFFER_BIT, GL_NEAREST); }
     }
     apt_.cut(2);
     if (wenh && wk_put(d)) { static int kl = 0; if (kl < 2) { kl++; printf("agua: mascara del agua repuesta antes del pase (%dx%d)\n", d->w, d->h); } }
@@ -3220,7 +3436,7 @@ static void atm_pass(DestGL* d, int w, int h) {
     }
     glActiveTexture(GL_TEXTURE0 + 4);
     GLuint src = atb || (at_k & 64) ? d->tex : glr_copy_fb(d);
-    if (atb) gl_tbar_fn();
+    if (atb) gx_tbar();
     glBindTexture(GL_TEXTURE_2D, src);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glActiveTexture(GL_TEXTURE0 + 6); glBindTexture(GL_TEXTURE_2D, dd ? d->dtex : at_dtex);
@@ -3402,7 +3618,7 @@ static void atm_pass(DestGL* d, int w, int h) {
         if (ix1 <= ix0 || iy1 <= iy0) md3 = false; else glScissor(ix0, iy0, ix1 - ix0, iy1 - iy0);
         atb_n++; if (md3) atb_px += (double)(ix1 - ix0) * (iy1 - iy0);
     }
-    if (md3) { if (atb) gl_tbar_fn(); glDrawArrays(GL_TRIANGLES, 0, 3); if (atb) gl_tbar_fn(); }
+    if (md3) { if (atb) gx_tbar(); glDrawArrays(GL_TRIANGLES, 0, 3); if (atb) gx_tbar(); }
     if (wenh) { glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE); glUniform4f(at_u[5], 5, gx, fa, 0); glDrawArrays(GL_TRIANGLES, 0, 3); glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE); }
     if (wenh || sson) wse_frame(d, w, h, sfar);
     if (dd) glBindFramebuffer(GL_FRAMEBUFFER, dfbo(d));
@@ -3473,7 +3689,7 @@ static bool cdk_pass(DestGL* d, int w, int h) {
     dd_n[1]++;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, dfbo(d)); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, at_dfbo);
     { int bw = d->w, bh = sh, ke_ = scale_int(); if (glr_copy_part() && d->w >= 480 * ke_) { bw = std::min(bw, 480 * ke_); bh = std::min(bh, 272 * ke_); }   // the displayed part only
-      glBlitFramebuffer(0, 0, bw, bh, 0, 0, bw, bh, GL_DEPTH_BUFFER_BIT, GL_NEAREST); }
+      gx_blit(0, 0, bw, bh, 0, 0, bw, bh, GL_DEPTH_BUFFER_BIT, GL_NEAREST); }
     }
     bool tb = !d->mfbo && gl_tbar();
     glActiveTexture(GL_TEXTURE0 + 4); GLuint src = tb ? d->tex : glr_copy_fb(d); glBindTexture(GL_TEXTURE_2D, src);
@@ -3492,9 +3708,9 @@ static bool cdk_pass(DestGL* d, int w, int h) {
     glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE); glDisable(GL_BLEND); glDisable(GL_STENCIL_TEST); glStencilMask(0);
     glEnable(GL_SCISSOR_TEST); glScissor(0, 0, w, h);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
-    if (tb) { gl_tbar_fn(); gl_tbar_n++; }
+    if (tb) { gx_tbar(); gl_tbar_n++; }
     glDrawArrays(GL_TRIANGLES, 0, 3);
-    if (tb) gl_tbar_fn();
+    if (tb) gx_tbar();
     glActiveTexture(GL_TEXTURE0 + 9); glBindTexture(GL_TEXTURE_2D, (GLuint)b9);
     glActiveTexture(GL_TEXTURE0 + 6); glBindTexture(GL_TEXTURE_2D, (GLuint)b6);
     glActiveTexture(GL_TEXTURE0 + 4); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST); glBindTexture(GL_TEXTURE_2D, (GLuint)b4);
@@ -4013,7 +4229,7 @@ static void toon_scene() {
     if (TOON_BOUNCE > 0.0f && toon_mode() != 2) for (const Job& t : queue) if (t.toon) { ground = true; break; }
     bool need_map = !scn_held || ground || toon_env("TTT_CEL_SCENE_ALL", 0) > 0.5f;
     for (const Job& t : queue) {
-        if (t.toon || !t.d3) continue;
+        if (t.toon || !t.d3 || t.gr >= 0) continue;
         const TexState& e = states[t.st_tex];
         if (!need_map) {   // only effects still matter: additive draws and alpha-blended ones without depth
             bool add = e.blend && ((e.bmode >> 4) & 15) == 10 && ((e.bmode >> 8) & 15) == 0 && ((e.fixed_b & 255) + ((e.fixed_b >> 8) & 255) + ((e.fixed_b >> 16) & 255)) > 384;
@@ -4304,6 +4520,20 @@ static void ol_fit_gv() {
     double n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
     for (const Job& t : queue) {
         if (t.cls != 2 || !t.fig) continue;
+        if (t.gr >= 0) {   // resident: the bone box centres through the same projection and viewport
+            const float* P = gr_pt.data() + (size_t)t.gr * GR_PT * 4; const float* T = gr_ct.data() + (size_t)P[148 + 19] * GR_CT * 4;
+            const float* S = gr_smp.data() + (size_t)gr_so[t.gr] * 4;
+            for (uint32_t k = 0; k < gr_sn[t.gr]; k++) {
+                const float* c = S + 4 * k; float vz = c[2];
+                fz_cur = std::max(fz_cur, std::fabs(vz));
+                float ow = P[120 + 3] * c[0] + P[124 + 3] * c[1] + P[128 + 3] * c[2] + P[132 + 3], oz = P[120 + 2] * c[0] + P[124 + 2] * c[1] + P[128 + 2] * c[2] + P[132 + 2];
+                if (std::fabs(vz) < 1e-4f || !(ow > 1e-4f)) continue;
+                double sz = T[26] + T[30] * oz / ow;
+                if (T[23] > 0) { int zf = (int)T[27]; if (zf == 6 || zf == 7) sz += T[23]; else if (zf == 4 || zf == 5) sz -= T[23]; }
+                double x = 1.0 / vz; n++; sx += x; sy += sz; sxx += x * x; sxy += x * sz;
+            }
+            continue;
+        }
         for (int v = t.x0; v < t.x0 + t.x1; v++) {
             const VtxGL& g = gv_vtx[v]; float vz = g.pz;
             fz_cur = std::max(fz_cur, std::fabs(vz));
@@ -4318,6 +4548,7 @@ static void toon_normals_gv() {
     bool any = false;
     for (const Job& t : queue) if (t.cls == 2 && t.toon) { any = true; break; }
     if (!any) { ol_fit_gv(); return; }
+    static int gflip = -1; if (gflip < 0) { const char* e = getenv("TTT_GPU_CEL_FLIP"); gflip = e && *e ? atoi(e) : 0; }
     static int fnv = -1, fnn = 0;
     static float b3fx = 0.6f;
     if ((fnn++ & 63) == 0) { const char* e = getenv("TTT_CEL_BT3NRM"); fnv = !(e && *e == '0'); b3fx = toon_env("TTT_CEL_BT3FX", 1) > 0.5f ? toon_env("TTT_CEL_BT3FXK", 0.6f) : 0.0f; }
@@ -4334,6 +4565,7 @@ static void toon_normals_gv() {
     for (const Job& t : queue) {
         if (t.cls != 2 || !t.toon) continue;
         if (t.up[0] != 0 || t.up[1] != 0 || t.up[2] != 0) for (int j = 0; j < 3; j++) toon_up[j] = t.up[j];
+        if (t.gr >= 0) continue;
         for (int v = t.x0; v < t.x0 + t.x1; v++) {
             const VtxGL& g = gv_vtx[v]; uint32_t k = gv_x[v].key;
             int r = k && TOON_MERGE > 0.0f ? mk.get(k, (int)acc.size()) : mp.get(K{g.px, g.py, g.pz}, (int)acc.size());
@@ -4435,6 +4667,12 @@ static void toon_normals_gv() {
     for (const Job& t : queue) {
         if (t.cls != 2 || !t.toon) continue;
         Feet& f = feet.try_emplace(t.grp >> 8, Feet{{0, 0, 0}, 1e30f, {0, 0, 0}, false, t.vh, t.who}).first->second;
+        if (t.gr >= 0) {
+            const float* q = gr_ft.data() + (size_t)t.gr * 4;
+            if (q[3] < f.d) { f.d = q[3]; f.p[0] = q[0]; f.p[1] = q[1]; f.p[2] = q[2]; }
+            if (t.ag >= 0) fz_cur = std::max(fz_cur, gv_agv[t.ag].z1);
+            continue;
+        }
         for (int v = t.x0; v < t.x0 + t.x1; v++) {
             const float* p = &gv_vtx[v].px; float d = p[0] * t.up[0] + p[1] * t.up[1] + p[2] * t.up[2];
             if (d < f.d) { f.d = d; f.p[0] = p[0]; f.p[1] = p[1]; f.p[2] = p[2]; }
@@ -4467,8 +4705,19 @@ static void toon_normals_gv() {
         vR = 0.6f * std::fabs(vL[2]) + 1e-3f; vE = (float)std::min(1.0, vw * 8.0) * TOON_VFX;
     }
     ol_fit_gv();
+    gr_tu[0] = b3 ? 1.0f : 0.0f; gr_tu[1] = bt3n ? 1.0f : 0.0f; gr_tu[2] = TOON_FILL; gr_tu[3] = TOON_WRAP;
+    gr_tu[4] = TOON_BOUNCE; gr_tu[5] = bolt_k > 0 ? bolt_k : 0.0f; gr_tu[6] = vE; gr_tu[7] = vR;
+    for (int j = 0; j < 3; j++) { gr_tu[8 + j] = bolt_dir[j]; gr_tu[12 + j] = bolt_rgb[j]; gr_tu[16 + j] = vL[j]; gr_tu[20 + j] = vC[j]; }
+    gr_tu[11] = b3fx; gr_tu[15] = (float)gflip; gr_tu[19] = gr_tu[23] = 0.0f;
     for (const Job& t : queue) {
         if (t.cls != 2 || !t.toon) continue;
+        if (t.gr >= 0) {
+            float* P = gr_pt.data() + (size_t)t.gr * GR_PT * 4;
+            auto ft = feet.find(t.grp >> 8); bool fo = !b3 && ft != feet.end() && ft->second.ok;
+            P[49 * 4 + 3] = fo ? 1.0f : 0.0f;
+            for (int j = 0; j < 3; j++) P[50 * 4 + j] = fo ? ft->second.c[j] : 0.0f;
+            continue;
+        }
         const ToonGrp* g = nullptr;
         if (t.grp && (TOON_SPHERE > 0.0f || t.face)) { auto it = grp.find(t.grp); if (it != grp.end()) g = &it->second; }
         auto fit = feet.find(t.grp >> 8);
@@ -4587,7 +4836,7 @@ static void ol_pass(DestGL* d, DestGL* b) {
     dd_n[1]++;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, d->fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, ol_dfbo);
-    glBlitFramebuffer(0, 0, d->w, d->h, 0, 0, d->w, d->h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+    gx_blit(0, 0, d->w, d->h, 0, 0, d->w, d->h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
     }
     glBindFramebuffer(GL_FRAMEBUFFER, b->fbo);
     glActiveTexture(GL_TEXTURE0 + 6);
@@ -4669,7 +4918,7 @@ static void sm_scene_copy(DestGL* d) {
     glDisable(GL_SCISSOR_TEST);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, d->fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, sm_scn_fbo);
-    glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    gx_blit(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     glBindFramebuffer(GL_FRAMEBUFFER, glr_current ? dfbo(glr_current) : 0);
     if (sc) glEnable(GL_SCISSOR_TEST);
     sm_scn_dst = (int)(d - glr_dest); sm_scn_f = toon_fno;
@@ -4692,11 +4941,383 @@ static void lj_cmp(uint32_t a, uint32_t b) {   // probe: what differs between co
     if (other) cp_lj[7]++; else if (g[7]) cp_lj[6]++; else cp_lj[5]++;
 }
 
+static uint64_t cp_g3[5][10];   // probe: 3D state changes by class (fighter, map, effects, small target, resident), what differs, texture only
+static void g3_cmp(uint32_t a, uint32_t b, const Job& t, int mainw) {
+    if (a >= states.size() || b >= states.size()) return;
+    const TexState& x = states[a]; const TexState& y = states[b];
+    int k = y.f.width < mainw ? 3 : (t.fig || t.toon) ? 0 : y.zwrite ? 1 : 2;
+    bool g[8];
+    g[0] = x.f.dir != y.f.dir || x.f.width != y.f.width || x.f.fmt != y.f.fmt;
+    g[1] = x.sx0 != y.sx0 || x.sy0 != y.sy0 || x.sx1 != y.sx1 || x.sy1 != y.sy1;
+    g[2] = x.blend != y.blend || x.bmode != y.bmode || x.fixed_a != y.fixed_a || x.fixed_b != y.fixed_b;
+    g[3] = x.ztest != y.ztest || x.zwrite != y.zwrite || x.zfun != y.zfun;
+    g[4] = x.stest != y.stest || x.sfail != y.sfail || x.szfail != y.szfail || x.szpass != y.szpass || x.stst != y.stst || x.mrgb != y.mrgb || x.ma != y.ma || x.sbits != y.sbits || x.modo != y.modo || x.cleared != y.cleared;
+    g[5] = x.atest != y.atest || x.atst != y.atst;
+    g[6] = x.tf != y.tf || x.texture != y.texture;
+    g[7] = memcmp(&x.t, &y.t, sizeof(Tex)) != 0 || x.gltex != y.gltex || x.glpal != y.glpal || x.gltex_clut != y.gltex_clut;
+    bool other = false;
+    for (int i = 0; i < 8; i++) { if (g[i]) cp_g3[k][i]++; if (i < 7) other |= g[i]; }
+    cp_g3[k][8]++;
+    if (!other && g[7]) cp_g3[k][9]++;
+    if (t.gr >= 0) cp_g3[4][8]++;
+}
+static uint64_t glr_mt_rb[5];   // base refusals by the bound state's reason (0 = another texture bound)
+static int glr_mtb_var = -1;   // TTT_GL_MT_BASE: a bound texture without a decode chain can still be slot 0
+static uint64_t glr_mt_rs[8];   // refusals: base, no texture, palette, not decoded, soft, other state, outline, sampling
+static int glr_mt_why(const TexState& e) { int cm = (e.clutf >> 8) & 0xFF; if (!e.texture || e.cleared || !e.gltex) return 1; if (e.gltex_clut) return 2; if (!e.chain) return 3; if (cm == 1 && e.t.fmt >= 4 && e.t.w == 64 && e.t.h == 64) return 4; return 0; }
+static bool glr_mt_ok(const TexState& e) { return glr_mt_why(e) == 0; }
+static bool glr_mt_try(uint32_t a, uint32_t b, const Job& t, int mainw, bool battle) {   // a 2D job whose state differs from the bound one only in the texture: same draw, another slot
+    if (!glr_mt_on() || glr_mt_max <= 0 || glr_mt_n <= 0 || t.d3 || t.cls == 2 || a >= states.size() || b >= states.size() || glr_verlod()) return false;
+    const TexState& x = states[a]; const TexState& y = states[b];
+    if (int w = glr_mt_why(y)) { glr_mt_st[1]++; glr_mt_rs[w]++; return false; }
+    if (glr_mtb_var < 0) { const char* ev = getenv("TTT_GL_MT_BASE"); glr_mtb_var = ev && *ev ? atoi(ev) : 1; }
+    int xw = glr_mt_why(x);
+    bool xb = glr_mt_tex[0] == x.gltex;   // the bound state: slot 0, or a texture an earlier join of this draw already put in a slot
+    for (int i = 1; i < glr_mt_n && !xb && glr_mtb_var > 0; i++) xb = glr_mt_tex[i] == x.gltex && x.gltex;
+    if ((xw && !(xw == 3 && glr_mtb_var > 0)) || !xb) { glr_mt_st[1]++; glr_mt_rs[0]++; glr_mt_rb[!xb ? 0 : xw]++; return false; }
+    if (x.f.dir != y.f.dir || x.f.width != y.f.width || x.f.fmt != y.f.fmt || x.sx0 != y.sx0 || x.sy0 != y.sy0 || x.sx1 != y.sx1 || x.sy1 != y.sy1) { glr_mt_st[1]++; glr_mt_rs[5]++; return false; }
+    if (x.blend != y.blend || x.bmode != y.bmode || x.fixed_a != y.fixed_a || x.fixed_b != y.fixed_b || x.ztest != y.ztest || x.zwrite != y.zwrite || x.zfun != y.zfun) { glr_mt_st[1]++; glr_mt_rs[5]++; return false; }
+    if (x.stest != y.stest || x.sfail != y.sfail || x.szfail != y.szfail || x.szpass != y.szpass || x.stst != y.stst || x.mrgb != y.mrgb || x.ma != y.ma || x.sbits != y.sbits || x.modo != y.modo) { glr_mt_st[1]++; glr_mt_rs[5]++; return false; }
+    if (x.atest != y.atest || x.atst != y.atst || x.tf != y.tf) { glr_mt_st[1]++; glr_mt_rs[5]++; return false; }
+    if (olb_on() && battle && olb_pass(y, mainw)) { glr_mt_st[1]++; glr_mt_rs[6]++; return false; }
+    uint32_t key = (y.wrap & 0x101) | (uint32_t)y.bilinear << 1 | (uint32_t)y.mip << 2;
+    int k = 0;
+    while (k < glr_mt_n && glr_mt_tex[k] != y.gltex) k++;
+    if (k < glr_mt_n) { if (glr_mt_key[k] != key) { glr_mt_st[1]++; glr_mt_rs[7]++; return false; } }
+    else {
+        if (glr_mt_n > glr_mt_max) { glr_mt_st[2]++; return false; }
+        k = glr_mt_n++;
+        glActiveTexture(GL_TEXTURE0 + 23 + k); glBindTexture(GL_TEXTURE_2D, y.gltex); glr_tex_par(y, 1, false); glActiveTexture(GL_TEXTURE0);
+        glr_mt_tex[k] = y.gltex; glr_mt_key[k] = key;
+    }
+    glr_mt_slot = (float)k; glr_mt_st[0]++;
+    glr_st_tdir = y.t.dir; glr_st_tw = y.t.w; glr_st_th = y.t.h;
+    return true;
+}
+
+// GPU resident draws: TF vertex program (same math as gv_dproc: skin, world, light, view, projection, aspect, split, panel, texgen,
+// viewport) and its tables: meshes 5 texels per vertex, prims GR_PT texels, vertex constants GR_CT texels
+#ifndef GL_TEXTURE_BUFFER
+#define GL_TEXTURE_BUFFER 0x8C2A
+#endif
+#ifndef GL_MAX_TEXTURE_BUFFER_SIZE
+#define GL_MAX_TEXTURE_BUFFER_SIZE 0x8C2B
+#endif
+#ifndef GL_RGBA32F
+#define GL_RGBA32F 0x8814
+#endif
+#ifndef GL_RASTERIZER_DISCARD
+#define GL_RASTERIZER_DISCARD 0x8C89
+#endif
+#ifndef GL_TRANSFORM_FEEDBACK_BUFFER
+#define GL_TRANSFORM_FEEDBACK_BUFFER 0x8C8E
+#endif
+#ifndef GL_INTERLEAVED_ATTRIBS
+#define GL_INTERLEAVED_ATTRIBS 0x8C8C
+#endif
+#ifndef GL_ARRAY_BUFFER_BINDING
+#define GL_ARRAY_BUFFER_BINDING 0x8894
+#endif
+#ifndef GL_POINTS
+#define GL_POINTS 0x0000
+#endif
+static const char* GR_VS =
+    "#version 330 core\n"
+    "uniform samplerBuffer gm; uniform samplerBuffer gp; uniform int tmv, np, cbase, bbase; uniform vec4 tu[6];\n"
+    "out vec4 o_pos; out vec2 o_uv; flat out uint o_col; out float o_tl; out float o_tf; flat out uint o_tint; flat out uint o_ext; flat out uint o_tp;\n"
+    "out float o_wd; out float o_wc; out float o_wet; out float o_wpad; flat out uint o_nrm; flat out uint o_lgt; out vec4 o_p;\n"
+    "vec3 m43(vec4 a, vec4 b, vec4 c, vec3 p, float w){ return vec3(p.x*a.x + p.y*a.w + p.z*b.z + w*c.y, p.x*a.y + p.y*b.x + p.z*b.w + w*c.z, p.x*a.z + p.y*b.y + p.z*c.x + w*c.w); }\n"
+    "vec4 P(int i){ return texelFetch(gp, i); } vec4 C(int i){ return texelFetch(gp, i); }\n"
+    "uint pk(vec4 c){ uvec4 u = uvec4(c); return u.x | (u.y << 8) | (u.z << 16) | (u.w << 24); }\n"
+    "float rh(float f){ return f >= 0.0 ? floor(f + 0.5) : -floor(-f + 0.5); }\n"
+    "uint pn(vec3 v){ ivec3 i = ivec3(rh(clamp(v.x, -1.0, 1.0) * 127.0), rh(clamp(v.y, -1.0, 1.0) * 127.0), rh(clamp(v.z, -1.0, 1.0) * 127.0)); return uint(i.x & 255) | (uint(i.y & 255) << 8) | (uint(i.z & 255) << 16); }\n"
+    "uint light(int cb, bool hc, vec4 vc, vec3 w, vec3 n){\n"
+    "  vec4 c0 = C(cb); int mu = int(c0.x);\n"
+    "  vec3 mamb = (hc && (mu & 1) != 0) ? vc.rgb : C(cb + 1).rgb; vec3 mdif = (hc && (mu & 2) != 0) ? vc.rgb : C(cb + 2).rgb;\n"
+    "  float al = (hc && (mu & 1) != 0) ? vc.a : c0.y;\n"
+    "  if (c0.z < 0.5) return hc ? pk(vc) : pk(vec4(mamb, al));\n"
+    "  float nl2 = dot(n, n); bool nn = nl2 < 1e-12; if (!nn) n *= 1.0 / sqrt(nl2); if (c0.w > 0.5) n = -n;\n"
+    "  vec3 ma = mamb * (1.0 / 255.0), md = mdif * (1.0 / 255.0); vec4 c3 = C(cb + 3);\n"
+    "  vec3 acc = c3.xyz * ma + C(cb + 4).xyz;\n"
+    "  for (int l = 0; l < 4; l++) {\n"
+    "    int b = cb + 9 + 6 * l; vec4 L0 = C(b); if (L0.x < 0.5) continue;\n"
+    "    vec4 L1 = C(b + 1); vec3 ld = L1.xyz; float ll = 1.0; int ty = int(L0.y);\n"
+    "    if (ty != 0) { ld -= w; float l2 = dot(ld, ld); if (l2 < 1e-12) continue; ll = sqrt(l2); ld *= 1.0 / ll; }\n"
+    "    float d = nn ? 1.0 : clamp(dot(n, ld), 0.0, 1.0); float sc = 1.0;\n"
+    "    if (ty != 0 && c3.w > 0.5) {\n"
+    "      vec4 L2 = C(b + 2); float den = L2.x + L2.y * ll + L2.z * ll * ll; sc = den > 0.0 ? 1.0 / den : 0.0; sc = sc > 0.0 ? min(sc, 1.0) : 0.0;\n"
+    "      if (ty == 2) { float sp = L1.w > 0.0 ? dot(C(b + 3).xyz, ld) / L1.w : 0.0; sc *= sp >= L0.w ? (L0.z > 0.0 ? pow(max(sp, 0.0), L0.z) : 1.0) : 0.0; }\n"
+    "    }\n"
+    "    acc += sc * (C(b + 4).xyz * ma + d * C(b + 5).xyz * md);\n"
+    "  }\n"
+    "  return pk(vec4(floor(clamp(acc, 0.0, 1.0) * 255.0), al));\n"
+    "}\n"
+    "void main(){\n"
+    "  int id = gl_VertexID, lo = 0, hi = np - 1;\n"
+    "  while (lo < hi) { int mid = (lo + hi + 1) >> 1; if (int(P(mid * 52 + 46).x) <= id) lo = mid; else hi = mid - 1; }\n"
+    "  vec4 k46 = P(lo * 52 + 46); int pb = lo * 52, mv = (int(k46.y) + id - int(k46.x)) * 7;\n"
+    "  vec4 m0 = texelFetch(gm, mv), m1 = texelFetch(gm, mv + 1), w0 = texelFetch(gm, mv + 2), w1 = texelFetch(gm, mv + 3), mc = texelFetch(gm, mv + 4);\n"
+    "  vec3 p = m0.xyz, n = m1.xyz, tn = texelFetch(gm, mv + 5).xyz; float ts = texelFetch(gm, mv + 5).w; vec2 tuv = vec2(m0.w, m1.w); bool hc = mc.x >= 0.0; bool hn = dot(n, n) > 0.0;\n"
+    "  vec4 k41 = P(pb + 41); int nw = int(k41.z), cb = cbase + int(k41.w) * 36;\n"
+    "  if (nw > 0) {\n"
+    "    float ws[8] = float[8](w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w); vec4 a = vec4(0.0), b = vec4(0.0), c = vec4(0.0);\n"
+    "    for (int i = 0; i < 8; i++) { if (i >= nw) break; float w = ws[i]; if (w == 0.0) continue; a += P(pb + 3 * i) * w; b += P(pb + 3 * i + 1) * w; c += P(pb + 3 * i + 2) * w; }\n"
+    "    p = m43(a, b, c, p, 1.0); n = m43(a, b, c, n, 0.0); tn = m43(a, b, c, tn, 0.0);\n"
+    "  } else if (nw < 0) {\n"
+    "    vec4 gi = texelFetch(gm, mv + 6); int gb = bbase + int(k46.z);\n"
+    "    float ws[8] = float[8](w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w); vec4 a = vec4(0.0), b = vec4(0.0), c = vec4(0.0);\n"
+    "    for (int i = 0; i < 8; i++) { float w = ws[i]; if (w == 0.0) continue; int pr = int(gi[i >> 1]); int j = gb + 3 * ((i & 1) == 0 ? (pr & 511) : (pr >> 9)); a += P(j) * w; b += P(j + 1) * w; c += P(j + 2) * w; }\n"
+    "    p = m43(a, b, c, p, 1.0); n = m43(a, b, c, n, 0.0); tn = m43(a, b, c, tn, 0.0);\n"
+    "  }\n"
+    "  vec3 wp = m43(P(pb + 24), P(pb + 25), P(pb + 26), p, 1.0), wn = m43(P(pb + 24), P(pb + 25), P(pb + 26), n, 0.0);\n"
+    "  uint col = light(cb, hc, mc, wp, wn);\n"
+    "  vec3 vi = m43(P(pb + 27), P(pb + 28), P(pb + 29), wp, 1.0);\n"
+    "  vec4 o = P(pb + 30) * vi.x + P(pb + 31) * vi.y + P(pb + 32) * vi.z + P(pb + 33);\n"
+    "  vec4 k37 = P(pb + 37), k38 = P(pb + 38), k39 = P(pb + 39), k40 = P(pb + 40), k42 = P(pb + 42), k43 = P(pb + 43);\n"
+    "  o.x *= k37.x; o.y *= k37.y;\n"
+    "  if (k38.z > 0.5) { o.x = o.x * k37.z + k38.x * o.w; o.y = o.y * k37.w + k38.y * o.w; }\n"
+    "  if (k38.w > 0.5) { o.x = o.x * k39.x + k39.y * o.w; o.y = o.y * k39.x + k39.z * k39.w * o.w; }\n"
+    "  vec4 c4 = C(cb + 4), c5 = C(cb + 5), c6 = C(cb + 6), c7 = C(cb + 7), c8 = C(cb + 8);\n"
+    "  vec2 uv;\n"
+    "  if (int(c4.w) == 1) {\n"
+    "    int src = int(c7.w); vec3 q;\n"
+    "    if (src == 0) q = p; else if (src == 1) q = vec3(tuv, 0.0); else { q = n; if (src == 2) { float l = length(q); if (l > 1e-8) q /= l; } }\n"
+    "    vec3 g = m43(P(pb + 34), P(pb + 35), P(pb + 36), q, 1.0); float s = g.x, r = g.y;\n"
+    "    if (tmv != 1 && (g.z > 1e-8 || g.z < -1e-8)) { s /= g.z; r /= g.z; }\n"
+    "    if (tmv == 2) { s = tuv.x; r = tuv.y; }\n"
+    "    if (tmv == 3) { s = s * c8.x + c8.z; r = r * c8.y + c8.w; }\n"
+    "    uv = vec2(s * k41.x, r * k41.y);\n"
+    "  } else uv = vec2((tuv.x * c8.x + c8.z) * k41.x, (tuv.y * c8.y + c8.w) * k41.y);\n"
+    "  if (o.w > 1e-4) {\n"
+    "    float iw = 1.0 / o.w;\n"
+    "    float sx = (c6.x + c7.x * o.x * iw - c5.x) * c5.z, sy = (c6.y + c7.y * o.y * iw - c5.y) * c5.z, sz = c6.z + c7.z * o.z * iw;\n"
+    "    if (c5.w > 0.0) { int zf = int(c6.w); if (zf == 6 || zf == 7) sz += c5.w; else if (zf == 4 || zf == 5) sz -= c5.w; }\n"
+    "    float w = (iw > 1e-20 || iw < -1e-20) ? 1.0 / iw : 1.0;\n"
+    "    o_pos = vec4((2.0 * sx / k40.x - 1.0) * w, (2.0 * sy / k40.y - 1.0) * w, (2.0 * (sz / 65535.0) - 1.0) * w, w);\n"
+    "    o_uv = vec2((uv.x * iw * w) / k40.z, (uv.y * iw * w) / k40.w);\n"
+    "  } else {\n"
+    "    o_pos = vec4((2.0 * k43.x / k40.x - 1.0) * o.w + 2.0 * k42.x / k40.x * o.x, (2.0 * k43.y / k40.y - 1.0) * o.w + 2.0 * k42.y / k40.y * o.y,\n"
+    "                 (2.0 * k43.z / 65535.0 - 1.0) * o.w + 2.0 * k42.z / 65535.0 * o.z, o.w);\n"
+    "    o_uv = vec2(uv.x / k40.z, uv.y / k40.w);\n"
+    "  }\n"
+    "  o_col = col; o_tl = -9.0; o_tf = k42.w; o_tint = 0u; o_ext = 0u; o_tp = 0u; vec4 k44 = P(pb + 44); o_wd = k44.y > 0.5 ? dot(P(pb + 45).xyz, vi) + P(pb + 45).w : -1e4; o_wc = k44.z; o_wet = k44.x; o_wpad = 0.0; o_nrm = 0u; o_lgt = 0u;\n"
+    "  o_p = vec4(vi, k43.w);\n"
+    "  vec4 k47 = P(pb + 47);\n"
+    "  if (k47.x > 0.5) {\n"
+    "    vec4 k48 = P(pb + 48), k49 = P(pb + 49), k50 = P(pb + 50), k51 = P(pb + 51);\n"
+    "    o_lgt = uint(k47.w) | (uint(k48.w) << 16); o_tint = uint(k51.x) | (uint(k51.y) << 16); o_tp = uint(k51.z) | (uint(k51.w) << 16); o_tf = -9.0; o_p.w = 0.0;\n"
+    "    float pl = length(vi); bool ok = pl >= 1e-12; vec3 N = vec3(0.0); vec3 vv = ok ? -vi / pl : vec3(0.0);\n"
+    "    bool own = false;\n"
+    "    if (tu[0].y > 0.5 && k47.z > 0.5 && hn) {\n"
+    "      vec3 q = m43(P(pb + 27), P(pb + 28), P(pb + 29), wn, 0.0); float ql = length(q);\n"
+    "      if (ql > 1e-9) { q /= ql; N = vec3(rh(clamp(q.x, -1.0, 1.0) * 127.0), rh(clamp(q.y, -1.0, 1.0) * 127.0), rh(clamp(q.z, -1.0, 1.0) * 127.0)) / 127.0; own = true; }\n"
+    "    }\n"
+    "    if (!own && ts >= 1.0) {\n"
+    "      vec3 q = m43(P(pb + 27), P(pb + 28), P(pb + 29), m43(P(pb + 24), P(pb + 25), P(pb + 26), tn, 0.0), 0.0); float ql = length(q);\n"
+    "      if (ql > 1e-12 && ok) {\n"
+    "        q /= ql; float d = dot(q, vv), sa = max(ts - 1.0, 1e-3); vec3 la = q - d * vv;\n"
+    "        N = tu[3].w > 1.5 ? q : tu[3].w > 0.5 ? (d < 0.0 ? -q : q) : la * clamp(d / sa, -1.0, 1.0) + vv * max(abs(d), 0.5 * sa);\n"
+    "      }\n"
+    "    }\n"
+    "    float nl = length(N);\n"
+    "    if (nl >= 1e-12 && ok) {\n"
+    "      N /= nl;\n"
+    "      vec3 l = k48.xyz + tu[0].z * vv; float ll = length(l);\n"
+    "      o_tl = ll > 1e-6 ? dot(N, l) / ll : 0.0; o_tf = dot(N, vv) + (k47.y > 0.5 ? 4.0 : 0.0); o_nrm = pn(N);\n"
+    "      vec3 ex = vec3(0.0); float bs = 0.0, vs = 0.0;\n"
+    "      if (tu[0].x < 0.5 && k49.w > 0.5) { float b = (tu[0].w - dot(N, k49.xyz)) / (1.0 + tu[0].w); if (b > 0.0) { vec3 q = k50.rgb * b * tu[1].x; ex += q; bs += q.r + q.g + q.b; } }\n"
+    "      if (tu[1].y > 0.0 && tu[0].x < 0.5) { float d = dot(N, tu[2].xyz); if (d > 0.0) { vec3 q = tu[3].rgb * tu[1].y * d; ex += q; vs += q.r + q.g + q.b; } }\n"
+    "      if (tu[1].z > 0.0) { vec3 dd = tu[4].xyz - vi; float d = length(dd); float wr = d > 1e-6 ? dot(N, dd) / d * 0.5 + 0.5 : 1.0; float at = tu[1].z * wr / (1.0 + d * d / (tu[1].w * tu[1].w)) * (tu[0].x > 0.5 ? tu[2].w : 1.0); vec3 q = tu[5].rgb * at; ex += q; vs += q.r + q.g + q.b; }\n"
+    "      uvec3 e = uvec3(clamp(ivec3(ex * 255.0 + 0.5), 0, 255)); uint pk2 = e.x | (e.y << 8) | (e.z << 16);\n"
+    "      if (bs > 0.0) pk2 |= uint(int(bs / (bs + vs) * 255.0 + 0.5)) << 24;\n"
+    "      o_ext = pk2;\n"
+    "    }\n"
+    "  }\n"
+    "}\n";
+static const char* GR_FS = "#version 330 core\nout vec4 c;\nvoid main(){ c = vec4(0.0); }\n";
+typedef void (__stdcall *T_grTfv)(GLuint, GLsizei, const GLchar* const*, GLenum);
+typedef void (__stdcall *T_grTfb)(GLenum);
+typedef void (__stdcall *T_grTfe)(void);
+typedef void (__stdcall *T_grBbr)(GLenum, GLuint, GLuint, GLintptr, GLsizeiptr);
+typedef void (__stdcall *T_grTexb)(GLenum, GLenum, GLuint);
+typedef void (__stdcall *T_grAip)(GLuint, GLint, GLenum, GLsizei, const void*);
+typedef void (__stdcall *T_grGbs)(GLenum, GLintptr, GLsizeiptr, void*);
+static T_grTfb gr_tfb = nullptr; static T_grTfe gr_tfe = nullptr; static T_grBbr gr_bbr = nullptr; static T_grGbs gr_gbs = nullptr;
+typedef void (__stdcall *T_grCbs)(GLenum, GLenum, GLintptr, GLintptr, GLsizeiptr);
+static T_grCbs gr_cbs = nullptr; static T_grTexb gr_texb = nullptr; static GLuint gr_sb = 0; static size_t gr_pbcap = 0; static int gr_safe_v = -1;
+static bool gr_safe() {   // TTT_GR_SAFE: meshes by GPU copy; prims 6 = new buffer each flush and vertex buffer ring (default), 5 = only the new prim buffer, 4 = ring of 8 by copy, 1 = copy into one buffer, 3 = ring written by the CPU and 0 = renamed (both lost on Intel with early flush)
+    if (gr_safe_v < 0) { const char* e = getenv("TTT_GR_SAFE"); gr_safe_v = gr_cbs ? (e && *e ? atoi(e) : 6) : 0; printf("gpu_res: subida segura modo %d\n", gr_safe_v); }
+    return gr_safe_v > 0;
+}
+static GLuint gr_prog = 0, gr_vao = 0, gr_mb = 0, gr_pb = 0, gr_tx[2] = {0, 0};
+static GLint gr_utmv = -1, gr_unp = -1, gr_ucb = -1, gr_utu = -1, gr_ubb = -1;
+static uint64_t gr_fs[4];   // flush cycles: index move, uploads, transform pass, check
+static GLuint gr_sh(GLenum ty, const char* src) {
+#ifndef _WIN32
+    std::string es;   // GLES 3.2: same header as the other programs, and buffer samplers have no default precision
+    if (gl_is_es()) { es = gl_es_src(src); size_t k = es.find("precision highp float;\n"); if (k != std::string::npos) es.insert(k, "precision highp samplerBuffer;\n"); src = es.c_str(); }
+#endif
+    GLuint s = glCreateShader(ty); glShaderSource(s, 1, &src, nullptr); glCompileShader(s);
+    GLint ok = 0; glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) { char lg[1024]; glGetShaderInfoLog(s, sizeof(lg), nullptr, lg); printf("gpu_res: error compilando: %s\n", lg); glDeleteShader(s); return 0; }
+    return s;
+}
+static bool gr_gl() {
+    if (gr_ok >= 0) return gr_ok > 0;
+    gr_ok = 0;
+    T_grTfv tfv = (T_grTfv)gl_proc("glTransformFeedbackVaryings"); T_grTexb texb = (T_grTexb)gl_proc("glTexBuffer"); T_grAip aip = (T_grAip)gl_proc("glVertexAttribIPointer");
+    gr_tfb = (T_grTfb)gl_proc("glBeginTransformFeedback"); gr_tfe = (T_grTfe)gl_proc("glEndTransformFeedback"); gr_bbr = (T_grBbr)gl_proc("glBindBufferRange"); gr_gbs = (T_grGbs)gl_proc("glGetBufferSubData");
+    if (!tfv || !texb || !aip || !gr_tfb || !gr_tfe || !gr_bbr) { printf("gpu_res: faltan funciones GL, sigo por CPU\n"); return false; }
+    GLuint a = gr_sh(GL_VERTEX_SHADER, GR_VS), b = gr_sh(GL_FRAGMENT_SHADER, GR_FS);
+    if (!a || !b) return false;
+    GLuint p = glCreateProgram(); glAttachShader(p, a); glAttachShader(p, b);
+    static const GLchar* vr[] = {"o_pos", "o_uv", "o_col", "o_tl", "o_tf", "o_tint", "o_ext", "o_tp", "o_wd", "o_wc", "o_wet", "o_wpad", "o_nrm", "o_lgt", "o_p"};
+    tfv(p, 15, vr, GL_INTERLEAVED_ATTRIBS);
+    glLinkProgram(p); glDeleteShader(a); glDeleteShader(b);
+    GLint ok = 0; glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) { char lg[1024]; glGetProgramInfoLog(p, sizeof(lg), nullptr, lg); printf("gpu_res: error enlazando: %s\n", lg); glDeleteProgram(p); return false; }
+    gr_prog = p;
+    GLint cur = 0; glGetIntegerv(GL_CURRENT_PROGRAM, &cur);
+    glUseProgram(p);
+    glUniform1i(glGetUniformLocation(p, "gm"), 20); glUniform1i(glGetUniformLocation(p, "gp"), 21);
+    gr_utmv = glGetUniformLocation(p, "tmv"); gr_unp = glGetUniformLocation(p, "np"); gr_ucb = glGetUniformLocation(p, "cbase"); gr_utu = glGetUniformLocation(p, "tu"); gr_ubb = glGetUniformLocation(p, "bbase");
+    glUseProgram((GLuint)cur);
+    GLint mx = 0; glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &mx);
+    if (mx < 65536) mx = 65536;
+    gr_mcap = (uint32_t)std::min<int64_t>(1 << 18, (int64_t)mx / GR_MT); gr_pcap = (uint32_t)std::min<int64_t>(4096, (int64_t)mx / GR_PT);
+    GLint vao = 0, ab = 0, at = 0; glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao); glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &ab); glGetIntegerv(GL_ACTIVE_TEXTURE, &at);
+    glGenVertexArrays(1, &gr_vao); glGenBuffers(1, &gr_mb); glGenBuffers(1, &gr_pb); glGenBuffers(1, &gr_sb);
+    gr_cbs = (T_grCbs)gl_proc("glCopyBufferSubData"); gr_texb = texb; gr_pbcap = 16 * GR_PT;
+    glBindVertexArray(gr_vao); (void)aip;
+    glBindBuffer(GL_TEXTURE_BUFFER, gr_mb); glBufferData(GL_TEXTURE_BUFFER, (GLsizeiptr)gr_mcap * GR_MT * 16, nullptr, GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_TEXTURE_BUFFER, gr_pb); glBufferData(GL_TEXTURE_BUFFER, 16 * GR_PT, nullptr, GL_STREAM_DRAW);
+    glGenTextures(2, gr_tx);
+    GLuint bufs[2] = {gr_mb, gr_pb};
+    for (int i = 0; i < 2; i++) { glActiveTexture(GL_TEXTURE0 + 20 + i); glBindTexture(GL_TEXTURE_BUFFER, gr_tx[i]); texb(GL_TEXTURE_BUFFER, GL_RGBA32F, bufs[i]); }
+    glBindBuffer(GL_TEXTURE_BUFFER, 0);
+    glActiveTexture((GLenum)at); glBindVertexArray((GLuint)vao); glBindBuffer(GL_ARRAY_BUFFER, (GLuint)ab);
+    gr_ok = 1;
+    printf("gpu_res: listo (mallas hasta %u vertices, %u prims por vaciado, texel max %d)\n", gr_mcap, gr_pcap, mx);
+    fflush(stdout);
+    return true;
+}
+// at the flush, CPU vertices already in gv_vtx: indices and bases of the resident jobs move after them, then one TF pass fills the tail
+static GLuint gr_pr[8], gr_txr[8]; static size_t gr_prcap[8] = {0, 0, 0, 0, 0, 0, 0, 0}; static int gr_ri = -1;
+static void gr_pb_up() {   // prims + constants of this flush; Intel loses a renamed buffer texture once the GPU runs during the frame
+    size_t nb = gr_pt.size() * 4;
+    if (!gr_safe()) { glBindBuffer(GL_TEXTURE_BUFFER, gr_pb); glBufferData(GL_TEXTURE_BUFFER, (GLsizeiptr)nb, gr_pt.data(), GL_STREAM_DRAW); return; }
+    if (gr_safe_v >= 5) {   // fresh buffer and buffer texture each flush: nothing in flight is ever written or renamed; GL frees the old pair once the GPU is done
+        gr_ri = (gr_ri + 1) & 7;
+        if (gr_prcap[gr_ri]) { glDeleteTextures(1, &gr_txr[gr_ri]); glDeleteBuffers(1, &gr_pr[gr_ri]); }
+        glGenBuffers(1, &gr_pr[gr_ri]); glGenTextures(1, &gr_txr[gr_ri]); gr_prcap[gr_ri] = 1;
+        glBindBuffer(GL_TEXTURE_BUFFER, gr_pr[gr_ri]); glBufferData(GL_TEXTURE_BUFFER, (GLsizeiptr)nb, gr_pt.data(), GL_STREAM_DRAW);
+        GLenum pa = gls.at; gls_unit(GL_TEXTURE0 + 21); glBindTexture(GL_TEXTURE_BUFFER, gr_txr[gr_ri]); gr_texb(GL_TEXTURE_BUFFER, GL_RGBA32F, gr_pr[gr_ri]); gls_unit(pa);
+        return;
+    }
+    GLuint b = gr_pb, tx = gr_tx[1]; size_t* cap = &gr_pbcap;
+    if (gr_safe_v >= 3) {   // ring: each buffer is written again only 8 flushes later
+        if (gr_ri < 0) { glGenBuffers(8, gr_pr); glGenTextures(8, gr_txr); for (auto& c : gr_prcap) c = 0; gr_ri = 0; }
+        gr_ri = (gr_ri + 1) & 7; b = gr_pr[gr_ri]; tx = gr_txr[gr_ri]; cap = &gr_prcap[gr_ri];
+    }
+    GLenum pa = gls.at; gls_unit(GL_TEXTURE0 + 21);
+    glBindBuffer(GL_TEXTURE_BUFFER, b);
+    if (nb > *cap) { *cap = std::max<size_t>(nb + nb / 2, 1u << 20); glBufferData(GL_TEXTURE_BUFFER, (GLsizeiptr)*cap, nullptr, GL_DYNAMIC_DRAW); glBindTexture(GL_TEXTURE_BUFFER, tx); gr_texb(GL_TEXTURE_BUFFER, GL_RGBA32F, b); }
+    else glBindTexture(GL_TEXTURE_BUFFER, tx);
+    if (gr_safe_v == 3) glBufferSubData(GL_TEXTURE_BUFFER, 0, (GLsizeiptr)nb, gr_pt.data());
+    else { glBindBuffer(0x8F36, gr_sb); glBufferData(0x8F36, (GLsizeiptr)nb, gr_pt.data(), GL_STREAM_DRAW); gr_cbs(0x8F36, GL_TEXTURE_BUFFER, 0, 0, (GLsizeiptr)nb); glBindBuffer(0x8F36, 0); }
+    gls_unit(pa);
+}
+static GLuint gv_ring[8]; static int gv_ri = -1;
+static void gv_next_vbo() {   // the vertex buffer the transform feedback writes is renamed only 8 flushes later (Intel reused a renamed one still in flight)
+    if (gv_ri < 0) { glGenBuffers(8, gv_ring); gv_ri = 0; }
+    gv_ri = (gv_ri + 1) & 7; gv_vbo = gv_ring[gv_ri];
+    glBindVertexArray(gv_vao); glBindBuffer(GL_ARRAY_BUFFER, gv_vbo); glr_layout(0); glBindVertexArray(glr_vao);
+}
+static void gr_run(size_t S) {
+    uint64_t t0 = perf_clock();
+    for (int qi : gr_jobs) {
+        Job& q = queue[(size_t)qi];
+        q.x0 += (int)S;
+        uint32_t* ix = gv_idx.data() + q.y0;
+        for (int k = 0; k < q.y1; k++) ix[k] += (uint32_t)S;
+    }
+    uint64_t t1 = perf_clock(); gr_fs[0] += t1 - t0;
+    if (!gr_up.empty()) {
+        glBindBuffer(GL_TEXTURE_BUFFER, gr_mb);
+        if (gr_safe()) {
+            glBindBuffer(0x8F36, gr_sb); glBufferData(0x8F36, (GLsizeiptr)(gr_mstage.size() * 4), gr_mstage.data(), GL_STREAM_DRAW);
+            for (const GrUp& u : gr_up) gr_cbs(0x8F36, GL_TEXTURE_BUFFER, (GLintptr)u.off * 4, (GLintptr)u.slot * GR_MT * 16, (GLsizeiptr)u.n * GR_MT * 16);
+            glBindBuffer(0x8F36, 0);
+        } else for (const GrUp& u : gr_up) glBufferSubData(GL_TEXTURE_BUFFER, (GLintptr)u.slot * GR_MT * 16, (GLsizeiptr)u.n * GR_MT * 16, gr_mstage.data() + u.off);
+    }
+    size_t pn = (size_t)gr_np * GR_PT * 4;
+    gr_pt.resize(pn); gr_pt.insert(gr_pt.end(), gr_ct.begin(), gr_ct.begin() + (size_t)gr_nc * GR_CT * 4);   // vertex constants after the prims, one buffer
+    GLint bb0 = (GLint)(gr_pt.size() / 4);
+    if (!gr_bt.empty()) gr_pt.insert(gr_pt.end(), gr_bt.begin(), gr_bt.end());
+    gr_pb_up();
+    glBindBuffer(GL_TEXTURE_BUFFER, 0);
+    glBindVertexArray(gr_vao);
+    glUseProgram(gr_prog); glUniform1i(gr_utmv, tmap_variant()); glUniform1i(gr_unp, (GLint)gr_np); glUniform1i(gr_ucb, (GLint)(gr_np * GR_PT)); glUniform4fv(gr_utu, 6, gr_tu); glUniform1i(gr_ubb, bb0);
+    uint64_t t2 = perf_clock(); gr_fs[1] += t2 - t1;
+    glEnable(GL_RASTERIZER_DISCARD);
+    gr_bbr(GL_TRANSFORM_FEEDBACK_BUFFER, 0, gv_vbo, (GLintptr)(S * sizeof(VtxGL)), (GLsizeiptr)(gr_nv * sizeof(VtxGL)));
+    gr_tfb(GL_POINTS); glDrawArrays(GL_POINTS, 0, (GLsizei)gr_nv); gr_tfe();
+    gr_bbr(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0, 0, 0);
+    glDisable(GL_RASTERIZER_DISCARD);
+    glUseProgram(glr_prog);   // the flush draws with glr_prog from its start (no glGet: a sync point with threaded drivers)
+    glBindBuffer(GL_ARRAY_BUFFER, gv_vbo);
+    uint64_t t3 = perf_clock(); gr_fs[2] += t3 - t2;
+    if (gr_refok && gr_gbs && gr_ref.size() >= gr_nv) {
+        static std::vector<VtxGL> rb; rb.resize(gr_nv);
+        gr_gbs(GL_ARRAY_BUFFER, (GLintptr)(S * sizeof(VtxGL)), (GLsizeiptr)(gr_nv * sizeof(VtxGL)), rb.data());
+        double dp = 0, du = 0, dv = 0; int dc = 0; uint32_t nc = 0, nb = 0;
+        for (uint32_t j = 0; j < gr_nv; j++) {
+            const VtxGL &r = gr_ref[j], &g = rb[j];
+            if (!(r.w > 1e-4f) || !(g.w > 1e-4f)) { if ((r.w > 1e-4f) != (g.w > 1e-4f)) nb++; continue; }
+            dp = std::max(dp, (double)std::max(std::fabs(r.x / r.w - g.x / g.w), std::max(std::fabs(r.y / r.w - g.y / g.w), std::fabs(r.z / r.w - g.z / g.w))));
+            du = std::max(du, (double)std::max(std::fabs(r.u - g.u), std::fabs(r.v - g.v)));
+            float pl = std::fabs(r.px) + std::fabs(r.py) + std::fabs(r.pz) + 1.0f;
+            dv = std::max(dv, (double)((std::fabs(r.px - g.px) + std::fabs(r.py - g.py) + std::fabs(r.pz - g.pz)) / pl));
+            int mc = 0; for (int k = 0; k < 4; k++) mc = std::max(mc, std::abs((int)((r.col >> (8 * k)) & 255) - (int)((g.col >> (8 * k)) & 255)));
+            dc = std::max(dc, mc); if (mc > 1) nc++;
+        }
+        gr_st[8]++;
+        printf("gpu_res: verificacion %llu: %u vertices, posicion max %.6f, uv max %.6f, color max %d (%u con mas de 1), vista max %.6f, detras distinto %u\n",
+               (unsigned long long)gr_st[8], gr_nv, dp, du, dc, nc, dv, nb);
+        fflush(stdout);
+        gr_cn++; gr_cnext = sc_frame + 30;
+    }
+    gr_fs[3] += perf_clock() - t3;
+    gr_st[10] += perf_clock() - t0;
+}
+static void gr_fq_clear() {   // GL side, the packet just run (fq); the decode-side end of the batch is in pk_pack
+    gr_nv = gr_np = gr_nc = 0; gr_refok = false;
+    gr_pt.clear(); gr_ct.clear(); gr_mstage.clear(); gr_up.clear(); gr_jobs.clear(); gr_bt.clear();
+    gr_ref.clear(); gr_smp.clear(); gr_so.clear(); gr_sn.clear(); gr_ft.clear();
+}
+static int glr_ef_var = -1; static size_t glr_ef_p = 0;   // TTT_GL_EARLY_FLUSH: hand the GL work to the GPU during the frame, not only at the present (0 = old path)
+static void glr_early_flush(size_t n) {
+    if (glr_ef_var >= 0 && ab_live()) { const char* e = getenv("TTT_GL_EARLY_FLUSH"); glr_ef_var = e && *e ? atoi(e) : 1; }   // A/B runs flip it live
+    if (glr_ef_var < 0) { const char* e = getenv("TTT_GL_EARLY_FLUSH"); glr_ef_var = e && *e ? atoi(e) : 1; printf("gl: envio temprano a la GPU %s\n", glr_ef_var > 0 ? "activo" : "inactivo"); }
+    if (glr_ef_var <= 0) return;
+    glr_ef_p += n;
+    if (glr_ef_p >= 64) { glr_ef_p = 0; glFlush(); }
+}
+static inline int gq_cls(const Job& t, const TexState& e, int mainw, bool res) {
+    if (!t.d3 || t.cls == 1) return GQ_2D;
+    if (e.f.width < mainw) return GQ_SMALL;
+    if (t.fig || t.toon) return res ? (t.toon ? GQ_FIGRC : GQ_FIGR) : (t.toon ? GQ_FIG : GQ_FIGP);
+    return e.zwrite ? GQ_MAP : GQ_FX3;
+}
 static void glr_flush_queue() {
+    GqSpan gqs_;
+    GqSegFl gqf_;
+    struct LiteEnd { ~LiteEnd() { if (glr_lite_keep) { glr_lite_keep = false; if (glr_lite && gls.prog == glr_lite) glUseProgram(glr_prog); } } } lte_;
     GvTime gvt_(4);
     glr_dest_sync(fq.dest_n);   // the targets this flush meets (registered by psp_gpu_flush_by)
     PERF_SUB("vaciado GL");
-    if (!glr_init()) { glr_var = 0; gv_vtx.clear(); gv_idx.clear(); gv_x.clear(); gv_agv.clear(); printf("gl: no pude preparar el programa, sigo por software\n"); return; }
+    if (!glr_init()) { glr_var = 0; gv_vtx.clear(); gv_idx.clear(); gv_x.clear(); gv_agv.clear(); gr_fq_clear(); printf("gl: no pude preparar el programa, sigo por software\n"); return; }
+    gq_seg(1);
     static bool first_one = true;
     if (first_one) { first_one = false; printf("gl: primer vaciado por GPU, %d primitivas\n", (int)queue.size()); }
     int wst = -1;
@@ -4855,13 +5476,14 @@ static void glr_flush_queue() {
         static int dl = 0; static uint32_t dlf = 0;
         if (dl < 4 && n3 && !hz && chg_k > 0.5f && toon_fno - dlf > 120) { dl++; dlf = toon_fno; printf("carga: lote de efectos, cuadro %u: %d trabajos de escena (%d con Z, %d con mezcla), primero %u de %u, escenario en el cuadro %u, oscuridad %s; batalla %d, pase hecho %d, dividido %d, principal %d, split2 %d\n", (unsigned)toon_fno, n3, nzw, nbl, (unsigned)f3, (unsigned)queue.size(), (unsigned)cdk_scn_f, cdk_at != (size_t)-1 ? "se dibuja aqui" : "no se dibuja", (int)battle, (int)wat_done, (int)wat_split, (int)main_now(), psp_gpu_split2()); }
     } else { static int dl2 = 0; static uint32_t dlf2 = 0; if (dl2 < 6 && chg_k > 0.5f && toon_fno - dlf2 > 60 && !battle) { dl2++; dlf2 = toon_fno; printf("carga: cuadro %u con oscuridad %.2f pero sin batalla (agua estancada %d)\n", (unsigned)toon_fno, chg_k, wat_stale); } }
+    gq_seg(2);
     uint64_t gvu0 = perf_clock();
     const bool cpe = cp_on();
     auto wfig = [](const Job& q) { return q.toon || (patch_water_fig.val && q.fig); };   // a fighter for the water: with cel shading off the draws are fig, not toon
     const bool mixw = wt_enh && patch_wet_mixed.val && (toon_raw() == 3 || toon_raw() == 4);
     auto wmx = [mixw](const Job& q) { return mixw && !q.toon && q.fig; };   // Mixed modes: TTT fighters (no cel) also get the wet model
     { static int lm = -1; if ((int)mixw != lm) { lm = (int)mixw; printf("mojado: luchadores sin cel %s (modo cel %d)\n", mixw ? "con el modelo mojado" : "sin modelo mojado", toon_raw()); } }
-    if (!gv_vtx.empty()) {   // GPU vertex path: per-draw flags as the Job loop sets them, then one upload per flush
+    if (!gv_vtx.empty() || gr_nv) {   // GPU vertex path: per-draw flags as the Job loop sets them, then one upload per flush
         bool gw_fs = wat_fseen, gw_ss = wat_surfseen;
         if (gw) gw_fl.assign(queue.size(), 0);
         static std::vector<float> gwd;
@@ -4896,6 +5518,57 @@ static void glr_flush_queue() {
                 }
             }
             if (t.cls != 2) continue;
+            if (t.gr >= 0) {   // resident draw: the same flags from its samples, the shader applies them
+                const TexState& e = states[t.st_tex];
+                float wetv = (t.toon || wmx(t)) && wt_enh && rn_wet > 0.0f && t.d3 ? rn_wet : 0.0f;
+                if (gw && t.d3 && t.x1 > 0 && e.f.width >= mainw) {
+                    float* P = gr_pt.data() + (size_t)t.gr * GR_PT * 4;
+                    float wc = wat_mode != 2 && t.sv < 8 && wat_cam[t.sv] ? 1.0f : 0.0f;
+                    float kq[4]; bool q = wat_k(t, kq);
+                    uint32_t sn = gr_sn[t.gr]; const float* S = gr_smp.data() + (size_t)gr_so[t.gr] * 4;
+                    gwd.resize((size_t)sn + 1);
+                    float* wd = gwd.data();
+                    for (uint32_t k = 0; k < sn; k++) wd[k] = q ? WAT_SIGN * (kq[0] * S[4 * k] + kq[1] * S[4 * k + 1] + kq[2] * S[4 * k + 2] + kq[3] - wlv) : -1e4f;
+                    float wet = 0.0f;
+                    if (wfig(t)) {
+                        int who = t.who < 9 ? t.who : 0;
+                        wet = wat_wet[who]; gw_fs = true;
+                        if (wt_enh) wet = std::max(wet, rn_wet);
+                        WRing* r = nullptr; float kx[4], kz[4];
+                        if (q && who && wxz_ok) {
+                            r = &wr_f[who];
+                            if (r->f != toon_fno) { *r = {}; r->f = toon_fno; r->y0 = 1e30f; r->y1 = -1e30f; r->x0 = r->z0 = 1e30; r->x1 = r->z1 = -1e30; }
+                            wat_kg(t, gxz[0], kx); wat_kg(t, gxz[1], kz);
+                        }
+                        for (uint32_t k = 0; k < sn; k++) {
+                            const float* g = S + 4 * k; double wv = g[3];
+                            float wy = wd[k] * WAT_SIGN + wlv;
+                            if (r) {
+                                r->y0 = std::min(r->y0, wy); r->y1 = std::max(r->y1, wy);
+                                if (std::fabs(wd[k]) < 2.5f) {
+                                    double x = kx[0] * g[0] + kx[1] * g[1] + kx[2] * g[2] + kx[3], z = kz[0] * g[0] + kz[1] * g[1] + kz[2] * g[2] + kz[3];
+                                    r->sx += x * wv; r->sz += z * wv; r->n += wv; r->x0 = std::min(r->x0, x); r->x1 = std::max(r->x1, x); r->z0 = std::min(r->z0, z); r->z1 = std::max(r->z1, z);
+                                }
+                            }
+                            long iv = (long)(wv + 0.5);
+                            wat_st.fighter += iv; if (wd[k] > 0) wat_st.fsub += iv; if (who) { wat_sub[who][1] += wv; if (wd[k] > 0) wat_sub[who][0] += wv; }
+                            if (q) { wat_st.fy0 = std::min(wat_st.fy0, wy); wat_st.fy1 = std::max(wat_st.fy1, wy); }
+                        }
+                    }
+                    uint8_t fl = gw_tail(t, e, wd, (int)sn, q, wc, gw_mk(t, e));
+                    gw_fl[qi] = fl | 16;
+                    if (fl & 1) { uint32_t nt = (uint32_t)t.y1 / 3; wat_st.surf += nt; if (e.blend) wat_st.surf_bl += nt; if (e.zwrite) wat_st.surf_zw += nt; if (e.ztest) wat_st.surf_zt += nt; if (gw_fs) wat_st.after += nt; else wat_st.before += nt; }
+                    bool use = q && sn && wd[0] != -1e4f;
+                    P[44 * 4 + 1] = use ? 1.0f : 0.0f; P[44 * 4 + 2] = wc;
+                    for (int k = 0; k < 3; k++) P[45 * 4 + k] = WAT_SIGN * kq[k];
+                    P[45 * 4 + 3] = WAT_SIGN * (kq[3] - wlv);
+                    wetv = t.toon || wmx(t) ? wet : 0.0f;
+                }
+                float sc3 = (t.d3 && e.f.width >= 480 * scale_int()) ? 1.0f : 0.0f;
+                bool ad = e.blend && ((e.bmode >> 4) & 15) == 10;
+                gr_job_k(t.gr, sc3, sc3 > 0 && !ad && !t.toon ? (mon && t.vh == mvh ? 1.0f : 0.25f) : 0.0f, wetv);
+                continue;
+            }
             if (gw && t.d3 && t.x1 > 0 && states[t.st_tex].f.width >= mainw) {
                 const TexState& e = states[t.st_tex];
                 float wc = wat_mode != 2 && t.sv < 8 && wat_cam[t.sv] ? 1.0f : 0.0f;
@@ -4943,22 +5616,34 @@ static void glr_flush_queue() {
         if (cpe) cp_gj[11] += perf_clock() - gvu0;
         glBindVertexArray(gv_vao);
         {
-            size_t at = vr_put(gv_vtx.data(), gv_vtx.size() * sizeof(VtxGL));
+            // resident draws (gr_nv): the transform feedback pass writes their vertices after the CPU ones, into gv_vbo (not the ring)
+            size_t at = gr_nv ? (size_t)-1 : vr_put(gv_vtx.data(), gv_vtx.size() * sizeof(VtxGL));
             static GLuint gv_on = 0; static size_t gv_at = 0;   // what gv_vao's attributes point at now
             if (at != (size_t)-1) { glBindBuffer(GL_ARRAY_BUFFER, vr_buf); if (gv_on != vr_buf || gv_at != at) { glr_layout(at); gv_on = vr_buf; gv_at = at; } }
             else {
+                if (gr_ok > 0 && gr_safe() && gr_safe_v >= 6) { gv_next_vbo(); glBindVertexArray(gv_vao); gv_on = gv_vbo; gv_at = 0; }   // laid out by gv_next_vbo
                 glBindBuffer(GL_ARRAY_BUFFER, gv_vbo);
-                glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(gv_vtx.size() * sizeof(VtxGL)), gv_vtx.data(), GL_STREAM_DRAW);
+                if (gr_nv) {
+                    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((gv_vtx.size() + gr_nv) * sizeof(VtxGL)), nullptr, GL_STREAM_DRAW);
+                    if (!gv_vtx.empty()) glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(gv_vtx.size() * sizeof(VtxGL)), gv_vtx.data());
+                } else glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(gv_vtx.size() * sizeof(VtxGL)), gv_vtx.data(), GL_STREAM_DRAW);
                 if (gv_on != gv_vbo || gv_at != 0) { glr_layout(0); gv_on = gv_vbo; gv_at = 0; }
+                if (gr_nv) { gr_run(gv_vtx.size()); glBindVertexArray(gv_vao); }   // moves the resident indices (before the index upload below) and binds its own VAO
             }
         }
         glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(gv_idx.size() * 4), gv_idx.data(), GL_STREAM_DRAW);
         glBindVertexArray(glr_vao);
     }
+    gq_seg(3);
     uint64_t gvu1 = perf_clock(); gv_t[5] += gvu1 - gvu0;
+    glr_lite_keep = glr_lite_on() && gl_pu1i && gl_pu1f;
+    { static int id = perf_sub_id("vaciado: subida"); perf_sub_add(id, gvu1 - gvu0); }
     bool scr_fade = gsn.scr_fade;   // a screen fade slot of the game is drawing (read when packing: pk_snap)
+    uint64_t fl_cp = 0, fl_dr = 0, fl_mx = 0, wj_c = 0, wj_s[8] = {0, 0, 0, 0, 0, 0, 0, 0}; size_t wj_i = 0;
     for (size_t i = 0; i < queue.size(); i++) {
         const Job& t = queue[i];
+        uint64_t jsg[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        struct WjT { uint64_t t0; uint64_t& c; size_t& wi; size_t i; uint64_t* sg; uint64_t* so; ~WjT() { uint64_t d = perf_clock() - t0; if (d > c) { c = d; wi = i; for (int k = 0; k < 8; k++) so[k] = sg[k]; } } } wjt_{perf_clock(), wj_c, wj_i, i, jsg, wj_s};
         CpJob cpj_(t.cls);
         if (cpe && !t.cls) cp_tj[t.d3 ? 4 : 5]++;
         LjT ljt_(cpe && t.cls != 2 && !t.d3);
@@ -5009,14 +5694,20 @@ static void glr_flush_queue() {
             else if (b != dd && (ol_dirty || ol_last_b != b)) { tpk(7); ol_last_b = b; ol_dirty = false; glr_draw_batch(); ol_pass(dd, b); st_prev = 0xFFFFFFFFu; tpk(3); }
         }
         if (ljt_.t0) { ljt_.ex = cp_tj[0] + cp_tj[1] + cp_tj[2] + cp_tj[3] + cp_tj[7] - ljp; cp_lj[2] += perf_clock() - ljt_.t0 - ljt_.ex; }
+        jsg[0] = perf_clock() - wjt_.t0;
+        if (t.st_tex != st_prev && glr_mt_try(st_prev, t.st_tex, t, mainw, battle)) st_prev = t.st_tex;
         if (t.st_tex != st_prev) {
             if (ljt_.t0) lj_cmp(st_prev, t.st_tex);
-            uint64_t cs0 = cpe ? perf_clock() : 0;
+            else if (cpe && t.d3) g3_cmp(st_prev, t.st_tex, t, mainw);
+            uint64_t da[4]; memcpy(da, glr_db_acc, sizeof da);
+            uint64_t cs0 = perf_clock();
             glr_draw_batch();
-            uint64_t cs1 = cpe ? perf_clock() : 0;
+            uint64_t cs1 = perf_clock();
+            for (int k = 0; k < 4; k++) jsg[4 + k] = glr_db_acc[k] - da[k];
             glr_state(states[t.st_tex]);
-            uint64_t cs2 = cpe ? perf_clock() : 0;
+            uint64_t cs2 = perf_clock();
             olb_apply(states[t.st_tex], mainw, battle);
+            jsg[1] = cs1 - cs0; jsg[2] = cs2 - cs1; jsg[3] = perf_clock() - cs2;
             if (glr_current == ol_last_b) ol_dirty = true;
             if (dump) glr_dump(states[t.st_tex]);
             st_prev = t.st_tex;
@@ -5028,7 +5719,7 @@ static void glr_flush_queue() {
         float scene3d = (t.d3 && e.f.width >= 480 * scale_int()) ? 1.0f : 0.0f;   // map/scene draw on the main target (lightning flash)
         bool kmap = mon && scene3d > 0 && !t.toon && !t.cls && t.vh == mvh && !(e.blend && ((e.bmode >> 4) & 15) == 10);
         bool kdk = scene3d > 0 && !t.toon && !t.cls && !(e.blend && ((e.bmode >> 4) & 15) == 10);   // scenery for the charge darkening (additive effects and auras stay bright)
-        gq_next = t.toon ? GQ_FIG : (!t.d3 || t.cls == 1) ? GQ_2D : e.zwrite ? GQ_MAP : GQ_FX3;
+        gq_next = gq_cls(t, e, mainw, false);
         auto olbj = [&](const Job& t) {   // outline box: every draw of an outlined layer, merged GPU jobs included
         if (olb_on() && t.d3 && t.cls != 1 && !e.cleared && e.f.width >= mainw && (t.fig || (e.stest && (ol_ids[((e.stst >> 8) & 0x7F) >> 4] >> (((e.stst >> 8) & 0x7F) & 15)) & 1))) {
             float bw = (float)e.f.width, bh = (float)(512 * scale_int());
@@ -5169,35 +5860,52 @@ static void glr_flush_queue() {
             glr_draw_batch();
             if (cpe) cg[2] = perf_clock();
             size_t ib = (size_t)t.y0, ni = (size_t)t.y1;
+            bool hgr = t.gr >= 0;
+            static int mgl = -1; if (mgl < 0) { const char* e = getenv("TTT_MG_LITE"); mgl = e && *e ? atoi(e) : 1; }
+            auto gplain = [&](const Job& q) {   // a static map group: the per-vertex flags of the lite check come from its row
+                if (q.gr < 0 || q.toon || q.fig || mgl <= 0) return false;
+                const float* P = gr_pt.data() + (size_t)q.gr * GR_PT * 4;
+                float tf = P[42 * 4 + 3], pf = P[43 * 4 + 3], wet = P[44 * 4], wu = P[44 * 4 + 1];
+                return !(wet > 0.0f || pf > 0.5f || (pf > 0.2f && glr_chg_x > 0.0f) || wu > 0.5f || (tf > 0.5f && glr_bolt_w != 0.0f));
+            };
+            bool gpl = hgr && gplain(t);
             while (i + 1 < queue.size() && i + 1 != cdk_at) {
                 const Job& q = queue[i + 1];
                 if (q.cls != 2 || q.st_tex != t.st_tex || q.sv != t.sv || (size_t)q.y0 != ib + ni) break;
+                gpl = gpl && gplain(q);
+                hgr |= q.gr >= 0;
                 if (olb_merge()) olbj(q);
                 gst(q);
                 ni += (size_t)q.y1; i++;
                 if (cpe) cp_gj[8]++;
             }
             if (cpe) cg[3] = perf_clock();
-            glr_pend_copy(gv_vtx.data(), gv_idx.data() + ib, ni);
+            uint64_t dc0 = perf_clock();
+            if (hgr) { if ((glr_pend_abs || glr_pend_self) && glr_current) glr_copy_box(glr_current, 0, 0, (float)glr_current->w, (float)glr_current->h); glr_pend_abs = glr_pend_self = false; }
+            else glr_pend_copy(gv_vtx.data(), gv_idx.data() + ib, ni);
+            fl_cp += perf_clock() - dc0;
             if (cpe) cg[4] = perf_clock();
-            gq_cat = glr_st_soft ? GQ_SHD : gq_next;
+            gq_cat = glr_st_soft ? (int)GQ_SHD : gq_cls(t, e, mainw, hgr);
             GqZone gqz_(gq_cat);
-            bool lite = glr_st_lite && glr_lite_on() && glr_vtx_plain(gv_vtx.data() + t.x0, (size_t)(queue[i].x0 + queue[i].x1 - t.x0));
-            bool litec = !lite && glr_st_litec && glr_litec_on() && glr_vtx_plain(gv_vtx.data() + t.x0, (size_t)(queue[i].x0 + queue[i].x1 - t.x0), false);
+            bool lite = glr_st_lite && glr_lite_on() && (hgr ? gpl : glr_vtx_plain(gv_vtx.data() + t.x0, (size_t)(queue[i].x0 + queue[i].x1 - t.x0)));
+            bool litec = !lite && !hgr && glr_st_litec && glr_litec_on() && glr_vtx_plain(gv_vtx.data() + t.x0, (size_t)(queue[i].x0 + queue[i].x1 - t.x0), false);   // resident vertices are only on the GPU
             if (cpe) cg[5] = perf_clock();
-            glr_draw_n++; if (lite) { glr_lite_n++; glUseProgram(glr_lite); } else if (litec) { glr_litec_n++; glr_litec_use(); }
-            gq_area(gq_cat, gv_vtx.data(), gv_idx.data() + ib, ni);
+            glr_draw_n++; if (lite) glr_lite_n++; else if (litec) glr_litec_n++;
+            if (litec) glr_litec_use(); else if (glr_lite_keep) glr_use_draw(lite); else if (lite) glUseProgram(glr_lite);
+            if (!hgr) gq_area(gq_cat, gv_vtx.data(), gv_idx.data() + ib, ni);
             if (cpe) cg[6] = perf_clock();
             bool wmask = wat_enh && psp_map_wimm && t.wsf && !t.sv && t.d3 && e.f.width >= mainw;
             if (wmask) { gw_mask.push_back({ib, ni, (int)t.st_tex}); wsf_frame += (int)(ni / 3); }
             occ_touch();
+            uint64_t dd0 = perf_clock();
             if (!(wmask && toon_fno - wat_enh_ok <= 2u)) {   // the shader draws the water: no BT3 normal-map surface
                 glBindVertexArray(gv_vao);
                 glDrawElements(GL_TRIANGLES, (GLsizei)ni, GL_UNSIGNED_INT, (const void*)(ib * 4));
                 if (kk_rec && glr_current == kk_d) { glBindFramebuffer(GL_FRAMEBUFFER, kk_fbo); glDrawElements(GL_TRIANGLES, (GLsizei)ni, GL_UNSIGNED_INT, (const void*)(ib * 4)); glBindFramebuffer(GL_FRAMEBUFFER, dfbo(glr_current)); }
                 glBindVertexArray(glr_vao);
             }
-            if (lite || litec) glUseProgram(glr_prog);
+            { uint64_t dd = perf_clock() - dd0; fl_dr += dd; if (dd > fl_mx) fl_mx = dd; }
+            if (litec || (lite && !glr_lite_keep)) glUseProgram(glr_prog);
             if (cpe) {
                 cp_gj[1] += (cg[1] - cg[0]) + (cg[3] - cg[2]); cp_gj[6] += cg[2] - cg[1]; cp_gj[2] += cg[4] - cg[3];
                 cp_gj[3] += cg[5] - cg[4]; cp_gj[4] += cg[6] - cg[5]; cp_gj[5] += perf_clock() - cg[6]; cp_gj[7]++;
@@ -5301,7 +6009,22 @@ static void glr_flush_queue() {
             }
         }
     }
+    glr_lite_keep = false; if (glr_lite && gls.prog == glr_lite) glUseProgram(glr_prog);
+    gq_seg(4);
     uint64_t gvu2 = perf_clock(); gv_t[6] += gvu2 - gvu1;
+    { static int id = perf_sub_id("vaciado: dibujos"); perf_sub_add(id, gvu2 - gvu1); }
+    if (gvu2 - gvu1 > 9000000ull && wj_i < queue.size()) {   // a slow flush: which job took the time (about 3 ms)
+        static int vl = 0;
+        if (vl < 40) {
+            vl++;
+            const Job& w = queue[wj_i]; const TexState& we = states[w.st_tex];
+            printf("vaciado lento: dibujos %.2f M ciclos en %u trabajos (copias %.2f, llamadas %.2f) | el mas lento %u: %.2f M (antes del estado %.2f, lote previo %.2f [copia %.2f, subida %.2f, dibujo %.2f, %d vertices], estado %.2f, borde %.2f), clase %d, 3D %d, cel %d, luchador %d, textura %s0x%08X %dx%d f%d, destino 0x%08X ancho %d f%d, %d vertices\n",
+                   (gvu2 - gvu1) / 1e6, (unsigned)queue.size(), fl_cp / 1e6, fl_dr / 1e6, (unsigned)wj_i, wj_c / 1e6, wj_s[0] / 1e6, wj_s[1] / 1e6, wj_s[4] / 1e6, wj_s[5] / 1e6, wj_s[6] / 1e6, (int)wj_s[7], wj_s[2] / 1e6, wj_s[3] / 1e6, (int)w.cls, (int)w.d3, (int)w.toon, (int)w.fig,
+                   we.texture ? "" : "(sin) ", we.t.dir, we.t.w, we.t.h, (int)we.t.fmt, we.f.dir, (int)we.f.width, (int)we.f.fmt, (int)w.x1);
+            fflush(stdout);
+        }
+    }
+    { static int i0 = perf_sub_id("vaciado: copias de caja"), i1 = perf_sub_id("vaciado: llamadas de dibujo"), i2 = perf_sub_id("vaciado: dibujo mas lento"); perf_sub_add(i0, fl_cp); perf_sub_add(i1, fl_dr); perf_sub_add(i2, fl_mx); }
     glr_draw_batch();
     gv_t[7] += perf_clock() - gvu2;
     bool wk_now = (!glr_wvtx.empty() && wst >= 0) || !gw_mask.empty();
@@ -5333,6 +6056,7 @@ static void glr_flush_queue() {
     if (wk_now && patch_water_mask_keep.val && glr_current && glr_current->width >= mainw) { wk_save(glr_current); glUseProgram(glr_prog); glBindVertexArray(glr_vao); }
     glr_wvtx.clear();
     gv_vtx.clear(); gv_idx.clear(); gv_x.clear(); gv_agv.clear();
+    glr_early_flush(queue.size());
 }
 // GL side: runs one packed flush and recycles the packet
 static void glr_run_pkt(FlushPkt* p);
@@ -5355,7 +6079,7 @@ static void glr_run_pkt(FlushPkt* p) {
     gsn = fq.sn;
     if (gsn.cap_new) { gl_cap_fresh = true; gl_cap_zdone = false; }
     glr_flush_queue();
-    queue.clear(); states.clear(); gv_vtx.clear(); gv_idx.clear(); gv_x.clear(); gv_agv.clear();   // (the packet being run: fq)
+    queue.clear(); states.clear(); gv_vtx.clear(); gv_idx.clear(); gv_x.clear(); gv_agv.clear(); gr_fq_clear();   // (the packet being run: fq)
     std::swap(fq, *p);
     pk_give(p);
 }
@@ -5380,7 +6104,7 @@ static void bk_grab(DestGL* d, int k) {
     glr_resolve(d);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, d->fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, bk_fbo[k]);
-    glBlitFramebuffer(0, 0, d->w, d->h, 0, 0, d->w, d->h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    gx_blit(0, 0, d->w, d->h, 0, 0, d->w, d->h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     glBindFramebuffer(GL_FRAMEBUFFER, dfbo(d));
     if (sc) glEnable(GL_SCISSOR_TEST);
 }
@@ -5414,7 +6138,7 @@ static bool kk_begin(DestGL* d) {
     glDisable(GL_SCISSOR_TEST);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, d->fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, kk_fbo);
-    glBlitFramebuffer(0, 0, d->w, d->h, 0, 0, d->w, d->h, GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST);
+    gx_blit(0, 0, d->w, d->h, 0, 0, d->w, d->h, GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST);
     glBindFramebuffer(GL_FRAMEBUFFER, kk_fbo);
     glViewport(0, 0, d->w, d->h);
     glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_STENCIL_TEST);
@@ -5854,23 +6578,83 @@ static void glr_prewarm() {
     printf("gl: programas de los pases compilados por adelantado en %.0f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
+// benchmark totals (psp_gpu_bm): GPU ms of the sampled frames by zone, kept apart from the 300-frame log windows
+double psp_window_present_gpu(bool reset);
+static double bm_gq_ms[GQ_N], bm_gq_worst = 0; static long bm_gq_n = 0; static char bm_gl_name[256];
+std::string psp_gpu_bm(bool reset) {
+    if (reset) { for (auto& x : bm_gq_ms) x = 0; bm_gq_worst = 0; bm_gq_n = 0; bm_ts_ms = bm_ts_worst = 0; bm_ts_n = 0; bm_sp_ms = 0; bm_sp_n = 0; psp_window_present_gpu(true); return ""; }
+    std::string o = std::string("gl=") + (bm_gl_name[0] ? bm_gl_name : "?") + "\n";
+    if (!bm_gq_n) return o + "gpu_n=0\n";
+    char b[160]; double t = 0;
+    for (double x : bm_gq_ms) t += x;
+    snprintf(b, sizeof b, "gpu_n=%ld\ngpu_ms=%.2f\ngpu_worst=%.1f\n", bm_gq_n, t / bm_gq_n, bm_gq_worst); o += b;
+    if (bm_ts_n) { snprintf(b, sizeof b, "gpu_ts=%.2f\ngpu_ts_worst=%.1f\ngpu_ts_n=%ld\n", bm_ts_ms / bm_ts_n, bm_ts_worst, bm_ts_n); o += b; }
+    if (bm_sp_n) { double dz = 0; for (int z : {GQ_DRAW, GQ_FIG, GQ_MAP, GQ_FX3, GQ_2D, GQ_FIGR, GQ_FIGRC, GQ_FIGP, GQ_SMALL}) dz += bm_gq_ms[z]; snprintf(b, sizeof b, "gpu_sp=%.2f\ngpu_sp_draw=%.2f\n", bm_sp_ms / bm_sp_n, bm_gq_n ? dz / bm_gq_n : 0.0); o += b; }
+    double pr = psp_window_present_gpu(false); if (pr >= 0) { snprintf(b, sizeof b, "gpu_pres=%.2f\n", pr); o += b; }
+    for (int z = 0; z < GQ_N; z++) if (bm_gq_ms[z] > 0) { snprintf(b, sizeof b, "gpu_z=%s|%.2f\n", GQ_NOM[z], bm_gq_ms[z] / bm_gq_n); o += b; }
+    return o;
+}
 static void gq_frame() {
     if (!gq_tid_set) { gq_tid = std::this_thread::get_id(); gq_tid_set = true; return; }
+    if (!bm_gl_name[0]) { const char* r = (const char*)glGetString(GL_RENDERER), *v = (const char*)glGetString(GL_VERSION), *ve = (const char*)glGetString(GL_VENDOR); snprintf(bm_gl_name, sizeof bm_gl_name, "%s | %s | %s", ve ? ve : "?", r ? r : "?", v ? v : "?"); }
     if (gq_ok <= 0 || gq_active >= 0) return;
     if (gq_fin && gq_samp) { uint64_t t = perf_clock(); glFinish(); gq_ms[GQ_OUT] += (perf_clock() - t) / 1e6; gq_frames++; }
+    if (gq_cnt) {   // every frame: GPU timeline between two presents (all contexts, idle included when not GPU-bound)
+        int k = (int)(gq_rf & 15);
+        if (gq_ts_on[k]) {
+            GLint av = 0; gq_getiv(gq_ts[k], 0x8867, &av);
+            if (av) {
+                unsigned long long t = 0; gq_get64(gq_ts[k], 0x8866, &t);
+                if (gq_ts_last && t > gq_ts_last) { double ms = (t - gq_ts_last) / 1e6; if (ms < 1000.0) { bm_ts_ms += ms; bm_ts_n++; bm_ts_worst = std::max(bm_ts_worst, ms); } }
+                gq_ts_last = t;
+            } else gq_ts_last = 0;
+        }
+        gq_cnt(gq_ts[k], 0x8E28); gq_ts_on[k] = true;
+    }
+    gq_scp[gq_slot][0] = glr_copies - gq_scp[gq_slot][0]; gq_scp[gq_slot][1] = glr_copy_px - gq_scp[gq_slot][1];
     gq_slot = (gq_slot + 1) & 15;
-    int s = gq_slot;   // the oldest slot: 15 frames ago (the driver keeps several frames queued behind the window's present)
+    int s = gq_slot;
+    double pz[GQ_N] = {}, psg[64] = {}, pzt = -1;   // the oldest slot: 15 frames ago (the driver keeps several frames queued behind the window's present)
     if (gq_n[s]) {
         GLint av = 0; gq_getiv(gq_ids[s][gq_n[s] - 1], 0x8867, &av);
         if (!av) gq_lost++;
         else {
             double t = 0;
             double ta = 0;
-            for (int i = 0; i < gq_n[s]; i++) { unsigned long long ns = 0; gq_get64(gq_ids[s][i], 0x8866, &ns); gq_ms[gq_z[s][i]] += ns / 1e6; t += ns / 1e6; if (gq_z[s][i] == GQ_ATM) ta += ns / 1e6; }
+            for (int i = 0; i < gq_n[s]; i++) { unsigned long long ns = 0; gq_get64(gq_ids[s][i], 0x8866, &ns); gq_ms[gq_z[s][i]] += ns / 1e6; pz[gq_z[s][i]] += ns / 1e6; bm_gq_ms[gq_z[s][i]] += ns / 1e6; if (gq_zb[s][i] >= 0 && gq_zb[s][i] < gq_big_n) gq_big[gq_zb[s][i]].ms += ns / 1e6; t += ns / 1e6; if (gq_z[s][i] == GQ_ATM) ta += ns / 1e6; }
             if (ta > 0) { atab_ms[gq_ab[s]] += ta; atab_n[gq_ab[s]]++; }
-            gq_max = std::max(gq_max, t); gq_frames++;
+            gq_max = std::max(gq_max, t); gq_frames++; pzt = t;
+            bm_gq_worst = std::max(bm_gq_worst, t); bm_gq_n++;
         }
     }
+    if (gq_spn[s] >= 2) {
+        GLint av = 0; gq_getiv(gq_sp[s][gq_spn[s] - 1], 0x8867, &av);
+        if (av) { double t = 0; for (int i = 0; i + 1 < gq_spn[s]; i += 2) { unsigned long long a = 0, b = 0; gq_get64(gq_sp[s][i], 0x8866, &a); gq_get64(gq_sp[s][i + 1], 0x8866, &b); if (b > a) t += (b - a) / 1e6; } bm_sp_ms += t; bm_sp_n++; }
+    }
+    if (gq_sgn[s] >= 2) {
+        GLint av = 0; gq_getiv(gq_sg[s][gq_sgn[s] - 1], 0x8867, &av);
+        if (av) {
+            unsigned long long p = 0;
+            for (int i = 0; i < gq_sgn[s]; i++) { unsigned long long t = 0; gq_get64(gq_sg[s][i], 0x8866, &t); if (i && t > p) { gq_sgms[gq_sgt[s][i] ? gq_sgt[s][i] : 6] += (t - p) / 1e6; psg[gq_sgt[s][i] ? gq_sgt[s][i] : 6] += (t - p) / 1e6; } if (i) gq_sgc[gq_sgt[s][i]]++; p = t; }
+            gq_sgf++;
+        }
+    }
+#if TTT_PERF
+    if (pzt >= 0 && gq_pk_n < 150) {   // detail benchmark: GPU of a slow frame (CPU 24 ms or more) or a heavy one (GPU zones 12 ms or more)
+        uint64_t f = gq_sf[s] + 1; double cm = std::max(perf_fms[f & 63], perf_fms[(f + 1) & 63]);
+        if (cm >= 24.0 || pzt >= 12.0) {
+            gq_pk_n++;
+            double sgt = 0; for (int k = 0; k < 64; k++) sgt += psg[k];
+            printf("gpu pico: cuadro %llu cpu %.1f ms | GPU zonas %.2f ms:", (unsigned long long)f, cm, pzt);
+            for (int z = 0; z < GQ_N; z++) if (pz[z] >= 0.05 || gq_sdn[s][z]) printf(" %s %.2f (%.2f Mpx, %d dib)", GQ_NOM[z], pz[z], gq_spx[s][z] / 1e6, gq_sdn[s][z]);
+            printf(" | marcas %.2f ms: subidas y GR %.2f, antes de destino %.2f, entre vaciados %.2f | copias %lld (%.2f Mpx)\n", sgt, psg[3], psg[8], psg[6], gq_scp[s][0], gq_scp[s][1] / 1e6);
+        }
+    }
+#endif
+    gq_sf[s] = perf_frames; gq_scp[s][0] = glr_copies; gq_scp[s][1] = glr_copy_px;
+    for (int z = 0; z < GQ_N; z++) { gq_spx[s][z] = 0; gq_sdn[s][z] = 0; }
+    gq_sgn[s] = 0;
+    gq_spn[s] = 0;
     gq_n[s] = 0; gq_ab[s] = (uint8_t)atab_cur;
     if (gq_every < 0) { const char* e = getenv("TTT_GPU_PROF_N"); gq_every = e && *e ? std::max(1, atoi(e)) : 4; }
     gq_rf++; gq_samp = gq_rf % gq_every == 0;
@@ -5886,13 +6670,19 @@ static void gq_frame() {
         static int bigl = 0;
         if (bigl < 20 && gq_big_n) {
             bigl++;
-            std::sort(gq_big, gq_big + gq_big_n, [](const BigDraw& a, const BigDraw& b) { return a.px > b.px; });
+            std::sort(gq_big, gq_big + gq_big_n, [](const BigDraw& a, const BigDraw& b) { return a.ms > b.ms; });
             printf("gpu: 2D grandes por cuadro:");
-            for (int i = 0; i < gq_big_n && i < 6; i++) printf(" | tex 0x%08X %dx%d mezcla %d: %.2f Mpx en %.1f dibujos", gq_big[i].dir, gq_big[i].w, gq_big[i].h, gq_big[i].bl, gq_big[i].px / 1e6 / gq_frames, gq_big[i].n / (double)gq_frames);
+            for (int i = 0; i < gq_big_n && i < 12; i++) printf(" | tex 0x%08X %dx%d mezcla %d: %.3f ms, %.3f Mpx en %.1f dibujos (%.1f ligeros)", gq_big[i].dir, gq_big[i].w, gq_big[i].h, gq_big[i].bl, gq_big[i].ms / gq_frames, gq_big[i].px / 1e6 / gq_frames, gq_big[i].n / (double)gq_frames, gq_big[i].nl / (double)gq_frames);
             printf("\n");
         }
         printf("gpu: delineado en caja %.1f pasadas por cuadro, %.1f a pantalla completa | borrados rapidos %.1f, omitidos alfa 0: %.2f Mpx por cuadro | pase final de efectos omitido %.2f, oscuridad sin copia %.2f, carga sola %.2f (%.2f Mpx) por cuadro\n", olb_n / grf, olb_full / grf, glr_clr_n / grf, glr_a0_px / 1e6 / grf, wat_skip_n / grf, gl_tbar_n / grf, atb_n / grf, atb_px / 1e6 / grf);
         printf("gpu: profundidad leida directa %.1f veces por cuadro, copiada %.1f\n", dd_n[0] / grf, dd_n[1] / grf); dd_n[0] = dd_n[1] = 0;
+        if (gq_sgf) { double f = (double)gq_sgf; printf("gpu: tramos de los vaciados ms por cuadro: subida de texturas %.2f, preparacion %.2f, subida de vertices %.2f, bucle de dibujos %.2f, pases finales %.2f | entre vaciados %.2f (%ld cuadros) | por cuadro: cambios de destino %.1f, repetidos %.1f, borrados %.1f, cambios de programa %.1f | dentro de los tramos: dibujos %.2f, cambios de destino %.2f, borrados %.2f, barreras %.2f, copias %.2f\n", gq_sgms[1] / f, gq_sgms[2] / f, gq_sgms[3] / f, gq_sgms[4] / f, gq_sgms[5] / f, gq_sgms[6] / f, gq_sgf, gx_n[0] / grf, gx_n[1] / grf, gx_n[2] / grf, gx_n[3] / grf, gq_sgms[8] / f, gq_sgms[9] / f, gq_sgms[10] / f, gq_sgms[11] / f, gq_sgms[12] / f); double zb = 0, zg = 0; for (int z = 0; z < GQ_N; z++) { zb += gq_sgms[40 + z]; zg += gq_sgms[16 + z]; }
+            printf("gpu: por clase (marcas de tiempo) ms por cuadro: dentro de zonas %.2f, huecos antes de zonas %.2f, marcas perdidas %ld |", zb / f, zg / f, gq_sglost);
+            for (int z = 0; z < GQ_N; z++) if (gq_sgc[40 + z]) printf(" %s %.2f (%.1f dibujos, hueco antes %.2f)", GQ_NOM[z], gq_sgms[40 + z] / f, gq_sgc[40 + z] / f, gq_sgms[16 + z] / f);
+            printf(" | todas las marcas:"); for (int k = 0; k < 64; k++) if (gq_sgms[k] / f >= 0.02) printf(" %d=%.2f", k, gq_sgms[k] / f);
+            printf("\n");
+            memset(gx_n, 0, sizeof gx_n); for (auto& x : gq_sgms) x = 0; for (auto& x : gq_sgc) x = 0; gq_sgf = 0; gq_sglost = 0; }
         olb_n = olb_full = 0; glr_clr_n = 0; glr_a0_px = 0; wat_skip_n = 0; gl_tbar_n = 0; atb_n = 0; atb_px = 0;
         gq_big_n = 0; for (auto& x : gq_px) x = 0; for (auto& x : gq_dn) x = 0;
         fflush(stdout); glr_lite_n = glr_draw_n = 0;
@@ -5917,6 +6707,7 @@ static bool glr_present(uint32_t dir) {
     GLuint mid = gl_sm_on && !pb ? sm_present(d, pt, ke) : 0;
     void* v = nullptr;
     gq_frame();
+    { static long ef = 0; static int en = 0; if ((++ef & 31) == 0 && en < 20) { GLenum er = glGetError(); if (er) { en++; printf("gl: error 0x%X visto en el cuadro %ld\n", er, ef); } } }
     if (glr_fence_var) { v = (void*)glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0); glFlush(); }
     else glFinish();
     vr_frame_end();
@@ -5930,7 +6721,7 @@ static bool glr_present(uint32_t dir) {
 struct SmV { int dst; }; static std::vector<SmV> sm_mv; static double sm_mvsum = 0; static int sm_mode() { return 0; }
 static long sm_st_f = 0, sm_st_mid = 0, sm_st_cut = 0, sm_st_hud = 0, sm_st_few = 0; static double sm_st_us = 0, sm_st_kn = 0, sm_st_mv = 0;
 static int glr_up_of(int, int) { return 0; }
-static void glr_tex_free(unsigned) {}
+static void glr_tex_free(unsigned, int, int) {}
 static void glr_upload_async(Chain&, int) {}
 static void glr_tex_apply() {}
 static bool glr_view_copy(uint32_t, int, int, int, int, int, bool) { return false; }
@@ -5976,3 +6767,18 @@ static unsigned glr_palette() { return 0; }
 #undef gv_x
 #undef gv_tn
 #undef gv_tn_cap
+#undef gr_pt
+#undef gr_ct
+#undef gr_mstage
+#undef gr_bt
+#undef gr_ft
+#undef gr_smp
+#undef gr_up
+#undef gr_jobs
+#undef gr_ref
+#undef gr_so
+#undef gr_sn
+#undef gr_nv
+#undef gr_np
+#undef gr_nc
+#undef gr_refok

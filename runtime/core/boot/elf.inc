@@ -61,21 +61,45 @@ static bool load_elf(const char* file_path, uint32_t* gp_out) {
     return true;
 }
 
+#include <map>
+static std::map<uint32_t, uint32_t> pa_free, pa_used;
+static uint32_t pa_total = 0;
+static bool pa_in = false, pa_soft = false;
+void (*psp_on_low)() = nullptr;   // port caches that can be dropped (select menu textures) before the game runs out
+static void pa_trim();
+// a block for good out of the port pool's free runs (the pool sits under later blocks and cannot always shrink)
+static uint32_t pa_take(uint32_t n, uint32_t align) {
+    for (auto it = pa_free.begin(); it != pa_free.end(); ++it) {
+        uint32_t b = it->first, len = it->second, a = (b + align - 1) & ~(align - 1);
+        if (a + n > b + len) continue;
+        pa_free.erase(it);
+        if (a > b) pa_free[b] = a - b;
+        if (a + n < b + len) pa_free[a + n] = b + len - (a + n);
+        return a;
+    }
+    return 0;
+}
 static uint32_t reserve_mem(uint32_t size_b, uint32_t align) {
     if (align < 64) align = 64;
-    brk_free = (brk_free + align - 1) & ~(align - 1);
-    uint32_t d = brk_free;
-    brk_free += (size_b + 63) & ~63u;
+    uint32_t n = (size_b + 63) & ~63u, d = (brk_free + align - 1) & ~(align - 1);
+    if (d + n > 0x0E000000u && !pa_in) {   // no room under the volatile zone: droppable caches first, then the pool's free runs
+        static int logs = 0;
+        if (psp_on_low) psp_on_low();
+        pa_trim();
+        d = (brk_free + align - 1) & ~(align - 1);
+        uint32_t p = d + n > 0x0E000000u ? pa_take(n, align) : 0;
+        if (logs++ < 30) { printf("memoria: bloque de %u KB sin sitio bajo 0x0E000000 (tope 0x%08X): %s\n", size_b / 1024, brk_free, p ? "servido del fondo del port" : d + n > 0x0E000000u ? "NO HAY SITIO" : "servido tras liberar"); fflush(stdout); }
+        if (p) {
+            if (n_blocks < 512) { blocks[n_blocks].dir = p; blocks[n_blocks].size_b = size_b; n_blocks++; }
+            return p;
+        }
+    }
+    brk_free = d + n;
     if (brk_free > 0x0E000000u) printf("aviso: la memoria del juego pasa de 0x0E000000 y pisa la zona volatil (baja TTT_HEAP_KB)\n");
     if (n_blocks < 512) { blocks[n_blocks].dir = d; blocks[n_blocks].size_b = size_b; n_blocks++; }
     return d;
 }
 
-#include <map>
-static std::map<uint32_t, uint32_t> pa_free, pa_used;
-static uint32_t pa_total = 0;
-static bool pa_in = false;
-void (*psp_on_low)() = nullptr;   // port caches that can be dropped (select menu textures) before the game runs out
 // the free run of the port pool that ends at the top goes back to the game's reserve
 static void pa_trim() {
     if (pa_free.empty()) return;
@@ -89,14 +113,14 @@ uint32_t psp_reserve_left() { return brk_free < 0x0E000000u ? 0x0E000000u - brk_
 uint32_t psp_reserve(uint32_t n) {
     static int logs = 0;
     pa_trim();
-    if (n > psp_reserve_left() && !pa_in && psp_on_low) { psp_on_low(); pa_trim(); }
-    if (n > psp_reserve_left() && logs++ < 20) { printf("memoria: reserva de %u KB con solo %u KB libres (tope 0x%08X)\n", n / 1024, psp_reserve_left() / 1024, brk_free); fflush(stdout); }
+    if (n > psp_reserve_left() && pa_in && logs++ < 20) { printf("memoria: el fondo del port pide %u KB con solo %u KB libres (tope 0x%08X)\n", n / 1024, psp_reserve_left() / 1024, brk_free); fflush(stdout); }
     if ((uint64_t)brk_free + n + 128 > 0x10000000ull) { printf("memoria: reserva de %u KB imposible, no se da\n", n / 1024); fflush(stdout); return 0; }
     uint32_t d = reserve_mem(n, 64); memset(psp_p(d), 0, n); return d;
 }
 uint32_t psp_alloc(uint32_t n) {
     n = (n + 63) & ~63u;
-    for (int pass = 0; pass < 2; pass++) {
+    bool low = false;
+    for (int pass = 0; pass < 3; pass++) {
         for (auto it = pa_free.begin(); it != pa_free.end(); ++it) {
             if (it->second < n) continue;
             uint32_t a = it->first, left = it->second - n;
@@ -106,6 +130,8 @@ uint32_t psp_alloc(uint32_t n) {
             memset(psp_p(a), 0, n);
             return a;
         }
+        if (!low && n > psp_reserve_left() && psp_on_low) { low = true; psp_on_low(); pa_trim(); continue; }   // droppable caches go before the pool grows past the limit
+        if (pa_soft && n > psp_reserve_left()) return 0;
         uint32_t chunk = n > 0x400000u ? n : 0x400000u;
         if (chunk > psp_reserve_left()) chunk = n;
         pa_in = true;
@@ -117,6 +143,8 @@ uint32_t psp_alloc(uint32_t n) {
     }
     return 0;
 }
+// as psp_alloc, but 0 instead of growing past the limit (a cache can wait)
+uint32_t psp_alloc_try(uint32_t n) { pa_soft = true; uint32_t r = psp_alloc(n); pa_soft = false; return r; }
 void psp_gpu_tex_forget(uint32_t a, uint32_t n);
 void psp_free(uint32_t a) {
     auto it = pa_used.find(a);
@@ -131,6 +159,7 @@ void psp_free(uint32_t a) {
     pa_free[b] = n;
 }
 uint32_t psp_alloc_used() { return pa_total; }
+uint32_t psp_alloc_free() { uint32_t t = 0; for (auto& e : pa_free) t += e.second; return t; }
 // the game heap arena (the partition block whose size is the KB word 0x08A785D0)
 bool psp_heap_arena(uint32_t* a, uint32_t* e) {
     uint32_t want = psp_l32(0x08A785D0u) * 1024u;

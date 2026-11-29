@@ -268,6 +268,7 @@ void* gl_proc(const char* n);
 #ifndef _WIN32
 void gl_attributes();
 bool gl_is_es();
+std::string gl_es_src(const char* src);   // a desktop 3.30 source with the ES 3.20 header (gl_es_source)
 bool gl_fbfetch();   // ES context with GL_EXT_shader_framebuffer_fetch (a shader reads its own target pixel)
 bool gl_activate_main();
 bool gl_is_current_main();   // the window's main context is current on this thread (true when it cannot be asked)
@@ -693,6 +694,9 @@ static std::string gl_es_source(const char* src) {
 }
 #endif
 
+#ifndef _WIN32
+std::string gl_es_src(const char* src) { return gl_es_source(src); }
+#endif
 static GLuint gl_compile(GLenum type, const char* src) {
     GLuint s = glCreateShader(type);
 #ifndef _WIN32

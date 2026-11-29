@@ -20,6 +20,7 @@ static int se_cur = 0, se_scroll = 0;
 static bool se_filling = false;
 static HWND se_grid = nullptr;
 static std::string se_render[stages::OLD + 1];
+static std::string se_vpath;   // the mod's Stages/variants.txt (map variants, item 81): carried over as is on save
 static std::map<int, HBITMAP> se_bmp;
 static struct { int idx = -1; bool on = false; POINT p0{}; int marker = -1; } se_drag;
 static const int SE_CW = 140, SE_CH = 96, SE_IW = 132, SE_IH = 67, SE_GAP = 6, SE_COLS = 4;
@@ -639,8 +640,8 @@ static void se_command(int id, int code) {
 }
 
 // ---------------- load, validate, export ----------------
-static bool se_has_content() { if (!se_maps.empty()) return true; for (auto& o : se_ofx) for (int k = 0; k < 3; k++) if (o.on[k] >= 0) return true; for (auto& o : se_oname) for (auto& x : o) if (!x.empty()) return true; return false; }
-static void se_reset() { for (auto& o : se_ofx) o = SeFx(); se_fx_cache.clear(); se_maps.clear(); for (auto& o : se_oname) for (auto& x : o) x.clear(); for (bool& t : se_otour) t = false; se_cur = 0; se_scroll = 0; se_bitmaps_drop(); }
+static bool se_has_content() { if (!se_maps.empty() || !se_vpath.empty()) return true; for (auto& o : se_ofx) for (int k = 0; k < 3; k++) if (o.on[k] >= 0) return true; for (auto& o : se_oname) for (auto& x : o) if (!x.empty()) return true; return false; }
+static void se_reset() { for (auto& o : se_ofx) o = SeFx(); se_fx_cache.clear(); se_maps.clear(); se_vpath.clear(); for (auto& o : se_oname) for (auto& x : o) x.clear(); for (bool& t : se_otour) t = false; se_cur = 0; se_scroll = 0; se_bitmaps_drop(); }
 // returns the mod's Packfile paths that belong to its maps (the Mod tab does not list them)
 static std::vector<std::string> se_load_mod(const std::string& root, const std::string& mod) {
     se_reset();
@@ -651,6 +652,7 @@ static std::vector<std::string> se_load_mod(const std::string& root, const std::
     auto isf = [&](const std::string& p) { return std::filesystem::is_regular_file(std::filesystem::u8path(p), ec); };
     auto isd = [&](const std::string& p) { return std::filesystem::is_directory(std::filesystem::u8path(p), ec); };
     std::string pk = root + "/" + mod + "/Packfile/Maps/";
+    if (isf(root + "/" + mod + "/Stages/variants.txt")) se_vpath = root + "/" + mod + "/Stages/variants.txt";
     for (auto& x : d.maps) {
         SeMap m;
         m.id = x.id; m.tour = x.tour; m.sfxof = x.sfx; m.tname[0] = x.name[0]; m.tname[1] = x.name[1];
@@ -705,6 +707,7 @@ static bool se_export(const ReAdd& add, int& files, std::wstring& err) {
     }
     if (!add("Stages/stages.txt", std::vector<uint8_t>(t.begin(), t.end()))) { err = L"Failed to write the mkpak"; return false; }
     files++;
+    if (!se_vpath.empty() && !re_add_file(add, "Stages/variants.txt", se_vpath, files)) { err = L"Cannot read " + mw_w(se_vpath); return false; }
     for (auto& m : se_maps) {
         std::string dir = "Stages/" + m.id + "/";
         static const char* IMG[2] = {"big.png", "small.png"};

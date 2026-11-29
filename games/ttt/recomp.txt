@@ -74,7 +74,8 @@
 0x089D15F0 0x089D161C             # widget open and close: savedata progress boxes never shown
 0x0883EE74                        # text by id: mods refusal in the game's rejection box
 0x0881A140                        # local pad read: host skips the intro in WLAN
-0x0882FFA4 0x08830274             # pak load and preload: local multiplayer uses the multiplayer free battle paks
+0x08819FA0                        # raw pad conversion: port commands leave the lockstep buttons first (item 81)
+0x0882FFA4 0x08830274 0x089D2828  # pak load, preload and menu loader (sizes its buffer by index): local multiplayer uses the multiplayer free battle paks
 0x088174AC 0x088174FC 0x08816E24  # lockstep input store: lookup, store, clear (input delay per scene)
 0x088566C4                        # battle result setter (ranked online report)
 0x0880E480                        # fighter shadow silhouette: real silhouette at any distance (soft shadows)
@@ -92,6 +93,7 @@
 0x08A06BB8 0x089FC394 0x089FCC08  # character select colours: input, rows by colour, selector draw
 0x08A0A0A0                        # free battle select cursor dispatcher: item 81 select menus
 0x08A05634                        # stage select page draw: the BT3 map phase (item 81)
+0x089FA64C                        # grid page help entry: the Sparking map select shows Confirm and Back only (item 81)
 0x0883A998 0x0881AA74             # volumes: category set (voices own categories 1 and 2), SFX scale (effects byte)
 0x089BFDF4                        # allocation: main menu list one word larger (Character Reference item)
 0x08A03C0C 0x08A03C9C 0x08A07170 0x08858764  # map select: constructor, destructor (tail arrays), availability; battle map index (tournament)

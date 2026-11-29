@@ -47,3 +47,6 @@ __pycache__/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# Session docs (handoff, EBOOT notes), local only
+/z_recomp_docs/

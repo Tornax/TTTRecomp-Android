@@ -131,6 +131,71 @@ inline std::string name_of(int i, int l) {
     return !m.name[l].empty() ? m.name[l] : !m.name[1 - l].empty() ? m.name[1 - l] : m.id;
 }
 
+// item 81 step 6: map variants, mods/<id>/Stages/variants.txt, [group] maps = 1, ID, ... (originals 1..10, new maps by id);
+// the first map is the cell, the others are picked on it with left/right; a map already grouped by a higher-priority mod stays there
+struct Groups { std::vector<std::vector<int>> g; std::vector<int> of; };   // of[map] = group or -1
+inline Groups& groups() { static Groups v; return v; }
+typedef std::vector<std::pair<std::string, std::vector<std::string>>> RawGroups;
+inline void read_groups(const std::string& path, const std::string& mod, RawGroups& raw) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return;
+    char line[1024];
+    bool first = true, in = false;
+    while (fgets(line, sizeof(line), f)) {
+        std::string s = line;
+        if (first && s.compare(0, 3, "\xEF\xBB\xBF") == 0) s.erase(0, 3);
+        first = false;
+        size_t h = s.find('#');
+        if (h != std::string::npos) s = s.substr(0, h);
+        s = trim(s);
+        if (s.empty()) continue;
+        if (s[0] == '[') { in = s == "[group]"; continue; }
+        size_t eq = s.find('=');
+        if (!in || eq == std::string::npos || trim(s.substr(0, eq)) != "maps") continue;
+        std::vector<std::string> t;
+        std::string v = s.substr(eq + 1);
+        for (size_t p = 0; p <= v.size();) {
+            size_t c = v.find(',', p);
+            if (c == std::string::npos) c = v.size();
+            std::string x = trim(v.substr(p, c - p));
+            if (!x.empty()) t.push_back(x);
+            p = c + 1;
+        }
+        raw.push_back({mod, t});
+        in = false;
+    }
+    fclose(f);
+}
+inline int index_of(const std::string& t) {
+    Defs& d = defs();
+    bool num = !t.empty();
+    for (char ch : t) if (!isdigit((unsigned char)ch)) num = false;
+    if (num) { int n = atoi(t.c_str()); return n >= 1 && n <= OLD ? n - 1 : -1; }
+    for (size_t i = 0; i < d.maps.size(); i++) if (d.maps[i].id == t) return OLD + (int)i;
+    return -1;
+}
+inline void resolve_groups(const RawGroups& raw) {
+    Groups& G = groups();
+    G.g.clear(); G.of.assign((size_t)(OLD + defs().maps.size()), -1);
+    for (auto& r : raw) {
+        std::vector<int> m;
+        for (auto& t : r.second) {
+            int i = index_of(t);
+            if (i < 0) { printf("mapas: %s: variants.txt: mapa '%s' desconocido\n", r.first.c_str(), t.c_str()); continue; }
+            bool dup = G.of[(size_t)i] >= 0;
+            for (int x : m) dup = dup || x == i;
+            if (dup) { printf("mapas: %s: variants.txt: '%s' ya esta en otro grupo, ignorado\n", r.first.c_str(), t.c_str()); continue; }
+            m.push_back(i);
+        }
+        if (m.size() < 2) continue;
+        for (int i : m) G.of[(size_t)i] = (int)G.g.size();
+        G.g.push_back(m);
+    }
+    if (!G.g.empty()) printf("mapas: %d grupos de variantes\n", (int)G.g.size());
+}
+inline const std::vector<int>* variants_of(int i) { Groups& G = groups(); return i >= 0 && i < (int)G.of.size() && G.of[(size_t)i] >= 0 ? &G.g[(size_t)G.of[(size_t)i]] : nullptr; }
+inline bool is_variant(int i) { const std::vector<int>* v = variants_of(i); return v && (*v)[0] != i; }   // hidden from the grid: lives inside its base cell
+
 inline void load(const std::string& root, const std::vector<std::string>& ids) {
     Defs& d = defs();
     if (d.loaded) return;
@@ -138,6 +203,9 @@ inline void load(const std::string& root, const std::vector<std::string>& ids) {
     const char* e = getenv("TTT_STAGES");
     if (e && *e && !atoi(e)) return;
     for (auto& id : ids) read_file(root + "/" + id + "/Stages/stages.txt", id, d);
+    RawGroups raw;
+    for (auto& id : ids) read_groups(root + "/" + id + "/Stages/variants.txt", id, raw);
+    resolve_groups(raw);
 }
 
 }

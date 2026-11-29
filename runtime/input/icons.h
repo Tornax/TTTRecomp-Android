@@ -1039,3 +1039,21 @@ uint32_t icons_text(uint32_t s) {
     cache[key] = r;
     return r;
 }
+
+// the port's own menus (select_menu.inc): player 1's control for a menu action (0 previous page, 1 next page, 2 start) and its picture
+uint32_t icons_menu_code(int which, int* fam) {
+    std::lock_guard<std::recursive_mutex> lock_(icon_mx);
+    *fam = pl_family[0];
+    return first_bind(which == 2 ? A_M_START : which ? A_M_PAGER : A_M_PAGEL, pl_mode[0] == 1);
+}
+bool icons_raster(uint32_t code, int fam, int w, int h, std::vector<uint32_t>& px) {
+    if (!code || w <= 0 || h <= 0) return false;
+    std::lock_guard<std::recursive_mutex> lock_(icon_mx);
+    px.assign((size_t)w * h, 0);
+    Cv c{w, h, px.data()};
+    int f0 = ic_fam;
+    ic_fam = fam;
+    icon_draw(c, 0.0f, 0.0f, (float)w, (float)h, code, IM_ICON);
+    ic_fam = f0;
+    return true;
+}

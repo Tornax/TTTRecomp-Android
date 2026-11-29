@@ -1879,8 +1879,9 @@ static bool at3_header_file(At3Wav& w) {
     return w.frames > 0;
 }
 
-// entry size: whole frames plus the trailing byte of the original format
-static uint32_t at3_register(const std::string& key, const std::string& fpath, bool stereo, int* id, bool* empty = nullptr) {
+// entry size: whole frames plus the original entry's bytes after its last frame (rem; 1 when unknown): a voice stream ends only when nothing is left
+// after its frames (title part 1 -> part 2, remainder 0), battle lines (remainder 1) never end on their own, as on the PSP
+static uint32_t at3_register(const std::string& key, const std::string& fpath, bool stereo, int* id, bool* empty = nullptr, uint32_t rem = 1) {
     DScope ds_(6);
     At3Wav w;
     w.fpath = fpath; w.key = key;
@@ -1899,7 +1900,7 @@ static uint32_t at3_register(const std::string& key, const std::string& fpath, b
     *id = (int)at3_reg.size();
     if (at3_log) printf("at3: %s  %d Hz %d can %d bits, %llu tramas de %u bytes\n", key.c_str(), w.rate, w.channels, w.bits,
                         (unsigned long long)frames_n, w.frame);
-    return (uint32_t)(frames_n * w.frame + 1);
+    return (uint32_t)(frames_n * w.frame + (stereo ? 1 : rem));
 }
 
 static void at3_frame(At3Wav& w, int64_t i, int32_t* lr) {
@@ -4452,7 +4453,7 @@ static bool pak_folder(PkEntry& x, const std::string& folder, const std::string&
 static std::map<std::string, std::pair<int, int>> mod_audio;   // folder -> voices from mods, voices
 static std::map<std::string, int> mod_audio_empty;
 // the voice packs' wavs of an entry: their ids, and the entry as long as its longest language (a shorter one ends in silence)
-static bool voice_alts(const std::string& key, uint32_t id, uint32_t* sz) {
+static bool voice_alts(const std::string& key, uint32_t id, uint32_t* sz, uint32_t rem = 1) {
     if (voice_packs.empty()) return false;
     std::string rel = lower(key.substr(0, key.find_last_of('.'))) + ".wav";
     std::vector<uint32_t> alt(voice_packs.size(), 0);
@@ -4461,7 +4462,7 @@ static bool voice_alts(const std::string& key, uint32_t id, uint32_t* sz) {
         auto it = voice_packs[i].wav.find(rel);
         if (it == voice_packs[i].wav.end()) continue;
         int aid = 0;
-        uint32_t asz = at3_register(key, it->second, key.compare(0, 6, "Music/") == 0, &aid);
+        uint32_t asz = at3_register(key, it->second, key.compare(0, 6, "Music/") == 0, &aid, nullptr, rem);
         if (!asz) { printf("mods: %s: %s no es un wav valido\n", voice_packs[i].id.c_str(), it->second.c_str()); continue; }
         alt[i] = (uint32_t)aid; any = true;
         *sz = std::max(*sz, asz);
@@ -4496,7 +4497,8 @@ static bool at3_entry(PkEntry& x, const std::string& fpath, const std::string& k
     std::string wav = fpath.substr(0, p) + ".wav";
     if (!is_file(wav)) return voice_only(x, key);
     int id = 0;
-    uint32_t sz = at3_register(key, wav, key.compare(0, 6, "Music/") == 0, &id, empty);
+    uint32_t rem = x.sz && x.real >= AT3_STEP ? x.real % AT3_STEP : 1;
+    uint32_t sz = at3_register(key, wav, key.compare(0, 6, "Music/") == 0, &id, empty, rem);
     if (mod_enabled) { auto& m = mod_audio[key.substr(0, key.find_last_of('/'))]; m.second++; if (mod_path(wav) != wav) m.first++; }
     if (*empty) { if (mod_enabled && mod_path(wav) != wav) mod_audio_empty[key.substr(0, key.find_last_of('/'))]++; if (voice_only(x, key)) { *empty = false; return true; } return false; }
     if (!sz && mod_path(wav) != wav) {   // a broken mod file never takes the whole disc down: the entry falls back to assets
@@ -4504,10 +4506,10 @@ static bool at3_entry(PkEntry& x, const std::string& fpath, const std::string& k
         std::string rel;
         if (mod_rel(wav, rel)) mod_files.erase(rel);
         mod_audio[key.substr(0, key.find_last_of('/'))].first--;
-        if (is_file(wav)) sz = at3_register(key, wav, key.compare(0, 6, "Music/") == 0, &id);
+        if (is_file(wav)) sz = at3_register(key, wav, key.compare(0, 6, "Music/") == 0, &id, nullptr, rem);
     }
     if (!sz) return false;
-    voice_alts(key, (uint32_t)id, &sz);
+    voice_alts(key, (uint32_t)id, &sz, rem);
     Container c;
     c.type = 5; c.sz = sz;
     Part q; q.type = 5; q.id = id; q.sz = sz; q.fpath = wav;
@@ -4515,6 +4517,11 @@ static bool at3_entry(PkEntry& x, const std::string& fpath, const std::string& k
     disc_containers[key] = c;
     x.key = key; x.folder = true;
     return true;
+}
+bool psp_snd_wav(int idx) {   // the entry is served from a wav (2048 samples per 152-byte frame, not 1024)
+    if (idx < 0 || idx >= (int)disc_pk.size() || !disc_pk[(size_t)idx].folder) return false;
+    auto it = disc_containers.find(disc_pk[(size_t)idx].key);
+    return it != disc_containers.end() && it->second.type == 5;
 }
 
 static std::atomic<uint64_t> disc_built(0), disc_ms(0);
@@ -6252,8 +6259,13 @@ std::string psp_system_text(int lang, uint32_t id) {
     return id < T[lang].size() ? T[lang][id] : "";
 }
 
+uint32_t psp_battle_tick();
 // BT3 conversions whose sizes came from the cache: done in the background once the window is open
+// TTT_BT3_WARM: 0 off, 1 always, 2 (default) paused while a battle runs (it took CPU and memory from the battle frames on 4 cores)
 void psp_disc_warm() {
+    static int wm = -1;
+    if (wm < 0) { const char* e = getenv("TTT_BT3_WARM"); wm = e && *e ? atoi(e) : 2; }
+    if (!wm) return;
     std::vector<std::pair<std::string, int>> p, c;
     { std::set<std::pair<std::string, int>> seen; for (auto& x : bt3_warm_p) if (seen.insert(x).second) p.push_back(x); }
     { std::set<std::pair<std::string, int>> seen; for (auto& x : bt3_warm_c) if (seen.insert(x).second) c.push_back(x); }
@@ -6266,11 +6278,18 @@ void psp_disc_warm() {
         bt3_bg = true;
         auto t0 = std::chrono::steady_clock::now();
         int yields = 0;
-        auto yield = [&] { bool y = false; while (bt3_fg_n.load() > 0 || bt3_now_ms() - bt3_fg_ms.load() < 400) { y = true; std::this_thread::sleep_for(std::chrono::milliseconds(5)); } yields += y; };
+        uint32_t bt = psp_battle_tick(); int64_t bt_ms = 0; int pauses = 0;
+        auto in_battle = [&] { uint32_t t = psp_battle_tick(); if (t != bt) { bt = t; bt_ms = bt3_now_ms(); } return wm == 2 && bt_ms && bt3_now_ms() - bt_ms < 1000; };
+        auto yield = [&] {
+            bool y = false;
+            while (bt3_fg_n.load() > 0 || bt3_now_ms() - bt3_fg_ms.load() < 400) { y = true; std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
+            if (in_battle()) { pauses++; while (in_battle()) std::this_thread::sleep_for(std::chrono::milliseconds(100)); }
+            yields += y;
+        };
         for (auto& x : p) { yield(); std::vector<uint8_t>* o; bt3_bytes(x.first, x.second, &o); }
         for (auto& x : c) { yield(); Bt3Lock g; if (!bt3_conv(x.first, x.second)) bt3_conv_make(x.first, x.second, bt3_conv_cache[x.first]); }
-        printf("disc: conversion BT3 en segundo plano: %u entradas y %u archivos en %.0f ms, %d pausas por lecturas del juego\n", (unsigned)p.size(), (unsigned)c.size(),
-               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), yields);
+        printf("disc: conversion BT3 en segundo plano: %u entradas y %u archivos en %.0f ms, %d pausas por lecturas del juego, %d por combates\n", (unsigned)p.size(), (unsigned)c.size(),
+               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), yields, pauses);
     }).detach();
 }
 

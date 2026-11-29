@@ -418,6 +418,7 @@ static OvRow ov_bindrow(int a) {
 static OvRow ov_exp(OvRow r) { r.tag2 = 1; return r; }
 static OvRow ov_norec(OvRow r) { r.tag2 = 2; return r; }
 static OvRow ov_destr(OvRow r) { r.tag2 = 3; return r; }
+static void ov_restart();
 static OvRow ov_act(const char* en, const char* es, std::string tag, std::function<void()> act, bool on = true) {
     OvRow r; r.kind = RK_ACTION; r.en = en; r.es = es; r.tag = std::move(tag); r.act = act; r.on = on;
     return r;
@@ -715,7 +716,7 @@ static std::vector<OvRow> ov_page() {
         r.push_back(ov_gw("Map renders from 3D", "Renders de mapas desde el 3D", &g.genm, OFF()));
         r.push_back(ov_act("Map renders", "Renders de mapas", ov_queued[1] ? q1 : q0, [] { char nb[16]; snprintf(nb, sizeof(nb), "%d", gw_env("TTT_GEN_MAP_RENDERS_GO", 0) + 1); _putenv_s("TTT_GEN_MAP_RENDERS_GO", nb); ov_queued[1] = true; }, g.genm != 0));
         r.push_back(ov_head("Select screens", "Pantallas de selección"));
-        r.push_back(ov_gw("Character select style", "Estilo de la selección de personajes", &g.selstyle, lv({{"Original", "Original"}, {"BT3", "BT3"}})));
+        r.push_back(ov_gw("Character select style", "Estilo de la selección de personajes", &g.selstyle, lv({{"Original", "Original"}, {"BT3", "BT3"}, {"Sparking", "Sparking"}})));
         r.push_back(ov_gw("3D model in select", "Modelo 3D en la selección", &g.sel3d, OFF(), true));
         if (g.sel3d) r.push_back(ov_gw("3D view entrance", "Entrada en la vista 3D", &g.selentry, lv({{"Fall", "Caída"}, {"Teleport", "Teletransporte"}})));
         r.push_back(ov_gw("3D map in select", "Mapa 3D en la selección", &g.map3d, OFF()));
@@ -727,6 +728,7 @@ static std::vector<OvRow> ov_page() {
         r.push_back(ov_gw("Frame rate", "Cuadros por segundo", &g.fps, lv({{"30 (original)", "30 (original)"}, {"60 (experimental)", "60 (experimental)"}}), true));
         r.push_back(ov_gw("Smooth motion", "Movimiento suave", &g.smotion, lv({{"Off", "No"}, {"On", "Sí"}, {"On (low latency)", "Sí (baja latencia)"}})));
         r.push_back(ov_gw("FPS counter", "Contador de FPS", &g.fpsc, lv({{"Off", "No"}, {"Top left", "Arriba izquierda"}, {"Top right", "Arriba derecha"}, {"Bottom left", "Abajo izquierda"}, {"Bottom right", "Abajo derecha"}})));
+        r.push_back(ov_act("Benchmark", "Prueba de rendimiento", ov_s("Start", "Iniciar"), [] { SetEnvironmentVariableA("TTT_BENCHMARK", "1"); _putenv_s("TTT_BENCHMARK", "1"); ov_restart(); }, !ov_net));
     }
     return r;
 }
@@ -792,11 +794,12 @@ static const OvDesc OV_DESC[] = {
     {"Map renders", "Creates again every map picture the next time you enter the map select.", "Vuelve a crear todas las imágenes de mapas la próxima vez que entres a la selección de mapa."},
     {"3D model in select", "Shows the 3D model of the character in the character select.", "Muestra el modelo 3D del personaje en la selección de personajes."},
     {"3D map in select", "Shows the 3D map in the map select.", "Muestra el mapa 3D en la selección de mapa."},
-    {"Character select style", "Layout of the character select. BT3: both sides on one screen.", "Diseño de la selección de personajes. BT3: ambos lados en una sola pantalla."},
+    {"Character select style", "Layout of the select. BT3: both sides on one screen. Sparking: map first.", "Diseño de la selección. BT3: ambos lados en una sola pantalla. Sparking: primero el mapa."},
     {"Names as text", "Draws the names in the select screens as text instead of pictures.", "Dibuja los nombres en las pantallas de selección como texto en lugar de imágenes."},
     {"GPU rendering", "Draws the game with the graphics card. Needed by most effects.", "Dibuja el juego con la tarjeta gráfica. La necesitan la mayoría de los efectos."},
     {"Vertical sync", "Syncs the image with the monitor to avoid tearing. Not recommended: it still shows problems.", "Sincroniza la imagen con el monitor para evitar cortes. No recomendado: aún presenta problemas."},
     {"FPS counter", "Shows the frames per second in a corner of the screen.", "Muestra los cuadros por segundo en una esquina de la pantalla."},
+    {"Benchmark", "Restarts the game and plays a fixed 2 vs 2 battle for 60 s with your settings. The results open in benchmark.txt.", "Reinicia el juego y juega un combate fijo de 2 contra 2 durante 60 s con tus ajustes. Los resultados se abren en benchmark.txt."},
     {"Frame rate", "60 makes the game smoother. Experimental: some actions may still behave differently.", "60 hace el juego más fluido. Experimental: algunas acciones aún pueden comportarse distinto."},
     {"Smooth motion", "Interpolates the movement between frames. Low latency answers faster.", "Interpola el movimiento entre cuadros. Baja latencia responde más rápido."},
     {"Sound", "Original stereo or 3D stereo that places the sounds around you.", "Estéreo original o estéreo 3D que ubica los sonidos a tu alrededor."},

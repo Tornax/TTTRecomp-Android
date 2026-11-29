@@ -225,7 +225,7 @@ static void s3d_feet_of(uint32_t o, uint32_t tb, float h, S3dCam& k) {
     uint32_t hdr = psp_l32(o + 0x14), bt = hdr ? psp_l32(hdr + 0x50) : 0, nb = hdr ? psp_l32(hdr + 8) : 0;
     if (bt && bt < 0x08000000u) bt += hdr;
     std::vector<std::pair<float, int>> lo;
-    float ox = cv_rf(o + 0x950), oz = cv_rf(o + 0x958);   // where the model stands (the BT3 scene places each side off the origin)
+    float ox = cv_rf(o + 0x950), oy = cv_rf(o + 0x954), oz = cv_rf(o + 0x958);   // where the model stands (the BT3 scene places each side off the origin and on the map's ground)
     memset(k.skip, 0, sizeof k.skip);
     for (uint32_t i = 0; bt && i < nb && i < 256; i++) {
         int id = psp_l16(bt + 0xA0 * i + 0xA) & 0xFF;
@@ -233,14 +233,14 @@ static void s3d_feet_of(uint32_t o, uint32_t tb, float h, S3dCam& k) {
         float p[3];
         if (!s3d_bone_pos(o, tb, id, p)) continue;
         float dx = p[0] - ox, dz = p[2] - oz;
-        if (std::fabs(p[1]) < 0.03f * h && sqrtf(dx * dx + dz * dz) < 0.03f * h) { k.skip[id >> 5] |= 1u << (id & 31); continue; }
+        if (std::fabs(p[1] - oy) < 0.03f * h && sqrtf(dx * dx + dz * dz) < 0.03f * h) { k.skip[id >> 5] |= 1u << (id & 31); continue; }
         lo.push_back({p[1], id});
     }
     k.nf = 0;
     if (lo.empty()) return;
     std::sort(lo.begin(), lo.end(), [](const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.first > b.first; });
     for (auto& x : lo) if (k.nf < 6 && x.first >= lo[0].first - 0.06f * h) k.feet[k.nf++] = x.second;
-    k.g = lo[0].first; k.h = h;
+    k.g = lo[0].first - oy; k.h = h;   // the floor of the fall, relative to where the model stands
     static int logs = 0;
     if (logs++ < 24) { printf("select3d: personaje %d (%.1f, %.1f), pies:", cv.sys, ox, oz); for (int i = 0; i < k.nf; i++) printf(" 0x%02X", k.feet[i]); printf(", suelo %.2f (altura %.1f)\n", k.g, h); fflush(stdout); }
 }
@@ -302,7 +302,7 @@ static void s3d_edit(uint32_t o, S3dPose& P, int phase, int sys, int frame) {
                 if (s3d_bone_pos(o, tb, id, p)) fa = std::max(fa, p[1]);
             }
             if (fy > -1e8f) {
-                float g = kn->second.g, hh = std::max(1.0f, kn->second.h), w = 0.0f;
+                float g = kn->second.g + cv_rf(o + 0x954), hh = std::max(1.0f, kn->second.h), w = 0.0f;
                 if (fa < fy) fa = fy;
                 if (P.lf0 != P.f0) { P.lf0 = P.f0; P.land = -1; P.fprev = 1e9f; P.down = false; }
                 float dv = P.fprev < 1e8f ? fy - P.fprev : 0.0f;   // world Y down: the feet descend while it grows

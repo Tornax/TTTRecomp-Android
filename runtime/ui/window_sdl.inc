@@ -1107,6 +1107,10 @@ void psp_window_texture_dual(unsigned) {}
 void psp_window_notice(const char* utf8) { if (utf8 && *utf8) printf("aviso: %s\n", utf8); }
 void psp_link_queue(const char*) {}
 void psp_window_target(int* w, int* h) { int dx, dy; destino(&dx, &dy, w, h); }
+double psp_window_present_gpu(bool) { return -1.0; }   // benchmark: no GPU timer around the present here (Adreno timer queries come back wrong)
+void psp_window_bm_end(const char* path) { if (path && *path) { printf("benchmark: informe en %s\n", path); fflush(stdout); } psp_request_stop(); }   // the report stays as a file; the game closes
+#include <unistd.h>
+uint32_t psp_window_ram_mb() { long pg = sysconf(_SC_PHYS_PAGES), sz = sysconf(_SC_PAGE_SIZE); return pg > 0 && sz > 0 ? (uint32_t)(((uint64_t)pg * (uint64_t)sz) >> 20) : 0; }
 double psp_window_fps() { return fps_ultimo; }
 double psp_window_aspect() {
     if (modo_vista() != 2 || cli_h < 1) return 480.0 / 272.0;

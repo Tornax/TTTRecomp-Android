@@ -392,3 +392,12 @@ static void m3d_draw(Ctx& c) {
     static int first = 0;
     if (first++ < 1) { printf("map3d: primer dibujo, mapa %d, panel (%d, %d)-(%d, %d)\n", m3d_map, m3d_x0, m3d_y0, m3d_x1, m3d_y1); fflush(stdout); }
 }
+// the BT3 style map phase (scene3d.inc) uses Random's map and the intro camera loop of this module
+static uint32_t m3d_rand_buf() { return m3d_rbuf; }
+static uint32_t m3d_rand_fill(uint32_t* sz) {
+    if (!m3d_rnd_have()) return 0;
+    memcpy(psp_p(m3d_rbuf), m3d_rnd.data(), m3d_rnd.size());
+    *sz = (uint32_t)m3d_rnd.size();
+    return m3d_rbuf;
+}
+static void m3d_cman_reset() { m3d_started = false; m3d_cma = 0; }

@@ -173,6 +173,7 @@ int main(int argc, char** argv) {
     int seconds_n = argc > 2 ? atoi(argv[2]) : 20;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--window") || !strcmp(argv[i], "--ventana")) with_window = true;
+        if (!strcmp(argv[i], "--benchmark")) env_set("TTT_BENCHMARK", "1");
         if ((!strcmp(argv[i], "--name") || !strcmp(argv[i], "--nombre")) && i + 1 < argc) { strncpy(player_name, argv[i + 1], 31); player_name[31] = 0; }
     }
 #ifdef _WIN32

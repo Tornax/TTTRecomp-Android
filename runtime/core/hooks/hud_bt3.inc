@@ -400,10 +400,11 @@ static void sub_clear() {
 // fighter intros and victory poses wait for their phase timeout (12 s) and the game never clears the centred subtitle. Watchdog:
 // each voice start (sound callback 0x0885332C, kind 1, op 1, a1 = channel) gets the entry's real duration; a channel still playing
 // past it is stopped with the game's own stop (0x0883A5A4), which raises the end event. TTT_VOICE_END=0 off, TTT_VOICE_END_MS margin
+bool psp_snd_wav(int idx);
 static struct { int32_t snd; std::chrono::steady_clock::time_point end; bool on; } vw_ch[8];
 static double vw_seconds(const Ctx& c, int32_t snd) {
     uint32_t sz = hud_guest(c, 0x08831CACu, (uint32_t)snd);
-    bool wav = sz % 152u == 1u;
+    bool wav = psp_snd_wav(snd);
     return (double)(sz / 0x98u) * (wav ? 2048.0 : 1024.0) / 44100.0;
 }
 static void vw_event(const Ctx& c, uint32_t op, uint32_t ch, int32_t snd) {
@@ -446,9 +447,9 @@ static bool sub_wrap(uint32_t dir, Ctx& c) {
         if (sub_id == (uint32_t)txt) sub_clear();
         return false;
     }
-    // game rule: entry size / 0x98 frames of 1024 samples; a WAV-backed voice entry (size = frames * 152 + 1) holds 2048 per frame
+    // game rule: entry size / 0x98 frames of 1024 samples; a WAV-backed voice entry holds 2048 per frame
     uint32_t sz = hud_guest(c, 0x08831CACu, snd);
-    bool wav = sz % 152u == 1u;
+    bool wav = psp_snd_wav(snd);
     double sec = (double)(sz / 0x98u) * (wav ? 2048.0 : 1024.0) / 44100.0 + 5.0 / 30.0;
     if (sec < 1.0) sec = 1.0;
     if (sec > 20.0) sec = 20.0;

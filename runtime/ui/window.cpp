@@ -126,6 +126,9 @@ static int filtro_modo() {
     if (filtro_var < 0) { const char* e = getenv("TTT_FILTER"); filtro_var = e ? atoi(e) : 2; }
     return filtro_var;
 }
+// TTT_PRES_FAST: 1 (default) Catmull-Rom with 9 bilinear taps, 0 = the 16-tap loop
+static int pres_fast_v = -1;
+static bool pres_fast() { if (pres_fast_v < 0) { const char* e = getenv("TTT_PRES_FAST"); pres_fast_v = !(e && *e == '0'); } return pres_fast_v > 0; }
 static int filtro_gl() { return filtro_modo() == 0 ? GL_NEAREST : GL_LINEAR; }
 
 static float nitidez_var = -1.0f;
@@ -173,6 +176,14 @@ static const char* FS_PRES =
     "    for (int y = 0; y < ny; y++) for (int x = 0; x < nx; x++)\n"
     "      c += tap(base + vec2(float(x), float(y)) * paso);\n"
     "    c /= float(nx * ny);\n"
+    "  } else if (modo == 3) {\n"
+    "    vec2 tp = floor(tc - 0.5) + 0.5; vec2 f = tc - tp;\n"
+    "    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n"
+    "    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);\n"
+    "    vec2 w12 = w1 + w2, t0 = tp - 1.0, t3 = tp + 2.0, t12 = tp + w2 / w12;\n"
+    "    c = (tap(vec2(t0.x, t0.y)) * w0.x + tap(vec2(t12.x, t0.y)) * w12.x + tap(vec2(t3.x, t0.y)) * w3.x) * w0.y\n"
+    "      + (tap(vec2(t0.x, t12.y)) * w0.x + tap(t12) * w12.x + tap(vec2(t3.x, t12.y)) * w3.x) * w12.y\n"
+    "      + (tap(vec2(t0.x, t3.y)) * w0.x + tap(vec2(t12.x, t3.y)) * w12.x + tap(vec2(t3.x, t3.y)) * w3.x) * w3.y;\n"
     "  } else {\n"
     "    vec2 p = tc - 0.5; vec2 f = fract(p); vec2 b = floor(p);\n"
     "    c = vec3(0.0); float suma = 0.0;\n"
@@ -300,6 +311,93 @@ static GLuint tex_dual = 0;
 static void notice_show();
 static void alternar_completa();
 
+// TTT_PRES_SEP: 1 (default) Catmull-Rom in passes (sharpen and horizontal at the source height, vertical on screen), 0 = one pass
+static int sp_var = -1, sp_ok = -1, sp_w[2] = {0, 0}, sp_h[2] = {0, 0};
+static GLuint sp_prog[3], sp_fbo[2], sp_tex[2];
+static GLint sp_ua[2], sp_ub[3], sp_uc;
+static const char* SP_FS_A =
+    "#version 330 core\n"
+    "uniform sampler2D src; uniform vec2 limf; uniform float s;\n"
+    "out vec4 o;\n"
+    "vec3 f(ivec2 p){ return texelFetch(src, clamp(p, ivec2(0), ivec2(limf) - 1), 0).rgb; }\n"
+    "void main(){ ivec2 p = ivec2(gl_FragCoord.xy); vec3 c = f(p);\n"
+    "  vec3 n = (f(p + ivec2(1, 0)) + f(p - ivec2(1, 0)) + f(p + ivec2(0, 1)) + f(p - ivec2(0, 1))) * 0.25;\n"
+    "  o = vec4(c + (c - n) * s, 1.0); }\n";
+static const char* SP_FS_B =
+    "#version 330 core\n"
+    "uniform sampler2D src; uniform vec2 lim; uniform vec2 tsz; uniform float ow;\n"
+    "out vec4 o;\n"
+    "vec3 L(float x, float y){ return texture(src, vec2(clamp(x, 0.5, lim.x - 0.5), y) / tsz).rgb; }\n"
+    "void main(){ float t = gl_FragCoord.x / ow * lim.x, y = gl_FragCoord.y;\n"
+    "  float tp = floor(t - 0.5) + 0.5, f = t - tp;\n"
+    "  float w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f), w12 = w1 + w2;\n"
+    "  o = vec4(L(tp - 1.0, y) * w0 + L(tp + w2 / w12, y) * w12 + L(tp + 2.0, y) * w3, 1.0); }\n";
+static const char* SP_FS_C =
+    "#version 330 core\n"
+    "in vec2 uv; uniform sampler2D src; uniform vec2 bsz;\n"
+    "out vec4 o;\n"
+    "vec3 L(float y){ return texture(src, vec2(uv.x, clamp(y, 0.5, bsz.y - 0.5) / bsz.y)).rgb; }\n"
+    "void main(){ float t = uv.y * bsz.y;\n"
+    "  float tp = floor(t - 0.5) + 0.5, f = t - tp;\n"
+    "  float w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f), w12 = w1 + w2;\n"
+    "  o = vec4(clamp(L(tp - 1.0) * w0 + L(tp + w2 / w12) * w12 + L(tp + 2.0) * w3, 0.0, 1.0), 1.0); }\n";
+static bool sp_on() {
+    if (sp_var < 0) { const char* e = getenv("TTT_PRES_SEP"); sp_var = !(e && *e == '0'); }
+    if (!sp_var) return false;
+    if (sp_ok < 0) {
+        sp_ok = 0;
+        const char* fs[3] = {SP_FS_A, SP_FS_B, SP_FS_C};
+        for (int k = 0; k < 3; k++) { sp_prog[k] = gl_program(VS_PRES, fs[k]); if (!sp_prog[k]) { printf("presentacion: filtro por pasadas no disponible\n"); return false; } glUseProgram(sp_prog[k]); glUniform1i(glGetUniformLocation(sp_prog[k], "src"), 0); }
+        sp_ua[0] = glGetUniformLocation(sp_prog[0], "limf"); sp_ua[1] = glGetUniformLocation(sp_prog[0], "s");
+        sp_ub[0] = glGetUniformLocation(sp_prog[1], "lim"); sp_ub[1] = glGetUniformLocation(sp_prog[1], "tsz"); sp_ub[2] = glGetUniformLocation(sp_prog[1], "ow");
+        sp_uc = glGetUniformLocation(sp_prog[2], "bsz");
+        glGenFramebuffers(2, sp_fbo); glGenTextures(2, sp_tex);
+        glUseProgram(prog_gl);
+        sp_ok = 1;
+        printf("presentacion: filtro por pasadas activo\n");
+    }
+    return sp_ok > 0;
+}
+static void sp_target(int k, int w, int h) {
+    glBindTexture(GL_TEXTURE_2D, sp_tex[k]);
+    if (sp_w[k] != w || sp_h[k] != h) {
+        sp_w[k] = w; sp_h[k] = h;
+        glTexImage2D(GL_TEXTURE_2D, 0, 0x881A, w, h, 0, GL_RGBA, 0x140B, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindFramebuffer(GL_FRAMEBUFFER, sp_fbo[k]);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sp_tex[k], 0);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, sp_fbo[k]);
+    glViewport(0, 0, w, h);
+}
+static void sp_draw(GLuint fuente, float su, float sv, float tw, float th, int dx, int vy, int dw, int dh) {
+    int sw = std::max(1, (int)(su * tw + 0.5f)), sh = std::max(1, (int)(sv * th + 0.5f));
+    float s = sharpness();
+    GLuint src = fuente; float lw = (float)sw, lh = (float)sh, tx = tw, ty = th;
+    glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST);
+    glBindVertexArray(vao_gl);
+    if (s > 0.0f) {
+        sp_target(0, sw, sh);
+        glUseProgram(sp_prog[0]); glUniform2f(sp_ua[0], lw, lh); glUniform1f(sp_ua[1], s);
+        glBindTexture(GL_TEXTURE_2D, fuente);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        src = sp_tex[0]; tx = lw; ty = lh;
+    }
+    sp_target(1, dw, sh);
+    glUseProgram(sp_prog[1]); glUniform2f(sp_ub[0], lw, lh); glUniform2f(sp_ub[1], tx, ty); glUniform1f(sp_ub[2], (float)dw);
+    glBindTexture(GL_TEXTURE_2D, src);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(dx, vy, dw, dh);
+    glUseProgram(sp_prog[2]); glUniform2f(sp_uc, (float)dw, lh);
+    glBindTexture(GL_TEXTURE_2D, sp_tex[1]);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glUseProgram(prog_gl);
+}
+static void pq_mark(int w);
 static void dibujar_tramo(int cw, int ch, GLuint fuente, float t0, float t1, bool osk) {
     int dx, dy, dw, dh;
     destino_en(cw, ch, &dx, &dy, &dw, &dh);
@@ -307,6 +405,7 @@ static void dibujar_tramo(int cw, int ch, GLuint fuente, float t0, float t1, boo
     glViewport(0, 0, cw, ch);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
+    if (osk) pq_mark(1);
     glViewport(dx, ch - dy - dh, dw, dh);
     glUseProgram(prog_gl);
     float su = tex_ext ? ext_su : 1.0f, sv = tex_ext ? ext_sv : 1.0f;
@@ -316,7 +415,7 @@ static void dibujar_tramo(int cw, int ch, GLuint fuente, float t0, float t1, boo
     glUniform2f(u_tramo, t0, t1);
     glUniform2f(u_razon, su * tw * t1 / (float)dw, sv * th / (float)dh);
     glUniform1f(u_nitidez, sharpness());
-    glUniform1i(u_modo, filtro_modo());
+    glUniform1i(u_modo, filtro_modo() == 2 && pres_fast() ? 3 : filtro_modo());
     int busy = osk ? busy_now() : 0;
     glUniform1f(u_velo, busy ? 1.0f : 0.0f);
     glActiveTexture(GL_TEXTURE0);
@@ -327,8 +426,10 @@ static void dibujar_tramo(int cw, int ch, GLuint fuente, float t0, float t1, boo
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filtro_gl());
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filtro_gl());
     }
-    glBindVertexArray(vao_gl);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
+    float rx = su * tw * t1 / (float)dw, ry = sv * th / (float)dh;
+    if (filtro_modo() == 2 && pres_fast() && !busy && t0 == 0.0f && t1 == 1.0f && rx <= 1.25f && ry <= 1.25f && sp_on()) sp_draw(fuente, su, sv, tw, th, dx, ch - dy - dh, dw, dh);
+    else { glBindVertexArray(vao_gl); glDrawArrays(GL_TRIANGLES, 0, 3); }
+    if (osk) pq_mark(2);
     if (busy) busy_dibujar(dx, dy, dw, dh);
     if (osk) osk_dibujar(dx, dy, dw, dh);
     if (osk) fps_draw(cw, ch);
@@ -345,6 +446,40 @@ static void dual_close(const char* why) {
     dual_fs = false;
     printf("ventana: segunda pantalla cerrada (%s)\n", why);
     fflush(stdout);
+}
+
+// detail benchmark only: GPU time of the window present (filter, sharpness, overlays) on the window context
+typedef void(__stdcall* T_pqGen)(GLsizei, GLuint*); typedef void(__stdcall* T_pqCnt)(GLuint, GLenum);
+typedef void(__stdcall* T_pqIv)(GLuint, GLenum, GLint*); typedef void(__stdcall* T_pq64)(GLuint, GLenum, unsigned long long*);
+static int pq_ok = -1; static T_pqCnt pq_cnt = nullptr; static T_pqIv pq_iv = nullptr; static T_pq64 pq_64 = nullptr;
+static GLuint pq_id[8][4]; static bool pq_on[8]; static int pq_i = 0; static double pq_ms = 0, pq_ps[3]; static long pq_n = 0;
+static bool pq_ready() {
+    if (pq_ok < 0) {
+        const char* bm = getenv("TTT_BENCHMARK"); pq_ok = 0;
+        if (bm && *bm == '2') {
+            T_pqGen g = (T_pqGen)gl_proc("glGenQueries"); pq_cnt = (T_pqCnt)gl_proc("glQueryCounter");
+            pq_iv = (T_pqIv)gl_proc("glGetQueryObjectiv"); pq_64 = (T_pq64)gl_proc("glGetQueryObjectui64v");
+            if (g && pq_cnt && pq_iv && pq_64) { g(32, &pq_id[0][0]); pq_ok = 1; }
+        }
+    }
+    return pq_ok > 0;
+}
+static void pq_mark(int w) {
+    if (!pq_ready()) return;
+    if (w == 0 && pq_on[pq_i]) {
+        GLint av = 0; pq_iv(pq_id[pq_i][3], 0x8867, &av);
+        if (av) {
+            unsigned long long t[4] = {0, 0, 0, 0}; for (int k = 0; k < 4; k++) pq_64(pq_id[pq_i][k], 0x8866, &t[k]);
+            if (t[3] > t[0] && t[1] >= t[0] && t[2] >= t[1] && t[3] >= t[2]) { pq_ms += (t[3] - t[0]) / 1e6; pq_n++; for (int k = 0; k < 3; k++) pq_ps[k] += (t[k + 1] - t[k]) / 1e6; }
+        }
+    }
+    pq_cnt(pq_id[pq_i][w], 0x8E28);
+    if (w == 3) { pq_on[pq_i] = true; pq_i = (pq_i + 1) & 7; }
+}
+double psp_window_present_gpu(bool reset) {
+    if (reset) { pq_ms = 0; pq_n = 0; for (auto& x : pq_ps) x = 0; return 0; }
+    if (pq_n) printf("presentacion: GPU %.2f ms por cuadro: borrado %.2f, filtro %.2f, capas %.2f (filtro %d, nitidez %.2f)\n", pq_ms / pq_n, pq_ps[0] / pq_n, pq_ps[1] / pq_n, pq_ps[2] / pq_n, filtro_modo(), sharpness());
+    return pq_n ? pq_ms / pq_n : -1.0;
 }
 
 static void pintar_gl() {
@@ -373,7 +508,9 @@ static void pintar_gl() {
         if (dividida) dual_ms = GetTickCount();
         else if (GetTickCount() - dual_ms > 20000) dual_close("20 s sin pantalla dividida");
     }
+    pq_mark(0);
     dibujar_tramo(cli_w, cli_h, fuente, 0.0f, mitad ? 0.5f : 1.0f, true);
+    pq_mark(3);
     { PERF(PZ_SWAP); gl_swap(); }
     if (dual_w && gl_activate(dual_dc, gl_rc_thread)) {
         dibujar_tramo(dual_cw, dual_ch, seg ? seg : fuente, mitad ? 0.5f : 0.0f, mitad ? 0.5f : 1.0f, false);
@@ -827,6 +964,7 @@ static uint8_t stick_x = 128, stick_y = 128;
 
 static volatile bool informe_pedido = false;
 static volatile bool captura_pedida = false;
+bool psp_gpu_ab_more();
 static volatile int depurar_var = 0;
 static volatile int aniso_idx = 2;
 static volatile int sesgo_idx = 0;
@@ -1229,7 +1367,7 @@ void psp_window_rumble_player(int k, float fuerte, float debil, int ms) {
 }
 void psp_window_stick(uint8_t* x, uint8_t* y) { *x = stick_x; *y = stick_y; }
 bool psp_window_report_requested() { bool p = informe_pedido; informe_pedido = false; return p; }
-bool psp_window_capture_requested() { bool p = captura_pedida; captura_pedida = false; return p; }
+bool psp_window_capture_requested() { bool p = captura_pedida || psp_gpu_ab_more(); captura_pedida = false; return p; }
 int psp_window_debug() { return depurar_var; }
 int psp_window_aniso() { return aniso_idx; }
 int psp_window_bias() { return sesgo_idx; }
@@ -1245,6 +1383,9 @@ void psp_window_sleep_wake(int ms) { psp_window_sleep(ms); }
 bool psp_window_frame_pending() { return false; }   // frames are signalled on the game thread here
 void psp_window_frame_ready_lag(int64_t) { psp_window_frame_ready(); }
 int64_t psp_steady_ns() { return (int64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+// benchmark end: its report opens in the default text viewer and the game closes
+void psp_window_bm_end(const char* path) { if (path && *path) ShellExecuteA(nullptr, "open", path, nullptr, nullptr, SW_SHOWNORMAL); abierta = false; }
+uint32_t psp_window_ram_mb() { MEMORYSTATUSEX m; m.dwLength = sizeof m; return GlobalMemoryStatusEx(&m) ? (uint32_t)(m.ullTotalPhys >> 20) : 0; }
 
 unsigned psp_window_ms() { return (unsigned)GetTickCount(); }
 
@@ -1266,6 +1407,7 @@ void psp_window_paint() {}
 void psp_window_frame_ready() {}
 bool psp_window_hook_due() { return false; }
 void psp_window_texture(unsigned, int, int, int, int, void*) {}
+double psp_window_present_gpu(bool) { return -1.0; }
 void psp_window_texture_dual(unsigned) {}
 void psp_window_texture_mid(unsigned, int) {}
 void* psp_window_present_begin() { return nullptr; }
@@ -1308,6 +1450,8 @@ void psp_window_sleep_wake(int ms) { (void)ms; }
 bool psp_window_frame_pending() { return false; }
 void psp_window_frame_ready_lag(int64_t) {}
 int64_t psp_steady_ns() { return (int64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+void psp_window_bm_end(const char*) { abierta = false; }
+uint32_t psp_window_ram_mb() { return 0; }
 unsigned psp_window_ms() { return 0; }
 double psp_window_clock() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();

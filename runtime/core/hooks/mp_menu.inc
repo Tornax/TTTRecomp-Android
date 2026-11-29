@@ -1240,6 +1240,10 @@ void mpm_frame(const Ctx& c) {
 void mpm_pak(uint32_t dir, Ctx& c) {
     static int on = -1;
     if (on < 0) { const char* e = getenv("TTT_LOCAL_MPPAK"); on = !(e && *e == '0'); }
+    if (dir == 0x0882FFA4u && c.r[31] == 0x089D2888u) {   // the loader sized its buffer (+0x18) before this call: a bigger pak would overrun it
+        uint32_t cap = psp_l32(c.r[5] + 0x18), need = mpm_call(c, 0x08831CACu, (uint32_t)(int32_t)(int16_t)c.r[6]);
+        if (need > cap) { printf("aviso: el pak %d mide %u bytes y su buffer %u: carga con riesgo\n", (int)(int16_t)c.r[6], need, cap); fflush(stdout); }
+    }
     if (!on || !lmp_cfg_on) return;
     int r = dir == 0x0882FFA4u ? 6 : 5;
     int16_t idx = (int16_t)c.r[r];

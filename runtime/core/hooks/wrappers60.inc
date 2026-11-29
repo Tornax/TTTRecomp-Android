@@ -42,6 +42,14 @@ static void hs_release(uint32_t p) {
     auto pv = hs_free.lower_bound(b);
     if (pv != hs_free.begin()) { --pv; if (pv->first + pv->second == b) { b = pv->first; n += pv->second; hs_free.erase(pv); } }
     hs_free[b] = n;
+    for (size_t i = 0; i < hs_regions.size(); i++) {   // a block wholly free goes back to the port pool (it would stay taken for good)
+        if (hs_regions[i].first != b || hs_regions[i].second != n) continue;
+        hs_free.erase(b); psp_free(b);
+        hs_regions.erase(hs_regions.begin() + (long)i);
+        static int logs = 0;
+        if (logs++ < 40) { printf("memoria: bloque de reserva 0x%08X de %u KB devuelto, en reserva %u KB\n", b, n / 1024, hs_total / 1024); fflush(stdout); }
+        break;
+    }
 }
 // arena_room: arena record at [0x08A7D4D0] + 16 * id = {base, next, size, used}; 0x088FE410 never checks used against size.
 // Seen: Pilaf Machine (BT3) ultimate, a later node pool landed on the class 6 pool and broke its owner link (no model, endless destroy)
@@ -459,7 +467,7 @@ static void rs_quit(int team, bool mine) {
 static void ws_leave(Ctx& c, const char* why) {
     uint32_t net = psp_l32(0x08A78A28u);
     printf("net: se sale del combate en red (%s), red 0x%08X\n", why, net);
-    mpm_after_surv = 1;
+    if (net_online_on()) mpm_after_surv = 1;   // En linea again only for online sessions; LAN goes back as the game does
     if (ws_gp(net)) hud_guest(c, 0x08817390u, net);
 }
 static void ws_quit_tick(Ctx& c) {
@@ -505,6 +513,54 @@ static uint32_t ld_next_d = 0, ld_next_epoch = 0, ld_waits0 = 0, ld_svb = 0xFFFF
 static int32_t ld_rx[4], ld_ack[4], ld_own = -1, ld_me = -1;
 static bool ld_on = false, ld_host = false, ld_seen[4];
 static bool pl_net() { return ld_on; }
+// item 81 step 10: port commands inside the lockstep input. Bits 26..31 of the buttons are no PSP button: each own entry carries one
+// nibble (bit 31 first nibble of a message, bit 30 valid, 26..29 data); they are taken out of raw pad k before 0x08819FA0 converts
+// it, the same lockstep frame on every machine, so the commands are applied in step everywhere
+static const int NC_LEN[16] = {0, 4, 1, 7, 7, 1, 8};   // data nibbles after the type nibble (1 test counter, 2 select style, 3 select choice, 4 select map, 5 select exit, 6 select choice for a COM row)
+static std::deque<uint8_t> nc_out;   // 0x10 = first nibble
+static uint8_t nc_msg[4][24];
+static int nc_n[4] = {-1, -1, -1, -1};
+static int32_t nc_last = -1;
+static void nc_apply(int k, int type, const uint8_t* d);
+static void nc_send(int type, const uint8_t* d) { nc_out.push_back((uint8_t)(0x10 | (type & 15))); for (int i = 0; i < NC_LEN[type & 15]; i++) nc_out.push_back(d[i] & 15); }
+static void nc_reset() { nc_out.clear(); for (int k = 0; k < 4; k++) nc_n[k] = -1; nc_last = -1; }
+static uint32_t nc_put(int32_t f, uint32_t b) {   // own store of frame f: next nibble into the free bits
+    b &= 0x03FFFFFFu;
+    if (f <= nc_last || nc_out.empty()) return b;
+    nc_last = f;
+    uint8_t v = nc_out.front(); nc_out.pop_front();
+    return b | 0x40000000u | (uint32_t)(v & 15) << 26 | (v & 0x10 ? 0x80000000u : 0);
+}
+static void nc_take(uint32_t k) {   // 0x08819FA0(k): the commands leave the raw pad before the game reads it
+    if (!ld_on || k > 3) return;
+    uint32_t a = 0x08AF31A0u + 16 * k + 4, b = psp_l32(a);
+    if (!(b & 0xFC000000u)) return;
+    psp_s32(a, b & 0x03FFFFFFu);
+    if (!(b & 0x40000000u)) return;
+    int v = (int)((b >> 26) & 15);
+    if (b & 0x80000000u) { nc_msg[k][0] = (uint8_t)v; nc_n[k] = 1; }
+    else if (nc_n[k] < 1) return;
+    else nc_msg[k][nc_n[k]++] = (uint8_t)v;
+    int t = nc_msg[k][0];
+    if (nc_n[k] < 1 + NC_LEN[t]) return;
+    nc_n[k] = -1;
+    if (NC_LEN[t]) nc_apply((int)k, t, nc_msg[k] + 1);
+}
+static bool nc_test_on() { static int v = -1; if (v < 0) { const char* e = getenv("TTT_NET_CMD_TEST"); v = e && *e == '1'; } return v != 0; }
+static void nc_test_tick() {   // TTT_NET_CMD_TEST=1: a numbered test message every 2 s; both machines must log it at the same frame
+    static uint32_t lvb = 0, n = 0;
+    uint32_t vb = psp_l32(0x08A78E14u);
+    if (!nc_test_on() || !ld_on || !nc_out.empty() || vb - lvb < 120) return;
+    lvb = vb; n++;
+    uint8_t d[4] = {(uint8_t)(n >> 12), (uint8_t)(n >> 8), (uint8_t)(n >> 4), (uint8_t)n};
+    nc_send(1, d);
+    printf("net: comando de prueba %u enviado (jugador %d, cuadro %u)\n", n & 0xFFFF, ld_me + 1, ld_cur);
+}
+static void nc_apply(int k, int type, const uint8_t* d) {
+    static int logs = 0;
+    if (type == 1 && logs++ < 60) printf("net: comando de prueba %d del jugador %d aplicado en el cuadro %u\n", d[0] << 12 | d[1] << 8 | d[2] << 4 | d[3], k + 1, ld_cur);
+    if (type >= 2 && type <= 6) sm_net_cmd(k, type, d, ld_cur);
+}
 // 52b: a blast node lives its blast_params time after its hits and the attacker stays in the launch loop until the node's
 // destructor calls 0x08894ACC. Hits are counted on the victim side (0x0892424C, hit info +0x70 node, +0x74 attack); when
 // every victim got the hit count (blast_params +0x0A, plus 1) the attacker is released at once and the destructor's later
@@ -614,6 +670,7 @@ static void ld_end(bool wipe = true) {
             printf("net: peor tasa de esperas %.1f %%, ajuste del retardo para la logica a %u fps: +%d (antes +%d)\n", worst * 100, ld_sstep ? 30 : 60, x, was);
         }
     }
+    nc_reset();
     ld_on = false; ld_cur = 0; ld_frames = 0; ld_waits = 0; ld_wait_ms = 0; ld_waits0 = 0; ld_wait0_ms = 0; ld_got = 0; ld_late = 0;
     if (!wipe && ld_buf) return;
     if (!ld_buf) { ld_buf = psp_reserve((4 * LD_RING + 4) * 16); psp_net_set_stream(patch_net_delay.val != 0); }
@@ -698,6 +755,7 @@ static void ld_stream() {
 }
 static void ld_tick() {
     if (!patch_net_delay.val) return;
+    nc_test_tick();
     ld_drain();
     ld_stream();
     if (!ld_next_d && !(ld_on && ld_host)) return;
@@ -734,6 +792,7 @@ static bool ld_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
         uint32_t k = c.r[5] & 3, e = c.r[6], f = psp_l32(e), s = ld_slot(k, f);
         if ((int32_t)f < 0) return true;
         memcpy(psp_p(s), psp_p(e), 16);
+        psp_s32(s + 8, nc_put((int32_t)f, psp_l32(s + 8)));
         ld_tag[k][f & (LD_RING - 1)] = LD_LOCAL;
         ld_me = (int32_t)k;
         if ((int32_t)f > ld_own) ld_own = (int32_t)f;
@@ -808,6 +867,7 @@ static int cel_phase(int ty) {   // aura types with a permanent tint (TTT_CEL_PH
     char k[8]; snprintf(k, sizeof(k), ",%d,", ty);
     return ty && strstr(list, k) ? 1 : 0;
 }
+void psp_ge_fig_body(uint32_t a, uint32_t ent);
 static int cel_b(uint32_t a) { FReg f; f.u = psp_l32(a); float v = f.f * 255.0f + 0.5f; return !(v > 0.0f) ? 0 : v > 255.0f ? 255 : (int)v; }
 static bool cel_wrap(Ctx& c, void (*orig)(Ctx&)) {
     int cv = cel_on();   // 0 off, 1/2 every fighter, 3/4 Mixed: still marked, the GPU applies it only to BT3 models (they carry normals)
@@ -832,7 +892,8 @@ static bool cel_wrap(Ctx& c, void (*orig)(Ctx&)) {
     psp_s32(p + 8, 0x00E30000u | (uint32_t)(cel_phase(ty) << 8) | (uint32_t)((costume_lv1(k) || vlv1) << 9) | (uint32_t)(veyes << 10) | (uint32_t)(nrm_only << 11) | (uint32_t)(cel_force_now << 12) | (uint32_t)(none << 13) | (uint32_t)(k + 1));
     c.r[5] = p + 12;
     orig(c);
-    uint32_t e = c.r[2];
+    uint32_t e = c.r[2], bd = psp_l32(ent + 0x16C0);
+    if (bd > p && bd < e) psp_ge_fig_body(bd, ent);   // the body sublist of this draw (EBOOT_TTT 161)
     if (e && e < 0x10000000u) { psp_s32(e, 0x00E40000u); c.r[2] = e + 4; }
     static int logs = 0; static uint32_t last[8];
     uint32_t key = (uint32_t)(r << 16 | g << 8 | b) ^ (uint32_t)((in > 128) << 24) ^ (uint32_t)(ty << 25);
@@ -873,7 +934,7 @@ static void wat_wrap(Ctx& c, void (*orig)(Ctx&)) {
             float b0 = -(a01 * a22 - a02 * a21) / det, b1 = (a00 * a22 - a02 * a20) / det, b2 = -(a00 * a21 - a01 * a20) / det;
             psp_wat_cam_g[0] = b0; psp_wat_cam_g[1] = b1; psp_wat_cam_g[2] = b2;
             psp_wat_cam_g[3] = -(m[12] * b0 + m[13] * b1 + m[14] * b2);
-            psp_wat_cam_g[4] = 1.0f; psp_wat_cam_g[5] += 1.0f;
+            psp_wat_cam_g[4] = 1.0f; if (!cv.on) psp_wat_cam_g[5] += 1.0f;   // the counter marks a battle frame (screen effects); a menu 3D view drawn with the camera left by the last battle is not one
         }
     }
     orig(c);
@@ -1737,7 +1798,8 @@ static void psp_wrap_body(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
     if ((dir == 0x08A06BB8u || dir == 0x089FC394u || dir == 0x089FCC08u) && cs_wrap(dir, c, orig)) return;
     if (dir == 0x08A0A0A0u) { sm_cursor(c, orig); return; }
     if (dir == 0x08A05634u) { if (!mp_stage_draw(c)) orig(c); return; }
-    if (dir == 0x0881A1A0u) { s3d_a1a0_vb = psp_l32(0x08A78E14u); wt_tick(); ch_tick(c); tp_tick(c); mpm_frame(c); cr_frame(c); s3d_tick(c); m3d_tick(c); rm_tick(c); sc_tick(c); vw_tick(c); ip_trace(c); }
+    if (dir == 0x089FA64Cu) { if (!mz_help(c)) orig(c); return; }
+    if (dir == 0x0881A1A0u) { s3d_a1a0_vb = psp_l32(0x08A78E14u); wt_tick(); ch_tick(c); tp_tick(c); mpm_frame(c); bm_tick(c); cr_frame(c); s3d_tick(c); m3d_tick(c); rm_tick(c); sc_tick(c); vw_tick(c); ip_trace(c); }
     if (dir == 0x0880BBF4u) { cv_draw3d(c); s3d_draw(c); m3d_draw(c); rm_draw(c); sc_draw(c); orig(c); return; }
     if (dir == 0x089D1B94u && c.r[31] == 0x089F228Cu && bh_tw_band(c, orig)) return;   // technique window band (BT3 HUD)
     if (dir == 0x089D1B94u && (c.r[31] == 0x089D8C14u || c.r[31] == 0x089D8CCCu) && sz_boost_inst(c, orig)) return;   // power-up title: SZ BBoost notice
@@ -1749,15 +1811,16 @@ static void psp_wrap_body(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
     if (dir == 0x088404D8u && c.r[31] == 0x089F8D08u && s3d_pair(c, orig)) return;
     if (dir == 0x08839268u && ac_boot_wrap(c, orig)) return;
     if (dir == 0x0881A140u) {
-        ld_tick(); psp_disc_reload_poll(ld_on || net_online_on());
+        ld_tick(); psp_disc_reload_poll(ld_on || net_online_on()); sn_tick();
         if (psp_l32(0x08A78E14u) - s3d_a1a0_vb > 2) { cv_tick(c); s3d_tick(c); m3d_tick(c); rm_tick(c); sc_tick(c); vw_tick(c); }   // net session (scene 8, mode 8 in its select): the main loop skips 0x0881A1A0, the 3D views tick from the local pad read
     }
     if (dir == 0x088566C4u) { rs_result(c); orig(c); return; }
+    if (dir == 0x08819FA0u) { nc_take(c.r[4]); orig(c); return; }
     if ((dir == 0x0881A140u || dir == 0x08905008u) && ws_wrap(dir, c, orig)) return;
     if ((dir == 0x088174ACu || dir == 0x088174FCu || dir == 0x08816E24u) && ld_wrap(dir, c, orig)) return;
     if (dir == 0x0883EE74u && mv_wrap(c, orig)) return;
     if (dir == 0x0883EE74u && mpn_wrap(dir, c, orig)) return;
-    if (dir == 0x0882FFA4u || dir == 0x08830274u) mpm_pak(dir, c);
+    if (dir == 0x0882FFA4u || dir == 0x08830274u || dir == 0x089D2828u) mpm_pak(dir, c);
     if (dir == 0x088404D8u && ro_bind(c, orig)) return;
     if (costume_wrap(dir, c, orig)) return;
     if (dir == 0x088553F0u && tw_wait(c)) { c.r[2] = 0; return; }

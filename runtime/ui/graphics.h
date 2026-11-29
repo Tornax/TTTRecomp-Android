@@ -85,7 +85,7 @@ static void gw_read() {
     gw_v.sndw = gw_env("TTT_SND_WATER", 1) != 0;
     gw_v.selv = gw_env("TTT_SEL_VOICE", 1) != 0;
     gw_v.selentry = gw_env("TTT_SEL3D_ENTRY", 0) == 1 ? 1 : 0;
-    gw_v.selstyle = gw_env("TTT_SEL_STYLE", 0) == 1 ? 1 : 0;
+    { int v = gw_env("TTT_SEL_STYLE", 0); gw_v.selstyle = v == 1 || v == 2 ? v : 0; }
     gw_v.storm = gw_env("TTT_BT3_STORM", 1) != 0;
     gw_v.bubbles = gw_env("TTT_BT3_BUBBLES", 1) != 0;
     gw_v.haze = gw_env("TTT_BT3_HAZE", 1) != 0;
@@ -166,7 +166,7 @@ static void gw_save() {
     fprintf(f, "TTT_SEL3D_ENTRY=%d\n", gw_v.selentry);
     _putenv_s("TTT_SEL3D_ENTRY", gw_v.selentry ? "1" : "0");
     fprintf(f, "TTT_SEL_STYLE=%d\n", gw_v.selstyle);
-    _putenv_s("TTT_SEL_STYLE", gw_v.selstyle ? "1" : "0");
+    _putenv_s("TTT_SEL_STYLE", gw_v.selstyle == 2 ? "2" : gw_v.selstyle ? "1" : "0");
     fprintf(f, "TTT_BT3_STORM=%d\nTTT_BT3_BUBBLES=%d\nTTT_BT3_HAZE=%d\n", gw_v.storm, gw_v.bubbles, gw_v.haze);
     _putenv_s("TTT_BT3_STORM", gw_v.storm ? "1" : "0"); _putenv_s("TTT_BT3_BUBBLES", gw_v.bubbles ? "1" : "0"); _putenv_s("TTT_BT3_HAZE", gw_v.haze ? "1" : "0");
     fprintf(f, "TTT_RAIN=%d\nTTT_WET=%d\nTTT_CHARGE2=%d\n", gw_v.rain, gw_v.wet, gw_v.chg2);

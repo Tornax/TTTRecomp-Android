@@ -1,7 +1,49 @@
 # Pendiente (lista para retomar)
 
-Actualizado: 2026-11-25. Rama `android-port`: commit local 39cf925 + merge de upstream 00d908b (sin push). Detalle de cada tema en `PLAN_HILO_GE.md`, `NOTAS.md` y
+Actualizado: 2026-11-29. Rama `android-port`: commit local 39cf925 + merge de upstream 00d908b (sin push). Detalle de cada tema en `PLAN_HILO_GE.md`, `NOTAS.md` y
 `ROADMAP_ANDROID.md`. Orden sugerido de arriba abajo.
+
+## 0. Merge con upstream a53eed8 (2026-11-29) y después optimización de GPU
+
+Registro del teléfono de la APK 09:31 (`run_android.0931.log`, ~58 min de campaña): mediana 60 fps, pero el 21 % de los tramos
+de combate va a 44-56 fps, todos con la GPU limitada por calor a 443 MHz y ocupada 95-98 % (7,5-9,8 M ciclos por cuadro;
+a 443 MHz caben 7,4). La CPU no limita. Hace falta quitar a la GPU un 15-22 % sin recortes visuales. El usuario vio además
+fallos y un bloqueo en la campaña (sin describir aún: preguntar).
+
+Orden elegido por el usuario: **primero el merge con upstream**, luego medir con su benchmark y optimizar la GPU (contorno
+propio del juego en una pasada, cadena del bloom, tráfico de memoria; ver la propuesta en la conversación del 29).
+
+Merge de origin/main a53eed8 (44 commits: dibujos residentes en GPU con transform feedback `TTT_GPU_RES`, luchadores nativos
+`TTT_NATIVE_FIGHTERS`, reserva de texturas `TTT_TEX_POOL`, 2D con varias texturas `TTT_GL_MULTITEX`, envío temprano
+`TTT_GL_EARLY_FLUSH`, benchmark `TTT_BENCHMARK=1`, selección BT3/Sparking en más modos y en red):
+- [x] Commit previo `ae2ee33` (emboscada/picado a 60 fps + `tp_diag` temporal).
+- [x] Conflictos (`gpu_gl.h` 27, `gpu.cpp` 2, `window.cpp` 2, `wrappers60.inc` 2) resueltos para el hilo GL partido:
+  - Datos por vaciado de la ruta residente (`gr_pt`, `gr_ct`, `gr_mstage`, `gr_up`, `gr_jobs`, `gr_bt`, `gr_ft`, `gr_smp`,
+    `gr_so`, `gr_sn`, `gr_ref`, `gr_nv/np/nc`, `gr_refok`) viajan en `FlushPkt` (macros `gr_* -> fq.gr_*` en el lado GL).
+    El fin del lote del lado de lectura (`gr_gen++`, `gr_reset` → `gr_mtop = 0` + `gr_clear_draws`) va en `pk_pack`; el lado
+    GL limpia su paquete con `gr_fq_clear` (sustituye a `gr_end`). `gr_job_k` pasa detrás de las macros (escribe el paquete).
+  - `gr_gl_dec()`: el programa y los búferes residentes se crean en el hilo GL (`gl_sync`) aunque los pida la lectura.
+  - Reserva de texturas en el lado de lectura (nombres; edad 4 cuadros, no 3; los borrados con `gl_post`).
+  - `glr_tex_par` usa los campos `ch_*` de `TexState` (+ `ch_dyn` nuevo), no `e.chain->` (la entrada puede cambiar).
+  - Uniforms de `glr_state` con `glm_*` (upstream deja el programa ligero enlazado entre dibujos: `glr_lite_keep`);
+    `glm_4f` nuevo para la mezcla con máscara de bits. El programa ligero con paleta nunca en trabajos residentes.
+  - Anillo de vértices: sin él cuando hay vértices residentes (`gr_nv`): el transform feedback escribe en `gv_vbo`.
+  - `ol_fit_gv` también ajusta con los trabajos residentes (centros de cajas de huesos) y sigue calculando `fz_cur`.
+  - Mezcla de los dos perfiladores de GPU (`TTT_GPU_PROF=2` con glFinish + marcas de tiempo de upstream).
+- [x] Upstream deja la ruta residente, los luchadores nativos y la cel por GPU dentro de `#ifdef _WIN32`: aquí `#if TTT_HAS_GL`
+      (6 bloques de `gpu.cpp`, igual que hicimos con `gv_prim`). Su shader (`GR_VS`) pasa por `gl_es_src` + precisión de
+      `samplerBuffer` en GLES. `benchmark.inc`: `cpuid.h` solo en x86. SDL: `psp_window_present_gpu/bm_end/ram_mb`.
+- [x] `GL_TEXTURE_LOD_BIAS` ya no se pone en GLES (`glr_lod_bias`): la nueva comprobación de errores de upstream lo
+      mostraba (0x500, ya pasaba antes sin verse).
+- [x] Termux, driver nativo (demo): 60 fps, `TTT_GLGUARD=1` sin avisos, `gpu_res: listo`, ~500 prims residentes por cuadro.
+      Hilo GE −28 % (4,6 → 3,3 M ciclos por cuadro). GPU: A/B por cuadro de `TTT_GPU_RES` dentro del ruido (±3-5 %);
+      `TTT_GL_EARLY_FLUSH=0` no ahorra GPU. `TTT_GPU_RES`, `TTT_NATIVE_FIGHTERS` y `TTT_GL_EARLY_FLUSH` se releen con `TTT_AB`.
+- [x] Zink: combate con capturas bien (las franjas negras arriba en las capturas son de xshot en este X11: salen igual con
+      el runtime de antes del merge, comprobado). Mismos 30 avisos de stencil que antes.
+- [ ] Parches para upstream `outline_fix` y `map_light_far_fix`: ya no aplican sobre a53eed8 (upstream sigue sin calcular el
+      ajuste del contorno sin cel): rehacerlos. `vfpu_fp_contract` y `ambush60_fix` aplican.
+- [ ] Teléfono: APK del merge (ver fecha en la conversación). Comprobar fps, «hilo GE», líneas `gpu_res:`/`nativo:`,
+      `gl: error` (debe haber 0), luchadores/sombras/contornos, selección BT3, y que el picado/emboscada sigan bien.
 
 ## 1. Seguir probando en el teléfono (APK 14:57, 2026-11-23: merge con upstream)
 
