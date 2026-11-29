@@ -188,7 +188,8 @@ static GLint u_escuv = -1, u_tamtex = -1, u_razon = -1, u_nitidez = -1, u_modo =
 
 // TTT_FILTER: 0 nearest, 1 bilinear, 2 box when shrinking and Catmull-Rom when enlarging
 static int filtro_modo() {
-    if (filtro_var < 0) { const char* e = getenv("TTT_FILTER"); filtro_var = e ? atoi(e) : 2; }
+    static int abv = -1; if (abv < 0) { const char* e = getenv("TTT_AB"); abv = e && *e ? 1 : 0; }
+    if (filtro_var < 0 || (abv && filtro_var > 0)) { const char* e = getenv("TTT_FILTER"); filtro_var = e ? atoi(e) : 2; if (abv && filtro_var < 1) filtro_var = 1; }   // A/B: 1 (bilinear) or 2, same texture filter
     return filtro_var;
 }
 static int filtro_gl() { return filtro_modo() == 0 ? GL_NEAREST : GL_LINEAR; }

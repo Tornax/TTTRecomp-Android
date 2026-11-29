@@ -1266,6 +1266,7 @@ static bool glr_st_lite = false;   // the current state has no CLUT target, soft
 static float glr_bolt_w = 0.0f, glr_chg_x = 0.0f;
 static long glr_lite_n = 0, glr_draw_n = 0, glr_clr_n = 0; static double glr_a0_px = 0;
 static int glr_clr_var = -1, glr_a0_var = -1;
+static bool glr_clr_strips() { static int v = -2; if (v == -2 || ab_live()) { const char* e = getenv("TTT_CLR_STRIPS"); v = !(e && *e == '0'); } return v > 0; }   // runs of clear sprites tiling the scissor: one glClear
 static bool glr_clr_on() { if (glr_clr_var < 0) { const char* e = getenv("TTT_GL_CLEAR"); glr_clr_var = e && *e ? atoi(e) : 1; } return glr_clr_var > 0; }   // clear-mode sprites covering the scissor become glClear
 static bool glr_a0_on() { if (glr_a0_var < 0) { const char* e = getenv("TTT_SKIP_A0"); glr_a0_var = e && *e ? atoi(e) : 1; } return glr_a0_var > 0; }   // alpha-blended 2D draws with alpha 0 everywhere are not drawn
 static double gq_px[GQ_N]; static long gq_dn[GQ_N];   // fragments (Mpx, before depth/alpha test) and draws per zone
@@ -5951,7 +5952,24 @@ static void glr_flush_queue() {
         if (t.cls == 1 && e.cleared && glr_clr_on()) {
             int sx0 = e.sx0 < 0 ? 0 : e.sx0, sy0 = e.sy0 < 0 ? 0 : e.sy0;
             float x0 = std::min(t.v[0].x, t.v[1].x), x1 = std::max(t.v[0].x, t.v[1].x), y0 = std::min(t.v[0].y, t.v[1].y), y1 = std::max(t.v[0].y, t.v[1].y);
-            if (x0 <= (float)sx0 && y0 <= (float)sy0 && x1 >= (float)(e.sx1 + 1) && y1 >= (float)(e.sy1 + 1)) {
+            float ex = (float)(e.sx1 + 1), ey = (float)(e.sy1 + 1);
+            bool cover = x0 <= (float)sx0 && y0 <= (float)sy0 && x1 >= ex && y1 >= ey;
+            size_t clast = i;
+            if (!cover && glr_clr_strips()) {   // the game clears the screen in 32 px columns: a run of clear sprites with the same state, colour and
+                // depth that tiles the scissor between them is one clear too (drawn, a tiler first loads the old colour, depth and stencil)
+                bool colv = x0 <= (float)sx0 && y0 <= (float)sy0 && y1 >= ey, rowh = x0 <= (float)sx0 && y0 <= (float)sy0 && x1 >= ex;
+                float cx = x1, cy = y1;
+                for (size_t k = i + 1; k < queue.size() && k != cdk_at && (colv || rowh); k++) {
+                    const Job& q = queue[k];
+                    if (q.cls != 1 || q.st_tex != t.st_tex || q.col_flat != t.col_flat || q.v[2].z != t.v[2].z) break;
+                    float qx0 = std::min(q.v[0].x, q.v[1].x), qx1 = std::max(q.v[0].x, q.v[1].x), qy0 = std::min(q.v[0].y, q.v[1].y), qy1 = std::max(q.v[0].y, q.v[1].y);
+                    if (colv && qy0 <= (float)sy0 && qy1 >= ey && qx0 <= cx && qx1 > cx) cx = qx1; else colv = false;
+                    if (rowh && qx0 <= (float)sx0 && qx1 >= ex && qy0 <= cy && qy1 > cy) cy = qy1; else rowh = false;
+                    if ((colv && cx >= ex) || (rowh && cy >= ey)) { cover = true; clast = k; break; }
+                }
+            }
+            if (cover) {
+                i = clast;   // the rest of the run is in this clear
                 glr_draw_batch();
                 uint32_t c = t.col_flat;
                 glClearColor((c & 255) / 255.0f, ((c >> 8) & 255) / 255.0f, ((c >> 16) & 255) / 255.0f, (c >> 24) / 255.0f);
