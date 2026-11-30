@@ -1,6 +1,6 @@
 # Pendiente (lista para retomar)
 
-Actualizado: 2026-11-29 (tarde). Rama `android-port`: commits locales hasta ad8fea7 (sin push). Detalle de cada tema en `PLAN_HILO_GE.md`, `NOTAS.md` y
+Actualizado: 2026-11-30. Rama `android-port`: commits locales hasta ad8fea7 (sin push). Detalle de cada tema en `PLAN_HILO_GE.md`, `NOTAS.md` y
 `ROADMAP_ANDROID.md`. Orden sugerido de arriba abajo.
 
 ## 00. Optimización de GPU tras el merge (2026-11-29 tarde, APK 16:51)
@@ -23,7 +23,9 @@ Hecho (commits locales, sin cambio visual):
       cubre la tijera es un `glClear` (`TTT_CLR_STRIPS=0` lo apaga). **-2/3 %**.
 - Probado y descartado: `glInvalidateFramebuffer` de profundidad al final del cuadro (0 %); borrar el destino entero sin
   tijera (0 en combate, -6/9 % solo en menús); dibujar 1 de las 3 capas de la pasada 3 del contorno (≤2 %).
-- [ ] Teléfono: probar la APK 16:51 (fps en combate largo con calor, luz del ki en el suelo, nada raro al empezar cuadro).
+- [x] Teléfono, APK 16:51 (`run_android.1651.log`, 2026-11-30): ~25 min, 242 tramos de combate, mediana 60, p10 59,98,
+      solo 2 % por debajo de 57 (la APK 09:31 tenía 21 %), 0 errores GL, máx. 68,8 °C. Tramos bajos con la GPU a 389 MHz.
+      Falta que el usuario confirme a ojo: luz del ki en el suelo y nada raro al empezar cuadro.
 - Siguientes candidatos: efectos 3D (6-9 %), luz del ki aún 16-20 % (10 de luz real cerca; el test por píxel ~7 %: se
   podría saltar por dibujo con cajas en la CPU), escalado final (Catmull 9 lecturas + nitidez 4).
 
