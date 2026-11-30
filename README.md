@@ -1,5 +1,8 @@
 # TTTRecomp
 
+> [!NOTE]
+> **This fork adds an Android port** (early stage). See [README_ANDROID.md](README_ANDROID.md). The rest of this file is the original PC README.
+
 A native Windows port of **Dragon Ball Z: Tenkaichi Tag Team** (PSP, ULUS10537), made by statically recompiling the original game code into C++.
 
 TTTRecomp is not an emulator. The game's MIPS code is translated ahead of time into C++ and compiled into a regular Windows program, with a new runtime that replaces the PSP hardware: OpenGL renderer, audio, input, saves, and networking. Because the port runs as native code, it can go far beyond the original hardware: higher resolutions, 60 fps (experimental), online play, a full mod system, and a much larger roster.
