@@ -56,6 +56,7 @@ public class InstaladorActivity extends Activity {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        Diag.iniciar(this);
         prefs = getSharedPreferences("instalador", MODE_PRIVATE);
         String comp = getIntent().getComponent() != null ? getIntent().getComponent().getClassName() : "";
         boolean forzar = comp.endsWith(".Instalar") || getIntent().getBooleanExtra("instalador", false);
@@ -70,6 +71,17 @@ public class InstaladorActivity extends Activity {
     protected void onNewIntent(Intent i) {
         super.onNewIntent(i);
         setIntent(i);
+    }
+
+    /** Data folder from the field: a bare name ("TTTRecomp_PRUEBA") goes in internal storage, no trailing slash. */
+    private String datos() {
+        String d = etDatos.getText().toString().trim();
+        while (d.length() > 1 && d.endsWith("/")) d = d.substring(0, d.length() - 1);
+        if (d.isEmpty()) return DATOS_DEF;
+        if (d.startsWith("sdcard/") || d.equals("sdcard")) d = "/" + d;
+        if (d.equals("/sdcard") || d.startsWith("/sdcard/")) d = "/storage/emulated/0" + d.substring(7);
+        if (!d.startsWith("/")) d = "/storage/emulated/0/" + d;
+        return d;
     }
 
     private boolean listo() {
@@ -218,7 +230,7 @@ public class InstaladorActivity extends Activity {
         if (tvPaso == null) return;
         CompilarService.oyente = () -> runOnUiThread(this::refrescar);
         if (etIso.getText().length() == 0) {
-            File c = new File(etDatos.getText().toString().trim(), "game/game.iso");
+            File c = new File(datos(), "game/game.iso");
             if (c.isFile()) etIso.setText(c.getAbsolutePath());
         }
         comprobar();
@@ -262,7 +274,9 @@ public class InstaladorActivity extends Activity {
 
         File iso = new File(etIso.getText().toString().trim());
         isoOk = false;
+        String sinPermiso = T.t("✗ No puedo leerlo: falta el permiso del paso 1", "✗ Cannot read it: the permission of step 1 is missing");
         if (etIso.getText().length() == 0) tvIso.setText("");
+        else if (!perm) tvIso.setText(sinPermiso);
         else if (!iso.isFile()) tvIso.setText(T.t("✗ No existe (o falta el permiso)", "✗ Not found (or no permission)"));
         else if (iso.length() < (500L << 20)) tvIso.setText(T.t("✗ Demasiado pequeña para ser la ISO", "✗ Too small to be the ISO"));
         else {
@@ -274,6 +288,7 @@ public class InstaladorActivity extends Activity {
         String h = etEboot.getText().length() == 0 ? "" : cabecera(eb);
         ebootOk = false;
         if (etEboot.getText().length() == 0) tvEboot.setText("");
+        else if (!perm) tvEboot.setText(sinPermiso);
         else if (h == null) tvEboot.setText(T.t("✗ No existe (o falta el permiso)", "✗ Not found (or no permission)"));
         else if (h.equals("~PSP")) tvEboot.setText(T.t("✗ Está cifrado: hace falta el volcado descifrado de PPSSPP", "✗ Encrypted: the decrypted PPSSPP dump is needed"));
         else if (!h.equals("\u007fELF")) tvEboot.setText(T.t("✗ No es un EBOOT descifrado (ELF)", "✗ Not a decrypted EBOOT (ELF)"));
@@ -282,13 +297,14 @@ public class InstaladorActivity extends Activity {
             tvEboot.setText(T.t("✓ ELF descifrado (la versión se comprueba al compilar)", "✓ Decrypted ELF (the version is checked when building)"));
         }
 
-        File d = new File(etDatos.getText().toString().trim());
+        File d = new File(datos());
         File e = d;
         while (e != null && !e.exists()) e = e.getParentFile();
         if (e != null) {
             long libre = new StatFs(e.getAbsolutePath()).getAvailableBytes();
             boolean hecho = new File(d, "assets/Packfile").isDirectory();
-            tvEspacio.setText(String.format(T.t("Libre: %.1f GB", "Free: %.1f GB"), libre / 1073741824.0) +
+            tvEspacio.setText((d.getPath().equals(etDatos.getText().toString().trim()) ? "" : "→ " + d.getPath() + "\n") +
+                              String.format(T.t("Libre: %.1f GB", "Free: %.1f GB"), libre / 1073741824.0) +
                               (hecho ? T.t(" (ya hay gráficos extraídos: se conservan)", " (graphics already extracted: kept)")
                                      : T.t(" — la primera vez hacen falta unos 7 GB", " — the first build needs about 7 GB")));
             tvEspacio.setTextColor(!hecho && libre < FALTA_PRIMERA ? Color.rgb(255, 160, 100) : Color.LTGRAY);
@@ -415,13 +431,37 @@ public class InstaladorActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, 3);
         String iso = etIso.getText().toString().trim(), eboot = etEboot.getText().toString().trim();
-        String datos = etDatos.getText().toString().trim();
-        if (datos.endsWith("/")) datos = datos.substring(0, datos.length() - 1);
-        prefs.edit().putString("iso", iso).putString("eboot", eboot).putString("datos", datos).apply();
+        String datos = datos();
+        prefs.edit().putString("iso", iso).putString("eboot", eboot).putString("datos", datos).remove("cierre").apply();
+        Diag.anotar("compilar: iso=" + iso + " eboot=" + (ebootOk ? eboot : "-") + " datos=" + datos + " hilos=" + hilos());
+        // the data folder must be writable before the service starts (its install.log goes there)
+        File dd = new File(datos), prueba = new File(dd, ".tttrecomp_prueba");
+        dd.mkdirs();
+        boolean escribe = false;
+        try (java.io.FileOutputStream o = new java.io.FileOutputStream(prueba)) {
+            o.write('x');
+            escribe = true;
+        } catch (Exception ex) {
+            Diag.anotar("compilar: no se puede escribir en " + datos + ": " + ex);
+        }
+        prueba.delete();
+        if (!escribe) {
+            CompilarService.error = T.t("No puedo crear ni escribir la carpeta de datos ", "Cannot create or write the data folder ") + datos;
+            CompilarService.inicio = 0;
+            refrescar();
+            return;
+        }
         Intent i = new Intent(this, CompilarService.class).putExtra(CompilarService.EXTRA_ISO, iso)
             .putExtra(CompilarService.EXTRA_EBOOT, ebootOk ? eboot : "").putExtra(CompilarService.EXTRA_DATOS, datos)
             .putExtra(CompilarService.EXTRA_HILOS, hilos());
-        startForegroundService(i);
+        try {
+            startForegroundService(i);
+        } catch (Exception ex) {
+            Diag.anotar("compilar: startForegroundService falló: " + ex);
+            CompilarService.error = T.t("Android no dejó arrancar la compilación: ", "Android refused to start the build: ") + ex;
+            refrescar();
+            return;
+        }
         CompilarService.corriendo = true;   // until the service takes over, so the buttons change at once
         CompilarService.error = null;
         CompilarService.listo = false;
@@ -432,7 +472,7 @@ public class InstaladorActivity extends Activity {
         if (tvPaso == null) return;
         boolean corr = CompilarService.corriendo, perm = Environment.isExternalStorageManager();
         // a rebuild after an app update can use the copy in the data folder and needs no EBOOT (the patches are kept)
-        boolean previo = new File(etDatos.getText().toString().trim(), "build_state.json").isFile();
+        boolean previo = new File(datos(), "build_state.json").isFile();
         btCompilar.setEnabled(!corr && perm && isoOk && (ebootOk || previo));
         btCompilar.setVisibility(corr ? View.GONE : View.VISIBLE);
         btCancelar.setVisibility(corr ? View.VISIBLE : View.GONE);
@@ -445,7 +485,7 @@ public class InstaladorActivity extends Activity {
             long t = ((corr ? System.currentTimeMillis() : CompilarService.fin) - CompilarService.inicio) / 1000;
             tvEstado.setText(String.format("%d:%02d", t / 60, t % 60) +
                              (CompilarService.avB > 0 ? String.format("  ·  %d / %d", CompilarService.avA, CompilarService.avB) : "") +
-                             "  ·  " + etDatos.getText().toString().trim() + "/install.log");
+                             "  ·  " + datos() + "/install.log");
             pb.setVisibility(corr ? View.VISIBLE : View.GONE);
             if (CompilarService.avB > 0) {
                 pb.setIndeterminate(false);
@@ -465,6 +505,11 @@ public class InstaladorActivity extends Activity {
                                                                    "The app was updated: build again (only what changed is redone)") : "");
             pb.setVisibility(View.GONE);
         }
-        tvError.setText(CompilarService.error == null || corr ? "" : "✗ " + CompilarService.error);
+        String cierre = prefs.getString("cierre", null);
+        if (!corr && CompilarService.error != null) tvError.setText("✗ " + CompilarService.error);
+        else if (!corr && cierre != null)
+            tvError.setText(T.t("✗ La app se cerró por un error: ", "✗ The app closed because of an error: ") + cierre +
+                            T.t("\nDetalles en ", "\nDetails in ") + Diag.PUBLICO);
+        else tvError.setText("");
     }
 }

@@ -91,6 +91,13 @@ Hecho 2026-11-30 (`android/instalador/`, `build_installer.py` → `apk-tools/TTT
 - Pipeline: en modo app `stage()` reemplaza las carpetas de código del repo en la carpeta de datos (games/ se mezcla), el
   paso compilar se rehace si falta el `libmain.so` de la app, y `expose_at3.py` usa `TTT_AT3_DEC` (el decodificador va
   precompilado como `libtc_at3.so`: en /sdcard no se puede compilar ni ejecutar).
+- [x] 2026-12-01, primera prueba en el teléfono: la app se cerraba al pulsar Compilar sin escribir nada. Causa: la actividad
+      pone `CompilarService.corriendo = true` antes de que arranque el servicio, y `onStartCommand` lo tomaba como «ya hay una
+      compilación» y volvía sin `startForeground` → Android cierra la app (ForegroundServiceDidNotStartInTime). Ahora siempre
+      llama a `startForeground` y la guarda es `enMarcha` (solo la pone el servicio). Además: `Diag` (traza + pila de cierres en
+      `/storage/emulated/0/TTTRecomp-instalador.log` y en `files/instalador.log`, último cierre mostrado al volver a abrir),
+      carpeta de datos con nombre suelto → `/storage/emulated/0/<nombre>`, se comprueba que se puede escribir antes de
+      arrancar, y sin permiso ISO/EBOOT dicen «falta el permiso» (antes «no es un EBOOT descifrado»).
 - [ ] Teléfono: instalación completa desde cero (con otra carpeta de datos para no tocar la actual) y sobre la carpeta actual.
 
 ### F3. Compilación larga y fiable

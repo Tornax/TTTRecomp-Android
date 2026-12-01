@@ -33,6 +33,7 @@ public class CompilarService extends Service {
 
     // state for the activity (same process); written by the build thread, read on the main thread
     static volatile boolean corriendo, listo, cancelado;
+    private static volatile boolean enMarcha;   // a build thread exists (set only by the service)
     static volatile String clave = "", error;
     static volatile int pasoK, pasoN, avA, avB;
     static volatile long inicio, fin;
@@ -58,10 +59,26 @@ public class CompilarService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (corriendo || intent == null) return START_NOT_STICKY;
+        Diag.iniciar(this);
+        Diag.anotar("servicio: onStartCommand (corriendo=" + corriendo + ", intent=" + (intent != null) + ")");
+        if (intent == null) return START_NOT_STICKY;
         nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel(CANAL, T.t("Compilación", "Build"), NotificationManager.IMPORTANCE_LOW));
-        startForeground(1, notif(T.t("Preparando…", "Preparing…"), 0, 0), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+        try {
+            startForeground(1, notif(T.t("Preparando…", "Preparing…"), 0, 0), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+        } catch (RuntimeException e) {
+            Diag.anotar("servicio: startForeground falló: " + e);
+            error = T.t("Android no dejó arrancar la compilación: ", "Android refused to start the build: ") + e;
+            corriendo = false;
+            avisar();
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        Diag.anotar("servicio: en primer plano");
+        // startForeground above is required after every startForegroundService, even when a build is already running
+        // (the activity sets `corriendo` itself before the service starts, so it cannot be the guard: that was the crash)
+        if (enMarcha) return START_NOT_STICKY;
+        enMarcha = true;
         wl = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "tttrecomp:compilar");
         wl.acquire(6 * 3600 * 1000L);
         corriendo = true;
@@ -77,6 +94,7 @@ public class CompilarService extends Service {
         final String iso = intent.getStringExtra(EXTRA_ISO), eboot = intent.getStringExtra(EXTRA_EBOOT);
         final String datos = intent.getStringExtra(EXTRA_DATOS);
         final int hilos = intent.getIntExtra(EXTRA_HILOS, 2);
+        Diag.anotar("servicio: arranca la compilación en " + datos);
         new Thread(() -> compilar(iso, eboot, datos, hilos), "compilar").start();
         return START_NOT_STICKY;
     }
@@ -137,8 +155,11 @@ public class CompilarService extends Service {
             }
         } catch (Throwable e) {
             error = e.toString();
+            Diag.anotar("servicio: FALLO " + e);
             if (log != null) linea(log, "FALLO: " + e);
         } finally {
+            enMarcha = false;
+            Diag.anotar("servicio: fin, listo=" + listo + (error != null ? ", error=" + error : ""));
             corriendo = false;
             fin = System.currentTimeMillis();
             try {
