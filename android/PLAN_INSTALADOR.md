@@ -98,7 +98,14 @@ Hecho 2026-11-30 (`android/instalador/`, `build_installer.py` → `apk-tools/TTT
       `/storage/emulated/0/TTTRecomp-instalador.log` y en `files/instalador.log`, último cierre mostrado al volver a abrir),
       carpeta de datos con nombre suelto → `/storage/emulated/0/<nombre>`, se comprueba que se puede escribir antes de
       arrancar, y sin permiso ISO/EBOOT dicen «falta el permiso» (antes «no es un EBOOT descifrado»).
-- [ ] Teléfono: instalación completa desde cero (con otra carpeta de datos para no tocar la actual) y sobre la carpeta actual.
+- [x] Teléfono, 2026-12-01 (APK 10:45): instalación completa desde cero en `/storage/emulated/0/TTTRecomp_PRUEBA` con 4
+      hilos: **2123 s (~35 min)**; pasos 1-5 (ISO, juego, parches, traducir, compilar 48 unidades + enlazar) ~3 min, el
+      resto es la extracción de recursos (el subpaso 2/8 «paks and texts», unos 18 min, escribe ~180 000 archivos pequeños
+      en el almacenamiento compartido a ~75/s, sin progreso en el registro; audio ~10 min). El juego arranca desde esa
+      instalación: 58-60 fps, 0 errores GL. Mejoras pendientes: progreso de los subpasos largos; upstream 1521a32 extrae
+      paks y audio en paralelo y 3d8fa53 compila el código generado con -O1 y anota el tiempo de cada paso (llegan con el
+      próximo merge); probar a extraer en el almacenamiento privado y mover el resultado.
+- [ ] Teléfono: instalación sobre una carpeta ya existente (actualización de la app = recompilar solo lo que cambió).
 
 ### F3. Compilación larga y fiable
 - [x] Servicio en primer plano (`CompilarService`, tipo dataSync) con notificación de progreso y wake lock parcial (6 h máx.).

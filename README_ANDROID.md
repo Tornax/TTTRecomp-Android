@@ -11,7 +11,7 @@ Like the PC version, this is not an emulator. The game code is translated ahead 
 
 ## Status
 
-**Works (tested on a Galaxy S25 Ultra, Snapdragon 8 Elite / Adreno 830, Android 15):**
+**Works (tested on a Galaxy S25 Ultra, Snapdragon 8 Elite / Adreno 830, Android 17):**
 - Story, menus, saves and battles, at a steady 60 fps in battle (resolution x4, 60 fps mode, effects on).
 - Touch controls with an on-screen layout editor, Android keyboard for name entry, vibration.
 - Touch settings menu (the PC's F1 menu): open it with the Android back button, or Select + Start on a controller.
@@ -30,11 +30,28 @@ Like the PC version, this is not an emulator. The game code is translated ahead 
 - Your own ISO of **Dragon Ball Z: Tenkaichi Tag Team (USA, ULUS10537)**. Other regions are not supported.
 - A **decrypted EBOOT** of the game. The EBOOT inside a retail ISO is encrypted; [PPSSPP](https://www.ppsspp.org/) can dump the decrypted one:
   in PPSSPP, enable *Settings → Tools → Developer tools → Dump decrypted EBOOT.BIN on game boot*, start the game once, and take the file from the `PSP/SYSTEM/DUMP` folder of PPSSPP's memory stick.
-- About 10 GB of free space for the Termux build (build tree ~4.5 GB, a copy of the data in `/sdcard/TTTRecomp` ~4.2 GB, plus the tools), and time: the first build takes a long while on a phone.
+- About 7 GB of free space and some patience: the first build takes about 35 minutes on a Snapdragon 8 Elite (longer on slower phones). Keep the phone charging.
 
 ## Installing
 
-An installer app (pick your ISO, press Build, play) is in development. Until it is ready, the game can be built by hand on the phone with [Termux](https://termux.dev/) (use the F-Droid or GitHub build of Termux, not the Play Store one). This is for advanced users.
+### With the installer app (recommended)
+
+1. Download `TTTRecomp-installer.apk` from [Releases](../../releases) and install it (allow installing apps from your browser or file manager when Android asks).
+2. Open **TTTRecomp** and follow the steps on screen:
+   1. Grant *All files access* (needed to read your ISO and to write the game data).
+   2. Pick your ISO (*Choose…* or *Search the phone*).
+   3. Pick your decrypted EBOOT (see [Requirements](#requirements)).
+   4. Choose the data folder (default `/storage/emulated/0/TTTRecomp`).
+   5. Press **Build the game**. Allow notifications: the build keeps going in the background with a progress notification.
+3. When it says *Game ready*, press **Play**. From then on, the **TTTRecomp** icon opens the game directly; the second icon, **TTTRecomp: instalar**, always opens the installer (to rebuild or check the progress).
+
+The installer contains nothing from the game. It ships a compiler (clang/lld from Termux), Python and the port's runtime, and builds the game on your phone from your own files: it translates the game code to C++, compiles it, and extracts the graphics and sound into the data folder. If the build is interrupted, press *Build* again: it resumes and keeps what was already done. After an app update, building again only redoes what changed.
+
+**The game built on your phone contains code translated from your copy of the game. It is for you only.**
+
+### By hand with Termux (advanced)
+
+The game can also be built by hand on the phone with [Termux](https://termux.dev/) (use the F-Droid or GitHub build of Termux, not the Play Store one). This needs about 10 GB (build tree ~4.5 GB, a copy of the data in `/sdcard/TTTRecomp` ~4.2 GB, plus the tools) and makes a separate APK.
 
 ```sh
 termux-setup-storage
@@ -60,7 +77,7 @@ Install the APK and grant the *All files access* permission when asked: the game
 
 ## Settings and files
 
-Everything lives in `/sdcard/TTTRecomp`:
+Everything lives in the data folder (`/sdcard/TTTRecomp` by default):
 
 | Path | What it is |
 |------|------------|
@@ -69,13 +86,15 @@ Everything lives in `/sdcard/TTTRecomp`:
 | `generated/src/android.cfg` | Touch controls layout and Android options |
 | `generated/src/controls.cfg` | Button mapping |
 | `run_android.log` | Log of the last session |
+| `install.log` | Log of the last build (installer app) |
 
 ## Reporting bugs
 
 Open an [issue](../../issues) with:
 - Phone model and Android version.
 - What you were doing and what went wrong (a screenshot helps a lot for visual problems).
-- `/sdcard/TTTRecomp/run_android.log` from that session. It is overwritten on every launch, so copy it before opening the game again.
+- `run_android.log` from the data folder for problems in the game. It is overwritten on every launch, so copy it before opening the game again.
+- For installer problems: `install.log` from the data folder and `/sdcard/TTTRecomp-instalador.log` (what the installer did, and why it closed if it crashed).
 
 ## Documentation for developers
 
@@ -86,4 +105,4 @@ Open an [issue](../../issues) with:
 
 TTTRecomp is a fan project. It is not affiliated with, endorsed by, or sponsored by Bandai Namco Entertainment, Spike, Bird Studio, Shueisha, Toei Animation, or Sony. *Dragon Ball* and all related names and characters are trademarks of their respective owners. This project does not include any copyrighted game code or assets, and does not support piracy: please use a copy of the game you own.
 
-Licensed under the GPL-3.0, like the original project. All credit for the recompiler and the PC port goes to [MarquitoK](https://github.com/MarquitoK) and the TTTRecomp contributors.
+Licensed under the GPL-3.0, like the original project. The installer app also bundles third-party software under its own licences: LLVM/clang and lld (Apache-2.0 with LLVM exception), Python (PSF), SDL2 (zlib), and libraries packaged by [Termux](https://github.com/termux/termux-packages) (zlib, zstd, xz, bzip2, expat, libffi, libxml2, libiconv), whose sources are available from their projects and from termux-packages. All credit for the recompiler and the PC port goes to [MarquitoK](https://github.com/MarquitoK) and the TTTRecomp contributors.
