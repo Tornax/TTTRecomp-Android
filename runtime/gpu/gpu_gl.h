@@ -1056,6 +1056,8 @@ static const char* GLR_FS =
     "    if(tf_dbl == 1) col.rgb *= 2.0;\n"
     "  }\n"
     "  if(vtoon.x < -2.0 && vtoon.y > 0.5) col.rgb += col.rgb * (vec3(0.85,0.93,1.0) * toon_bolt.w + vext.rgb * 1.5);\n"
+    // the soft knee above 0.75 only shapes what the light adds: never below the unlit colour, or bright ground (Isla sand) went darker
+    // inside the lit area and its edge (where the sum crosses ki_cut) showed as a large shadow circle
     // ki_a: per light the most it can add (strength x brightest channel x gain; 0 = unused slot; the lights come packed first); where all
     // of them together add less than ki_cut (half a step of 8 bits) the light cannot change the pixel and the rest is skipped (far scenery)
     "  if(vpo.w > 0.5 && toon_px.z > 0.5){\n"
@@ -1068,7 +1070,7 @@ static const char* GLR_FS =
     "    for(int i=0;i<4;i++){ if(ki_a[i] <= 0.0) continue; vec3 d = fx_lp[i].xyz - vpo.xyz; float r2 = r2v[i], rr = rrv[i];\n"
     "      float wr = 0.35 + 0.65*max(dot(fn, d*inversesqrt(max(r2,1e-12))), 0.0); kl += fx_lc[i].rgb * (fx_lc[i].w * wr * rr/(rr + r2)); }\n"
     "    vec3 kc = col.rgb + min(kl*toon_px.w, vec3(1.0))*(0.35 + 0.65*col.rgb);\n"
-    "    vec3 ov = max(kc - 0.75, 0.0); col.rgb = min(kc, vec3(0.75)) + ov/(1.0 + ov*4.0);\n"
+    "    vec3 ov = max(kc - 0.75, 0.0); col.rgb = max(min(kc, vec3(0.75)) + ov/(1.0 + ov*4.0), col.rgb);\n"
     "  }}\n"
     "  if(toon_mode > 0 && vtoon.x > -2.0){\n"
     "    vec3 b = col.rgb;\n"
@@ -1209,6 +1211,8 @@ static const char* GLR_FS_LITE =
     "    else { col.rgb = mix(vcol.rgb, tc.rgb, tc.a); col.a = vcol.a; }\n"
     "    if(tf_dbl == 1) col.rgb *= 2.0; }\n"
     // ki light on the map (same as the full program): the scenery keeps this program while auras and blasts light it
+    // the soft knee above 0.75 only shapes what the light adds: never below the unlit colour, or bright ground (Isla sand) went darker
+    // inside the lit area and its edge (where the sum crosses ki_cut) showed as a large shadow circle
     // ki_a: per light the most it can add (strength x brightest channel x gain; 0 = unused slot; the lights come packed first); where all
     // of them together add less than ki_cut (half a step of 8 bits) the light cannot change the pixel and the rest is skipped (far scenery)
     "  if(vpo.w > 0.5 && toon_px.z > 0.5){\n"
@@ -1221,7 +1225,7 @@ static const char* GLR_FS_LITE =
     "    for(int i=0;i<4;i++){ if(ki_a[i] <= 0.0) continue; vec3 d = fx_lp[i].xyz - vpo.xyz; float r2 = r2v[i], rr = rrv[i];\n"
     "      float wr = 0.35 + 0.65*max(dot(fn, d*inversesqrt(max(r2,1e-12))), 0.0); kl += fx_lc[i].rgb * (fx_lc[i].w * wr * rr/(rr + r2)); }\n"
     "    vec3 kc = col.rgb + min(kl*toon_px.w, vec3(1.0))*(0.35 + 0.65*col.rgb);\n"
-    "    vec3 ov = max(kc - 0.75, 0.0); col.rgb = min(kc, vec3(0.75)) + ov/(1.0 + ov*4.0);\n"
+    "    vec3 ov = max(kc - 0.75, 0.0); col.rgb = max(min(kc, vec3(0.75)) + ov/(1.0 + ov*4.0), col.rgb);\n"
     "  }}\n"
     "  col.rgb = clamp(col.rgb, 0.0, 1.0);\n"
     "  if(at_on == 1){\n"
@@ -2749,14 +2753,16 @@ static WatStat wat_st = {0, 0, 0, 0, 0, 0, 0, 0, 1e9f, -1e9f};
 // EftFollow_UpdateLight), speed blur from the camera motion, ki bloom, impact frames and chromatic aberration on heavy hits
 extern float psp_fx_ev[8], psp_cam_m[20];
 static float FX_RUSH = 1, FX_BLOOM = 1, FX_IMPACT = 1, FX_SPEED = 1, FX_SHAKE = 1;
-static float FX_VFXK = 1.0f, FX_VFXR = 0.9f, FX_VFXGAIN = 1.5f, FX_VFXMAP = 0.6f, FX_RUSHK = 1.0f, FX_BLOOMTH = 0.78f, FX_BLOOMK = 0.13f, FX_BLOOMVFX = 15.0f, FX_B2TH = 0.70f, FX_B2KNEE = 0.12f, FX_B2K = 0.6f, FX_B2VFX = 0.5f, FX_SPEEDK = 0.5f, FX_SPEEDZ = 0.6f, FX_SHAKEK = 1.0f, FX_IMPACTMS = 90.0f;
+static float FX_VFXK = 1.0f, FX_VFXR = 0.9f, FX_VFXGAIN = 1.5f, FX_VFXMAP = 0.6f, FX_VFXRMAX = 64.0f, FX_RUSHK = 1.0f, FX_BLOOMTH = 0.78f, FX_BLOOMK = 0.13f, FX_BLOOMVFX = 15.0f, FX_B2TH = 0.70f, FX_B2KNEE = 0.12f, FX_B2K = 0.6f, FX_B2VFX = 0.5f, FX_SPEEDK = 0.5f, FX_SPEEDZ = 0.6f, FX_SHAKEK = 1.0f, FX_IMPACTMS = 90.0f;
 static void fx_params() {
     static int n = 0;
     if ((n++ & 63) != 0 && !ab_live()) return;
     FX_RUSH = toon_env("TTT_FX_RUSH", 1); FX_BLOOM = toon_env("TTT_FX_BLOOM", 2); FX_IMPACT = toon_env("TTT_FX_IMPACT", 1);
     FX_SPEED = toon_env("TTT_FX_SPEED", 1); FX_SHAKE = toon_env("TTT_FX_SHAKE", 1);
     FX_RUSHK = toon_env("TTT_FX_RUSHK", 1.0f); FX_BLOOMTH = toon_env("TTT_FX_BLOOMTH", 0.78f); FX_BLOOMK = toon_env("TTT_FX_BLOOMK", 0.13f); FX_VFXMAP = toon_env("TTT_FX_VFXMAP", 0.6f);
-    FX_VFXR = toon_env("TTT_FX_VFXR", 0.9f); FX_VFXK = toon_env("TTT_FX_VFXK", 1.0f); FX_VFXGAIN = toon_env("TTT_FX_VFXGAIN", 1.5f);
+    // map ki light radius: FX_VFXR times the depth (about the same size on screen), at most FX_VFXRMAX world units: a far source
+    // (the opponent at ~600) lit a ~540 disc that reached the near fighter and moved its edge across the screen
+    FX_VFXR = toon_env("TTT_FX_VFXR", 0.9f); FX_VFXRMAX = toon_env("TTT_FX_VFXRMAX", 64.0f); FX_VFXK = toon_env("TTT_FX_VFXK", 1.0f); FX_VFXGAIN = toon_env("TTT_FX_VFXGAIN", 1.5f);
     {   // Graphics "Motion blur": Off, Low (the old values), Medium, High; explicit TTT_FX_SPEEDK/SPEEDZ/RUSHK still win
         static const float SK[4] = {0.0f, 0.5f, 0.8f, 1.0f}, SZ[4] = {0.0f, 0.6f, 1.0f, 1.6f}, RK[4] = {0.0f, 1.0f, 1.4f, 1.8f};
         int mb = std::max(0, std::min(3, (int)toon_env("TTT_FX_MBLUR", 2)));
@@ -4236,7 +4242,7 @@ static void map_light_frame() {
     for (int j = 0; j < 4; j++) if (map_l[j].e > 0) { nl++; if (map_l[j].e > top) { top = map_l[j].e; ti = j; } }
     if (logs < 30 && top > 0.05f && (std::fabs(top - le) > 0.3f || ++fn % 240 == 0)) {
         logs++; le = top; const MapL& m = map_l[ti];
-        printf("cel: luz del ki en el mapa %d fuentes, mayor %.2f color (%.2f %.2f %.2f) a %.1f radio %.1f (luchadores hasta %.1f)\n", nl, top * FX_VFXMAP * FX_VFXK, m.c[0], m.c[1], m.c[2], std::fabs(m.p[2]), FX_VFXR * std::fabs(m.p[2]), fz_prev);
+        printf("cel: luz del ki en el mapa %d fuentes, mayor %.2f color (%.2f %.2f %.2f) a %.1f radio %.1f (luchadores hasta %.1f)\n", nl, top * FX_VFXMAP * FX_VFXK, m.c[0], m.c[1], m.c[2], std::fabs(m.p[2]), std::min(FX_VFXR * std::fabs(m.p[2]), FX_VFXRMAX), fz_prev);
     }
 }
 static void toon_tune() {
@@ -5506,7 +5512,17 @@ static void gr_run(size_t S) {
     uint64_t t3 = perf_clock(); gr_fs[2] += t3 - t2;
     if (gr_refok && gr_gbs && gr_ref.size() >= gr_nv) {
         static std::vector<VtxGL> rb; rb.resize(gr_nv);
-        gr_gbs(GL_ARRAY_BUFFER, (GLintptr)(S * sizeof(VtxGL)), (GLsizeiptr)(gr_nv * sizeof(VtxGL)), rb.data());
+        bool rd = false;
+#ifndef _WIN32
+        if (gl_is_es()) {   // GLES has no glGetBufferSubData (the proc lookup still returns a pointer): map the range for reading
+            typedef void* (*T_mbr)(GLenum, GLintptr, GLsizeiptr, GLbitfield); typedef GLboolean (*T_ub)(GLenum);
+            static T_mbr mbr = (T_mbr)gl_proc("glMapBufferRange"); static T_ub ub = (T_ub)gl_proc("glUnmapBuffer");
+            void* m = mbr && ub ? mbr(GL_ARRAY_BUFFER, (GLintptr)(S * sizeof(VtxGL)), (GLsizeiptr)(gr_nv * sizeof(VtxGL)), 0x0001) : nullptr;
+            if (m) { memcpy(rb.data(), m, gr_nv * sizeof(VtxGL)); ub(GL_ARRAY_BUFFER); }
+            rd = true;
+        }
+#endif
+        if (!rd) gr_gbs(GL_ARRAY_BUFFER, (GLintptr)(S * sizeof(VtxGL)), (GLsizeiptr)(gr_nv * sizeof(VtxGL)), rb.data());
         double dp = 0, du = 0, dv = 0; int dc = 0; uint32_t nc = 0, nb = 0;
         for (uint32_t j = 0; j < gr_nv; j++) {
             const VtxGL &r = gr_ref[j], &g = rb[j];
@@ -5606,7 +5622,7 @@ static void glr_flush_queue() {
             const MapL& m = map_l[jm];
             if (m.e <= 0 || m.vh != mvh) continue;
             int j = jn++;
-            lp[j * 4] = m.p[0]; lp[j * 4 + 1] = m.p[1]; lp[j * 4 + 2] = m.p[2]; lp[j * 4 + 3] = FX_VFXR * std::fabs(m.p[2]) + 1e-3f;
+            lp[j * 4] = m.p[0]; lp[j * 4 + 1] = m.p[1]; lp[j * 4 + 2] = m.p[2]; lp[j * 4 + 3] = std::min(FX_VFXR * std::fabs(m.p[2]), FX_VFXRMAX) + 1e-3f;
             lc[j * 4] = m.c[0]; lc[j * 4 + 1] = m.c[1]; lc[j * 4 + 2] = m.c[2]; lc[j * 4 + 3] = m.e * FX_VFXMAP * FX_VFXK;
         }
         glUniform4fv(glu_fxlp, 4, lp);
