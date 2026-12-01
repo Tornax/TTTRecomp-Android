@@ -4,7 +4,7 @@
 #   tools/build_from_iso.py, plus boot/window rebuilt with -DTTT_APK=1) + SDLActivity (javac + d8) + aapt/zipalign/apksigner.
 # The game data is NOT packed: the APK reads game/ and assets/ from /storage/emulated/0/TTTRecomp (android/install_data.sh).
 # The native code comes from the user's own EBOOT: the APK is for that user's devices only, never to be shared.
-#   build_apk.py [--tools DIR] [--out FILE] [-j N]
+#   build_apk.py [--tools DIR] [--out FILE] [-j N] [--libmain FILE (already linked, e.g. by build_from_iso.py's app mode)]
 # Needs: pkg install openjdk-17 aapt d8 apksigner patchelf ndk-multilib; downloads android.jar and SDL2 into --tools.
 import argparse, glob, os, shutil, subprocess, sys, tarfile, urllib.request, zipfile
 
@@ -43,16 +43,32 @@ def fetch(tools):
     return jar, sdl
 
 
+def link_libmain(a, gen, sdl, b, so):
+    obj = os.path.join(b, 'obj')
+    os.makedirs(obj, exist_ok=True)
+    flags = ['-O2', '-std=c++17', '-fno-strict-aliasing', '-w', '-fPIC', '-I' + os.path.join(ROOT, 'runtime'), '-I' + gen,
+             '-DTTT_SDL=1', '-DTTT_APK=1', '-fno-emulated-tls', '-I' + os.path.join(sdl, 'include')]
+    # gpu and online too: they have thread_local variables, and the Termux objects use the executable-only TLS model
+    rebuilt = ('boot', 'window', 'gpu', 'online')
+    for name, srcf in (('boot', 'core/boot.cpp'), ('window', 'ui/window.cpp'), ('gpu', 'gpu/gpu.cpp'), ('online', 'net/online.cpp')):
+        run(['clang++'] + flags + ['-c', os.path.join(ROOT, 'runtime', srcf), '-o', os.path.join(obj, name + '.o')])
+    objs = [o for o in sorted(glob.glob(os.path.join(gen, '*.o'))) if os.path.basename(o)[:-2] not in rebuilt]
+    objs += [os.path.join(obj, n + '.o') for n in rebuilt]
+    run(['clang++', '-shared', '-Wl,-Bsymbolic', '-Wl,-soname,libmain.so', '-o', so] + objs +
+        ['-L' + os.path.join(b, 'sdl'), '-lSDL2', '-L' + NDK, '-L' + os.path.join(PREFIX, 'lib'), '-landroid-execinfo', '-ldl', '-llog'])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--tools', default=os.path.join(ROOT, '..', 'apk-tools'))
     ap.add_argument('--out', default=None)
     ap.add_argument('-j', type=int, default=2)
+    ap.add_argument('--libmain', help='libmain.so ya enlazado (p. ej. el del modo app de build_from_iso.py) en lugar de enlazarlo aqui')
     a = ap.parse_args()
     tools = os.path.abspath(a.tools)
     os.makedirs(tools, exist_ok=True)
     gen = os.path.join(ROOT, 'generated', 'src')
-    if not os.path.isfile(os.path.join(gen, 'tttrecomp')):
+    if not a.libmain and not os.path.isfile(os.path.join(gen, 'tttrecomp')):
         sys.exit('compila primero el port: python3 tools/build_from_iso.py ...')
     jar, sdl = fetch(tools)
     b = os.path.join(tools, 'build')
@@ -64,19 +80,11 @@ def main():
     run([sys.executable, os.path.join(ROOT, 'android', 'build_sdl.py'), sdl, os.path.join(b, 'sdl'), '-j', str(a.j)])
 
     # 2. libmain.so: the port's objects, with boot (SDL_main entry) and window rebuilt against SDL's Android headers
-    obj = os.path.join(b, 'obj')
-    os.makedirs(obj, exist_ok=True)
-    flags = ['-O2', '-std=c++17', '-fno-strict-aliasing', '-w', '-fPIC', '-I' + os.path.join(ROOT, 'runtime'), '-I' + gen,
-             '-DTTT_SDL=1', '-DTTT_APK=1', '-fno-emulated-tls', '-I' + os.path.join(sdl, 'include')]
-    # gpu and online too: they have thread_local variables, and the Termux objects use the executable-only TLS model
-    rebuilt = ('boot', 'window', 'gpu', 'online')
-    for name, srcf in (('boot', 'core/boot.cpp'), ('window', 'ui/window.cpp'), ('gpu', 'gpu/gpu.cpp'), ('online', 'net/online.cpp')):
-        run(['clang++'] + flags + ['-c', os.path.join(ROOT, 'runtime', srcf), '-o', os.path.join(obj, name + '.o')])
-    objs = [o for o in sorted(glob.glob(os.path.join(gen, '*.o'))) if os.path.basename(o)[:-2] not in rebuilt]
-    objs += [os.path.join(obj, n + '.o') for n in rebuilt]
     so = os.path.join(libs, 'libmain.so')
-    run(['clang++', '-shared', '-Wl,-Bsymbolic', '-Wl,-soname,libmain.so', '-o', so] + objs +
-        ['-L' + os.path.join(b, 'sdl'), '-lSDL2', '-L' + NDK, '-L' + os.path.join(PREFIX, 'lib'), '-landroid-execinfo', '-ldl', '-llog'])
+    if a.libmain:
+        shutil.copy(a.libmain, so)
+    else:
+        link_libmain(a, gen, sdl, b, so)
     shutil.copy(os.path.join(b, 'sdl', 'libSDL2.so'), libs)
     for dep in ('libc++_shared.so', 'libandroid-execinfo.so'):
         shutil.copy(os.path.join(PREFIX, 'lib', dep), libs)

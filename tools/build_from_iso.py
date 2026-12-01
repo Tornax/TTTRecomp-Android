@@ -5,7 +5,7 @@
 #   --until iso|juego|parches|traducir|compilar|assets  --jobs N  --no-unlock  --compare DIR (sha1 of game/ against another install)  --force
 #   --resume skips the steps whose inputs did not change (build_state.json): an update only redoes what its files touch
 # ASSETS_VERSION: raise it when the extractor changes in a way that needs assets/ made again; asset patch changes alone are applied in place
-import argparse, hashlib, json, os, re, shutil, struct, subprocess, sys, time
+import argparse, concurrent.futures, hashlib, json, os, re, shlex, shutil, struct, subprocess, sys, time
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 OWN = ['recompiler', 'patchers', 'games', 'runtime', 'tools']
@@ -197,7 +197,9 @@ def main():
     data = top_files(root, os.path.join('games', 'ttt'))
     hp = tree_hash(root, 'unlock=%d' % (not a.no_unlock), ['patchers'] + data)
     ht = tree_hash(root, hp, ['recompiler'])
-    hc = tree_hash(root, ht, ['runtime', os.path.join('tools', 'launcher.cpp'), os.path.join('tools', 'launcher.rc')])
+    app = bool(os.environ.get('TTT_APP_CXX'))
+    seed = ht + ('|app %s|%s' % (os.environ.get('TTT_APP_ID', ''), os.environ.get('TTT_APP_LINK', '')) if app else '')
+    hc = tree_hash(root, seed, ['runtime', os.path.join('tools', 'launcher.cpp'), os.path.join('tools', 'launcher.rc')])
     ha = tree_hash(root, '', [os.path.join('games', 'ttt', 'asset_patches')])
 
     def save():
@@ -233,7 +235,7 @@ def main():
         return say('@fin')
 
     if not skip(5, 'compilar', hc):
-        build(a, root)
+        build_app(a, root) if app else build(a, root)
         st['compilar'] = hc
         save()
     if last == 5:
@@ -334,6 +336,58 @@ def translate(root, py):
     say('@avance 1 2')
     run([py, os.path.join(root, 'recompiler', 'generator.py')], root, 'traducir')
     say('@avance 2 2')
+
+
+# Android installer app (android/PLAN_INSTALADOR.md): the runtime comes prebuilt inside the app (android/rt_lib.py,
+# libtttrt.a); only the game's translated code is compiled here, with the compiler the app carries, and linked into the
+# libmain.so the app loads. No make: the objects go to generated/app_obj, and an interrupted build resumes where it was.
+#   TTT_APP_CXX   compiler command (clang++ with --target, --sysroot and -resource-dir)
+#   TTT_APP_LINK  what follows the objects on the link line (--whole-archive libtttrt.a, -lSDL2, ...)
+#   TTT_APP_OUT   path of the libmain.so to write          TTT_APP_ID  app version (a new one relinks)
+APP_FLAGS = ['-O2', '-std=c++17', '-fno-strict-aliasing', '-w', '-fPIC', '-fno-emulated-tls']
+
+
+def build_app(a, root):
+    cxx = shlex.split(os.environ['TTT_APP_CXX'])
+    out = os.environ.get('TTT_APP_OUT') or os.path.join(root, 'generated', 'libmain.so')
+    src = os.path.join(root, 'generated', 'src')
+    obj = os.path.join(root, 'generated', 'app_obj')
+    os.makedirs(obj, exist_ok=True)
+    rt = os.path.join(root, 'runtime')
+    hdrs = [os.path.join(src, n) for n in os.listdir(src) if n.endswith('.h')]
+    hdrs += [os.path.join(rt, 'psp.h'), os.path.join(rt, 'cpu', 'vfpu_exec.h')]
+    newest = max(os.path.getmtime(h) for h in hdrs if os.path.exists(h))
+    units = sorted((n for n in os.listdir(src) if n.endswith('.cpp')), key=lambda n: -os.path.getsize(os.path.join(src, n)))
+    objs = [os.path.join(obj, n[:-4] + '.o') for n in units]
+    todo = [(n, o) for n, o in zip(units, objs)
+            if not (os.path.exists(o) and os.path.getmtime(o) >= max(newest, os.path.getmtime(os.path.join(src, n))))]
+    total = len(units) + 1
+    done = [len(units) - len(todo)]
+    say('compilar: %d de %d unidades ya compiladas' % (done[0], len(units)))
+    say('@avance %d %d' % (done[0], total))
+
+    def one(job):
+        n, o = job
+        r = subprocess.run(cxx + APP_FLAGS + ['-I' + rt, '-I' + src, '-c', os.path.join(src, n), '-o', o + '.part'],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace')
+        if r.returncode == 0:
+            os.replace(o + '.part', o)
+        return n, r.returncode, r.stdout
+
+    with concurrent.futures.ThreadPoolExecutor(max(1, a.jobs)) as ex:
+        for n, rc, txt in ex.map(one, todo):
+            if rc:
+                say(txt[-3000:])
+                fail('compilar', 'fallo compilando %s' % n)
+            done[0] += 1
+            say('compilar: %s' % n)
+            say('@avance %d %d' % (done[0], total))
+    say('compilar: enlazando libmain.so')
+    run(cxx + ['-shared', '-Wl,-Bsymbolic', '-Wl,-soname,libmain.so', '-o', out + '.part'] + objs +
+        shlex.split(os.environ.get('TTT_APP_LINK', '')), root, 'compilar')
+    os.replace(out + '.part', out)
+    say('compilar: %s (%.1f MB)' % (out, os.path.getsize(out) / 1048576))
+    say('@avance %d %d' % (total, total))
 
 
 def build(a, root):

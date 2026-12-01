@@ -45,11 +45,25 @@ contra las bibliotecas reales del sistema, como en Termux).
 - [x] Python embebido (módulos y subprocess probados; el pipeline entero se prueba en F1/F2) (`libpython` + biblioteca estándar recortada, `PYTHONHOME`) ejecutando `build_from_iso.py --until iso`.
 
 ### F1. Separar el runtime del juego
-- [ ] Comprobar que el runtime no incluye nada derivado del EBOOT: hoy se compila con `-I generated/src`, así que hay que
-      revisar qué cabeceras generadas usa y, si hace falta, moverlas detrás de una interfaz.
-- [ ] Runtime en una biblioteca estática (`.a`) que la APK lleva dentro; `libmain.so` = runtime + objetos traducidos, enlazado
-      en el móvil.
-- [ ] Sin `make` en el móvil: el paso de compilar de `build_from_iso.py` llama al compilador directamente (o se lleva `make`).
+- [x] El runtime no incluye ninguna cabecera generada (todas sus `#include` se resuelven dentro de `runtime/`) y solo usa
+      9 tablas de datos del juego (`BANKS`, `IMPORTS`, `GAME_CONV60`, `GAME_LEGACY_ENV`, `GAME_FREE_CLASSES` y sus `_N`, de
+      `tablas.o`/`game_data.o`): se resuelven al enlazar. El código traducido solo necesita `runtime/psp.h` y
+      `runtime/cpu/vfpu_exec.h`, y sale idéntico con o sin `-DTTT_SDL=1` (no depende de SDL ni de los defines de la APK).
+- [x] `android/rt_lib.py`: el runtime en `libtttrt.a` (11,5 MB), compilado contra las cabeceras de SDL para Android y con
+      `-DTTT_APK=1 -fPIC -fno-emulated-tls`. La lista de fuentes sale de la plantilla del Makefile de
+      `recompiler/generator.py` (sigue a upstream). De Termux solo copia `execinfo.h` (`backtrace` llega a bionic en la API 33;
+      la APK ya lleva `libandroid-execinfo.so`). Compila con el sysroot de la app (comprobado con la simulación de F0).
+- [x] `tools/build_from_iso.py`, modo app (`TTT_APP_CXX`, `TTT_APP_LINK`, `TTT_APP_OUT`, `TTT_APP_ID`): el paso de compilar
+      no usa make; compila solo las unidades de `generated/src` en `generated/app_obj` (hilos según `--jobs`, de mayor a
+      menor, se reanuda si se corta: `.o.part` + `os.replace`) y enlaza `libmain.so` con
+      `--whole-archive libtttrt.a` (SDL_main solo lo pide libSDL2 por `dlsym`).
+- [x] `android/build_apk.py --libmain FILE`: empaqueta un `libmain.so` ya enlazado (para probar en el teléfono el resultado del
+      modo app sin el instalador).
+- [x] Teléfono (2026-11-30, `TTTRecomp_app.apk`, `libmain.so` instalado comprobado por sha1): APK con el `libmain.so` del modo
+      app (runtime de `libtttrt.a` + juego compilado con el sysroot de la app, 3 min 24 s en Termux con -j 2). Se ve igual que
+      antes; ~2 min con combate: mediana 60 fps, p10 59,0, 0 errores GL, sin cierres.
+- Nota para F2/F3: el runtime lee `game/game.iso` (lecturas crudas del disco). `copy_iso` copia 1,3 GB; en el móvil vale más
+  un enlace simbólico a la ISO del usuario (o la ruta en un ajuste) si la app tiene acceso a ella.
 
 ### F2. Interfaz del instalador (Java sin Gradle, como `TTTActivity`)
 - [ ] Aviso de fase temprana y aviso legal (tu propia copia; nada del juego viene en la app).
