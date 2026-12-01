@@ -8,6 +8,7 @@ bool psp_disc_dmg(uint32_t idx, uint32_t* out);
 uint32_t psp_disc_dmg_base(uint32_t idx);
 bool psp_col_extra(uint32_t first, uint32_t colour, uint32_t* out);
 uint32_t psp_col_extra_base(uint32_t idx);
+int psp_support_entry(uint32_t id);
 static uint32_t cs_comb(uint32_t slot) {
     uint32_t t = psp_l32(0x08A7DBC8u);
     if (!guest_ptr(t)) return 0;
@@ -37,7 +38,7 @@ static bool cs_has(const Ctx& c, uint32_t f) { uint32_t d; return psp_disc_dmg(c
 
 // TTT's finishing-technique scan (0x0887CAB8) does not reach 0x0898EFB4 in normal battles: the rule runs at the hit, in the
 // battle logic tick (clash manager, the same frame on every machine)
-struct CsSt { int32_t life = -1; bool armed = false, lv1 = false; };
+struct CsSt { int32_t life = -1; bool armed = false, lv1 = false, sel2 = false; };
 static CsSt cs_f[4];
 static uint32_t cs_table = 0, cs_frame = 0;
 static int cs_logs = 0;
@@ -109,7 +110,7 @@ static void costume_tick(const Ctx& c) {
     if (vb - cs_frame > 60) {   // a new battle starts with every fighter at full life (a pause in battle does not)
         bool full = true;
         for (uint32_t k = 0; k < n; k++) { uint32_t f = b + 0x1A90u * k; if (psp_l32(f + 0xC) && psp_l32(f + 0x1A34) != psp_l32(f + 0x1A38)) full = false; }
-        if (full) { for (auto& x : cs_f) x.lv1 = false; for (auto& x : cs_lv1_slot) x = false; start = true; }
+        if (full) { for (auto& x : cs_f) { x.lv1 = false; x.sel2 = false; } for (auto& x : cs_lv1_slot) x = false; start = true; }
     }
     if (start) {   // the costume chosen in the select: level 2 is already damaged (no break), level 1 starts with its textures
         cs_sel_load();
@@ -124,7 +125,7 @@ static void costume_tick(const Ctx& c) {
             uint32_t idx = cs_index(c, f), d = 0;
             int lv = cs_level(row, idx);
             bool has2 = psp_disc_dmg(idx, &d);
-            if (lv == 2 && has2) { psp_s8(f + 0x1A58, 1); psp_s8(f + 0x16FC, 1); }
+            if (lv == 2 && has2) { psp_s8(f + 0x1A58, 1); psp_s8(f + 0x16FC, 1); cs_f[k].sel2 = true; }
             if (lv == 1 && !cs_damaged(f)) { cs_f[k].lv1 = true; cs_lv1_slot[psp_l32(f + 0x2C) & 7u] = true; }
             static int logs = 0;
             if (logs++ < 40) printf("costume: inicio luchador %u equipo %u jugador %d indice %u (%s) traje %d%s\n", k, team, row + 1, idx, psp_disc_key(idx).c_str(), lv, lv == 2 && !has2 ? " (sin traje danado, normal)" : "");
@@ -136,6 +137,11 @@ static void costume_tick(const Ctx& c) {
         uint32_t f = b + 0x1A90u * k;
         int32_t life = (int32_t)psp_l32(f + 0x1A34), was = cs_f[k].life;
         cs_f[k].life = life;
+        if (cs_f[k].sel2 && psp_l32(f + 0xC) && !cs_damaged(f)) {   // the battle setup clears the gauge variant after the start tick
+            psp_s8(f + 0x1A58, 1);
+            static int logs = 0;
+            if (logs++ < 20) printf("costume: luchador %u vuelve a variante danada (elegido en la seleccion)\n", k);
+        }
         int32_t mx = (int32_t)psp_l32(f + 0x1A38), pct = cs_lv1_pct();
         if (!cs_f[k].lv1 && was >= 0 && life < was && pct > 0 && mx > 0 && psp_l32(f + 0xC) && !cs_damaged(f) && (int64_t)life * 100 <= (int64_t)mx * pct) {
             cs_f[k].lv1 = true;
@@ -294,6 +300,10 @@ static bool costume_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
         }
         c.r[2] = cs_start_dmg(ra, mem, c.r[2]);
         uint32_t d = 0;
+        if (ra == 0x08855448u && guest_ptr(job)) {
+            static int logs = 0;
+            if (logs++ < 40) printf("costume: carga en combate, personaje %u color %u indice %u variante %u%s\n", sid, col + 1, c.r[2] & 0xFFFFu, psp_l8(job + 0x2C), psp_disc_dmg(c.r[2] & 0xFFFFu, &d) ? " (con traje danado)" : "");
+        }
         if (ra == 0x08855448u && guest_ptr(job) && psp_l8(job + 0x2C) == 1 && psp_disc_dmg(c.r[2] & 0xFFFFu, &d)) {
             static int logs = 0;
             if (logs++ < 40) printf("costume: traje danado cargado, indice %u -> %u\n", c.r[2] & 0xFFFFu, d);
@@ -314,6 +324,15 @@ static bool costume_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
         if (e != last && logs++ < 40) printf("color: personaje %u color de menu %u -> entrada %u%s (carga)\n", sid, col + 1, e, ok ? "" : " (sin lista, original)");
         last = e;
         c.r[2] = cs_start_dmg(ra, mem, c.r[2]);
+        return true;
+    }
+    if (dir == 0x089C6D9Cu) {   // extra character id - 0x100 -> PACKFILE entry: a mod's support first, then the game's table
+        uint32_t id = c.r[4] + 0x100u;
+        int e = psp_support_entry(id);
+        static int logs = 0;
+        if (e >= 0) { c.r[2] = (uint32_t)e; if (logs++ < 40) printf("support: id 0x%X -> entrada %d (mod)\n", id, e); return true; }
+        orig(c);
+        if (!(c.r[2] & 0xFFFFu) && logs++ < 40) printf("support: id 0x%X sin archivo en el juego ni en mods\n", id);
         return true;
     }
     if (dir == 0x089C6DB4u) {   // index -> character id: a damaged pak answers as its colour

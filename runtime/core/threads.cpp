@@ -13,6 +13,8 @@
 #include <atomic>
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <sys/resource.h>
 #endif
 #include "core/fiber_asm.h"
 
@@ -268,8 +270,16 @@ static void fb_hook() {
 }
 static unsigned long fb_tid = 0;
 unsigned long psp_game_os_tid() { return fb_tid; }
+#ifdef _WIN32
+static bool th_prio() { static int v = -1; if (v < 0) { const char* e = getenv("TTT_THREAD_PRIO"); v = e && *e ? atoi(e) : 1; } return v > 0; }
+static void th_prio_up() { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL); }
+#else   // Android/Linux: untested there (the GE/GL threads also compete), so only with TTT_THREAD_PRIO=1
+static bool th_prio() { static int v = -1; if (v < 0) { const char* e = getenv("TTT_THREAD_PRIO"); v = e && *e ? atoi(e) : 0; } return v > 0; }
+static void th_prio_up() { setpriority(PRIO_PROCESS, (id_t)gettid(), -4); }
+#endif
 static void fb_loop() {
     fb_tid = fb_os_tid();
+    if (th_prio()) th_prio_up();   // the frame wait wakes on time even with the workers busy
     if (!fb_sched_init()) { std::lock_guard<std::mutex> g(FM); fb_end = "no se pudo crear la fibra del planificador"; FCV.notify_all(); return; }
     for (GuestThread* h : threads) if (h->state == 1 && !h->fiber) fb_make(h);
     const char* end = nullptr;
@@ -326,7 +336,8 @@ const char* psp_schedule() {
 #if TTT_FIBERS_OK
     if (fb_wanted()) {
         fb_on = true;
-        printf("hilos: fibras (un hilo del sistema para el juego)\n"); fflush(stdout);
+        if (th_prio()) th_prio_up();
+        printf("hilos: fibras (un hilo del sistema para el juego)%s\n", th_prio() ? ", prioridad alta para juego y ventana" : ""); fflush(stdout);
         std::thread(fb_loop).detach();
         for (;;) {
             std::unique_lock<std::mutex> lk(FM);

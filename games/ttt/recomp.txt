@@ -28,7 +28,7 @@
 0x0880740C                        # animated map parts UV phase at 30 Hz (54/86)
 0x0893CECC                        # BtlCharSnd_Request (BT3 stage sounds, item 65)
 0x0888C56C                        # EftWater_AddSplashAt (BT3 stage debris splash, item 65)
-0x089C6CA0 0x089C6DB4 0x089C6D60  # model index (damaged variant, colours 5..10), index to character, model index by the loader
+0x089C6CA0 0x089C6DB4 0x089C6D60 0x089C6D9C  # model index (damaged variant, colours 5..10), index to character, model index by the loader, extra character (support) entry
 0x089B14C8                        # object animation play: supports at 60 keep the 30 Hz default speed (109)
 0x088F7140 0x088871A4             # transformation effect start, night moon sprite draw: stage sprite loaded in battle (core/hooks/wrappers60.inc moon_*)
 0x088F5600 0x088F70EC 0x088F7080  # transformation kind->set, manager update, manager term: artificial moon set from a mod (wrappers60.inc tfm_*)

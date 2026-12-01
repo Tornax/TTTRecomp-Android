@@ -8,7 +8,9 @@
 #   --solo <patron>          limita a las rutas que contengan ese texto
 # Las entradas que no llegan a una trama son huecos sin sonido: se borran. Para habilitar una,
 # basta dejar un wav con ese mismo nombre y el runtime la sirve como corriente normal.
-import argparse, os, shutil, struct, subprocess, tempfile
+import argparse, os, shutil, struct, subprocess, tempfile, itertools, threading, concurrent.futures
+
+_TMPN = itertools.count()   # temp names per conversion: the conversions run in parallel threads
 
 BASE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
 AQUI = os.path.dirname(os.path.abspath(__file__))
@@ -112,7 +114,7 @@ def decodificar(dec, ruta, d, musica, salida):
             orden = [dec, ruta, salida, 'musica' if musica else 'voz']
         else:
             canales, trama, rate = (2, TRAMA_EST, RATE_NATIVO) if musica else (1, TRAMA_MONO, RATE_VOZ)
-            tmp = os.path.join(tempfile.gettempdir(), 'ttt_at3_%d.at3' % os.getpid())
+            tmp = os.path.join(tempfile.gettempdir(), 'ttt_at3_%d_%d.at3' % (os.getpid(), next(_TMPN)))
             with open(tmp, 'wb') as f:
                 f.write(envolver(d, canales, trama, rate))
             if 'ffmpeg' in nombre:
@@ -147,6 +149,7 @@ def main():
         raise SystemExit('no existe %s' % raiz)
 
     hechos = fallos = saltados = descartados = huecos = recortados = 0
+    tareas = []   # decoding is one process per file: they run on every core, the checks above stay in order
     for carpeta, _, archivos in os.walk(raiz):
         for nombre in sorted(archivos):
             if not nombre.lower().endswith('.unk'):
@@ -185,20 +188,38 @@ def main():
             if len(d) - util >= TRAMA_MONO:
                 recortados += 1
                 print('recortado: %s %d tramas de %d, sobran %d de %d bytes' % (rel, util // trama, trama, len(d) - util, len(d)))
-                fuente = os.path.join(tempfile.gettempdir(), 'ttt_at3_%d.unk' % os.getpid())
+                fuente = os.path.join(tempfile.gettempdir(), 'ttt_at3_%d_%d.unk' % (os.getpid(), next(_TMPN)))
                 with open(fuente, 'wb') as f:
                     f.write(d[:util])
-            err = decodificar(dec, fuente, d if fuente == ruta else d[:util], musica, wav)
-            if fuente != ruta:
-                os.remove(fuente)
+            tareas.append((rel, ruta, fuente, d if fuente == ruta else d[:util], musica, wav))
+
+    def una(t):
+        rel, ruta, fuente, dd, musica, wav = t
+        err = decodificar(dec, fuente, dd, musica, wav)
+        if fuente != ruta:
+            os.remove(fuente)
+        if not err:
+            os.remove(ruta)
+        return rel, err
+    e = os.environ.get('TTT_ASSET_JOBS')
+    nh = max(1, int(e)) if e and e.isdigit() else max(1, os.cpu_count() or 1)
+    if tareas:   # the first one alone: a decoder that does not work stops before launching thousands
+        rel, err = una(tareas[0])
+        if err:
+            print('fallo: %s: %s' % (rel, err))
+            fallos += 1
+        else:
+            hechos += 1
+    with concurrent.futures.ThreadPoolExecutor(nh) as ex:
+        for rel, err in ex.map(una, tareas[1:]):
             if err:
                 print('fallo: %s: %s' % (rel, err))
                 fallos += 1
                 if fallos >= 5 and not hechos:
                     raise SystemExit('el decodificador no produce wav; revisa la ruta')
-                continue
-            os.remove(ruta)
-            hechos += 1
+            else:
+                hechos += 1
+    print('audio convertido en %d hilos' % nh)
     print('at3: %d convertidos (%d recortados), %d ya estaban, %d huecos vacios, %d descartados, %d fallos'
           % (hechos, recortados, saltados, huecos, descartados, fallos))
 

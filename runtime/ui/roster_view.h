@@ -238,10 +238,10 @@ static void re_view_apply() {
 }
 
 // rail navigation and page tabs, drawn here (the rest of the buttons keep theme_button)
-static int rv_nav_sel(int id) { return id == IDC_TAB0 ? cm_tab == 0 : id == IDC_TAB2 ? cm_tab == 2 : id == IDC_TAB1 ? cm_tab == 1 && re_view == 0 : cm_tab == 1 && re_view == 1; }
+static int rv_nav_sel(int id) { return id == IDC_TAB0 ? cm_tab == 0 : id == IDC_TAB2 ? cm_tab == 2 : id == IDC_TAB4 ? cm_tab == 3 : id == IDC_TAB1 ? cm_tab == 1 && re_view == 0 : cm_tab == 1 && re_view == 1; }
 static bool rv_draw(DRAWITEMSTRUCT* d) {
     int id = (int)d->CtlID;
-    bool nav = id == IDC_TAB0 || id == IDC_TAB1 || id == IDC_TAB2 || id == IDC_TAB3, tab = id == IDR_PG0 || id == IDR_PG1;
+    bool nav = id == IDC_TAB0 || id == IDC_TAB1 || id == IDC_TAB2 || id == IDC_TAB3 || id == IDC_TAB4, tab = id == IDR_PG0 || id == IDR_PG1;
     if (!nav && !tab) return false;
     HDC dc = d->hDC; RECT r = d->rcItem;
     bool hot = d->hwndItem == theme_hot;
@@ -256,7 +256,7 @@ static bool rv_draw(DRAWITEMSTRUCT* d) {
         // Windows 10 has no Segoe Fluent Icons: the same glyphs come from Segoe MDL2 Assets
         if (fluent < 0) { wchar_t face[64] = L""; HGDIOBJ of = SelectObject(dc, ic); GetTextFaceW(dc, 64, face); SelectObject(dc, of); fluent = !wcscmp(face, L"Segoe Fluent Icons"); }
         if (fluent == 0) { DeleteObject(ic); ic = CreateFontW(E(-16), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe MDL2 Assets"); fluent = 2; }
-        const wchar_t* glyph = id == IDC_TAB0 ? L"\xE7B8" : id == IDC_TAB1 ? L"\xE716" : id == IDC_TAB3 ? L"\xE8A9" : L"\xE81E";
+        const wchar_t* glyph = id == IDC_TAB0 ? L"\xE7B8" : id == IDC_TAB1 ? L"\xE716" : id == IDC_TAB3 ? L"\xE8A9" : id == IDC_TAB4 ? L"\xE8FA" : L"\xE81E";
         RECT gi = {r.left + E(14), r.top, r.left + E(38), r.bottom};
         rv_text(dc, glyph, gi, on ? THEME_ACCENT : THEME_TEXT2, ic, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         wchar_t t[64] = L""; GetWindowTextW(d->hwndItem, t, 64);

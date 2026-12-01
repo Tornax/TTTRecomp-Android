@@ -82,13 +82,15 @@ inline std::string low(std::string s) { for (auto& ch : s) ch = (char)tolower((u
 inline bool keyed(int s) { return s >= SYS && s < ALL; }
 inline int group_vanilla(int s) { return s >= 0 && s < SYS && GROUP[s] != 255 ? GROUP[s] : -1; }
 inline int sys_of_group(int k) { for (int s = 0; s < SYS; s++) if (GROUP[s] == k) return s; return -1; }
-inline bool vanilla(int s) { for (int v : VANILLA) if (v == s) return true; return false; }
+inline const std::array<int8_t, SYS>& rank_tab() {   // -1 original, else rank among the free ids
+    static const std::array<int8_t, SYS> t = [] { std::array<int8_t, SYS> r{}; int n = 0; for (int i = 0; i < SYS; i++) { bool v = false; for (int x : VANILLA) if (x == i) v = true; r[i] = v ? (int8_t)-1 : (int8_t)n++; } return r; }();
+    return t;
+}
+inline bool vanilla(int s) { return s >= 0 && s < SYS && rank_tab()[s] < 0; }
 inline int rank(int s) {   // 0..90 for a free system id, NEW.. for a keyed one, -1 for an original one
     if (keyed(s)) return NEW + (s - SYS);
-    if (s < 0 || s >= SYS || vanilla(s)) return -1;
-    int r = 0;
-    for (int i = 0; i < s; i++) if (!vanilla(i)) r++;
-    return r;
+    if (s < 0 || s >= SYS) return -1;
+    return rank_tab()[s];
 }
 inline int rank_vanilla(int s) { for (int i = 0; i < K_OLD; i++) if (VANILLA[i] == s) return i; return -1; }   // index in VANILLA (menu number), not the group
 inline int menu_of(int s) { int r = rank(s); return r < 0 ? -1 : FIRST_NEW + r; }

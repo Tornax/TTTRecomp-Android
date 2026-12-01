@@ -1236,6 +1236,12 @@ void psp_bt3_pak(uint32_t pak, uint32_t src) {
     std::lock_guard<std::mutex> g(tpal_mx);
     if (src) bt3_pak_src[pak] = src; else bt3_pak_src.erase(pak);
 }
+void psp_bt3_pak_clear(uint32_t lo, uint32_t hi) {   // any read over an old character pak forgets its BT3 source
+    std::lock_guard<std::mutex> g(tpal_mx);
+    if (bt3_pak_src.empty()) return;
+    auto it = bt3_pak_src.lower_bound(lo);
+    while (it != bt3_pak_src.end() && it->first < hi) it = bt3_pak_src.erase(it);
+}
 int psp_tpal_bt3(uint32_t sig, uint32_t src, const uint8_t* d, int n) {   // 0 new, 1 same, 2 replaced with other ramps, 3 no ramps (kept), 4 no ramps
     std::lock_guard<std::mutex> g(tpal_mx);
     bool ok = d && n >= 8;
@@ -1387,7 +1393,20 @@ static uint32_t toon_tpal(uint32_t hdr, int mat) {
             set->e.clear();
             static std::map<std::array<uint8_t, 64>, uint8_t> shared;   // BT3 ramps: one row per distinct ramp, shared by every model
             if (src == 3 || set->live == 3) rows.clear();
-            if (rows.size() < n && tpal_rows.size() + n > 255) { tpal_rows.clear(); rows.clear(); shared.clear(); for (auto& t : tpal_sets) { t.e.clear(); if (&t != set) t.hash = 0; } }
+            uint32_t need = n;
+            if (src == 3) {   // shared BT3 ramps already in the table take no new row
+                need = 0;
+                for (uint32_t i = 0; i < n; i++) {
+                    std::array<uint8_t, 64> r; memcpy(r.data(), &d[8 + 72 * i + 8], 64);
+                    auto it = shared.find(r);
+                    if (!(it != shared.end() && it->second <= tpal_rows.size() && tpal_rows[it->second - 1] == r)) need++;
+                }
+            }
+            if (rows.size() < n && tpal_rows.size() + need > 255) {
+                static int flogs = 0;
+                if (flogs++ < 10) printf("cel: tabla de rampas llena (%zu filas), se reinicia\n", tpal_rows.size());
+                tpal_rows.clear(); rows.clear(); shared.clear(); for (auto& t : tpal_sets) { t.e.clear(); if (&t != set) t.hash = 0; }
+            }
             for (uint32_t i = 0; i < n; i++) {
                 const uint8_t* e = &d[8 + 72 * i];
                 std::array<uint8_t, 64> r; memcpy(r.data(), e + 8, 64);
@@ -1420,8 +1439,8 @@ static uint32_t toon_tpal(uint32_t hdr, int mat) {
                 bool reg = false;
                 { std::lock_guard<std::mutex> g(tpal_mx); reg = bt3_ramps(*set) != nullptr; }
                 std::string ms; for (int m : q.miss) { if (ms.size() > 60) { ms += " ..."; break; } ms += " " + std::to_string(m); }
-                printf("cel: diagnostico BT3, modelo 0x%08X, firma 0x%08X, fuente %s, rampas BT3 registradas %s, %d materiales, %d de %d dibujos con rampa, sin rampa:%s\n",
-                       hdr, set->sig, set->live == 1 ? "editor" : set->live == 2 ? "pak (.tpal)" : set->live == 3 ? "BT3" : "ninguna", reg ? "si" : "no", (int)set->e.size(), q.hits, q.calls, ms.empty() ? " ninguno" : ms.c_str());
+                printf("cel: diagnostico BT3, modelo 0x%08X, firma 0x%08X, pak 0x%08X, origen 0x%08X, filas %zu, fuente %s, rampas BT3 registradas %s, %d materiales, %d de %d dibujos con rampa, sin rampa:%s\n",
+                       hdr, set->sig, set->pak, set->src, tpal_rows.size(), set->live == 1 ? "editor" : set->live == 2 ? "pak (.tpal)" : set->live == 3 ? "BT3" : "ninguna", reg ? "si" : "no", (int)set->e.size(), q.hits, q.calls, ms.empty() ? " ninguno" : ms.c_str());
             }
         }
     }
@@ -2722,6 +2741,7 @@ struct AtCam { uint32_t dir, vh, ph; int n; float v[12], p[16], vp[6], off[2], a
 static AtCam at_vc[8], at_vp[8]; static int at_nvc = 0, at_nvp = 0; static uint32_t at_cf = 0xFFFFFFFFu;
 static bool cap_new_ev = false;   // capture started (EB): the next flush packet tells the GL side to clear the screen copy
 #include "gpu/gpu_gl.h"
+static void cel_sun_pick(float& sx, float& sy, float& sz) { if (psp_map_lgtb[3] > 0.5f) { sx = psp_map_lgtb[0]; sy = psp_map_lgtb[1]; sz = psp_map_lgtb[2]; } }   // BT3 stages: the fighters' light B
 
 static void fs_report() {
     if (++fs_nf < 600) return;
@@ -3236,6 +3256,7 @@ static int outline_min_v = -1;
 static bool outline_min() { if (outline_min_v < 0) { const char* e = getenv("TTT_OUTLINE_MIN"); outline_min_v = !(e && *e == '0'); } return outline_min_v > 0; }
 void psp_window_target(int* w, int* h);
 
+static void prepare_tex_state_sp(TexState& e, bool texture, bool cleared);
 static void sprite(const Vert& a, const Vert& b, bool texture, bool cleared) {
     struct C2 { uint64_t t0; C2(bool on) : t0(on ? perf_clock() : 0) { if (t0) cp_2d[7]++; } ~C2() { if (t0) cp_2d[6] += perf_clock() - t0; } } c2_(cp_on());
     FB f = fb();
@@ -3286,7 +3307,7 @@ static void sprite(const Vert& a, const Vert& b, bool texture, bool cleared) {
 #endif
     }
     TexState e;
-    prepare_tex_state(e, texture, cleared, false);
+    prepare_tex_state_sp(e, texture, cleared);
     int cx0 = x0 < e.sx0 ? e.sx0 : x0, cy0 = y0 < e.sy0 ? e.sy0 : y0;
     int cx1 = x1, cy1 = y1;
     if (cx1 > e.sx1 + 1) cx1 = e.sx1 + 1;
@@ -4155,7 +4176,17 @@ static void atm_pick(uint32_t dir) {   // sun position A of the map on screen (B
     for (int k = 0; k < 3; k++) proj(psp_map_sun[0] * sg[k][0], psp_map_sun[1] * sg[k][1], psp_map_sun[2] * sg[k][2], cand[k]);
     at_sun[0] = cand[sel][0]; at_sun[1] = cand[sel][1]; at_sun[2] = psp_map_sun[3] > 0.5f && cam ? cand[sel][2] : 0.0f;
     {   // sparking flame particles to the screen: anchor box centre + axis offset + rise; size from the box
-        static int lg = 0; memset(spk_gpu, 0, sizeof(spk_gpu));
+        static int lg = 0; memset(spk_gpu, 0, sizeof(spk_gpu)); memset(spk_d, 0, sizeof(spk_d));
+        for (int sl = 0; sl < 8 && cam; sl++) {   // view depth of the waist and a body radius (waist to head x1.5): the flames take the fighter's depth
+            if (spk_f[sl] <= 0.0f) continue;
+            const float* w = spk_p[sl]; float e[3], vi[3];
+            for (int j = 0; j < 3; j++) e[j] = w[0] * C[j] + w[1] * C[4 + j] + w[2] * C[8 + j] + C[12 + j];
+            mat43(c.v, e[0], e[1], e[2], vi, true);
+            float r = 1.5f * std::sqrt((w[3] - w[0]) * (w[3] - w[0]) + (w[4] - w[1]) * (w[4] - w[1]) + (w[5] - w[2]) * (w[5] - w[2]));
+            if (!(vi[2] == vi[2]) || !(r == r) || r <= 0.0f) continue;
+            spk_d[sl][0] = std::fabs(vi[2]); spk_d[sl][1] = r; spk_d[sl][2] = 1.0f;
+            static int ld = 0; if (ld < 3) { ld++; printf("carga: llamas, casilla %d a profundidad %.1f, radio %.1f\n", sl, spk_d[sl][0], r); }
+        }
         for (int sl = 0; sl < 8; sl++) {   // anchor = this frame's fighter box: centre, half size, body axis (vertical standing, horizontal in flight)
             if (spk_f[sl] <= 0.0f) continue;
             const double* b = fg_bb[sl]; float tg[4];
@@ -4533,6 +4564,8 @@ static bool gv_ainit() {
     return true;
 }
 static bool gv_pnl_on() { static int v = -1; if (v < 0) { const char* e = getenv("TTT_GPU_PANEL"); v = e && *e ? atoi(e) : 1; } return v > 0; }
+static bool np_on() { static int v = -1; if (v < 0) { const char* e = getenv("TTT_NATIVE_PANEL"); v = e && *e ? atoi(e) : 1; } return v > 0; }   // menus 3D (select panel, map select) through the native paths
+static uint64_t pn_c[6], pn_f = 0;   // per panel frame: native bodies, refused bodies, map groups, unweighted prims by the list, of them inside the map list, face groups
 static bool gv_ag_on() { static int v = -1; if (v < 0) { const char* e = getenv("TTT_GPU_AGG"); v = e && *e ? atoi(e) : 1; } return v > 0; }
 static bool gv_df_ok() { return gv_df_on() && !gv_mt_on() && !skc_on() && (R[0xC0] & 3) != 2 && gv_ainit(); }
 static bool gs_on();
@@ -4600,10 +4633,12 @@ static int tsm_mode() {
     }
     return m;
 }
+// a memo hit still checks the mod texture variant once per frame: icon pages (title "press start", input device) change it
+static bool tsm_variant_ok(const TexState& le, uint64_t& fr, uint32_t tv) { if (!psp_tex_variant || !le.texture || fr == frames_drawn) return true; fr = frames_drawn; return tex_variant_memo(le.t.dir) == tv; }
 static void prepare_tex_state_gv(TexState& e, bool texture) {
     e.ch_nn = e.ch_aw = e.ch_ah = 0; e.ch_avg = 0; e.ch_dyn = false;
     struct In { uint32_t r1[13], r2[112]; int g[24]; uint32_t ep; };
-    static In last; static TexState last_e; static bool have = false; static uint64_t last_key = 0;
+    static In last; static TexState last_e; static bool have = false; static uint64_t last_key = 0, vfr = 0; static uint32_t vtv = 0;
     int m = tsm_mode();
     uint64_t c0 = perf_clock();
     tsm_st[m][0]++;
@@ -4619,7 +4654,7 @@ static void prepare_tex_state_gv(TexState& e, bool texture) {
         if (have && !dual_side && !memcmp(&in, &last, sizeof(in))) {
             const Chain* ch = last_e.chain;
             int i = ch ? (int)(ch - cache) : -1;
-            if (!ch || (i >= 0 && i < N_CACHE && cache[i].nn && cache[i].key == last_key)) {
+            if ((!ch || (i >= 0 && i < N_CACHE && cache[i].nn && cache[i].key == last_key)) && tsm_variant_ok(last_e, vfr, vtv)) {
                 memcpy((void*)&e, (const void*)&last_e, sizeof(e));
                 if (ch) { cache_viva[i] = 1; cache[i].stamp = ++cache_clock; e.gltex = ch->gl; }   // the async upload may have finished since
                 tsm_st[1][2]++;
@@ -4644,8 +4679,51 @@ static void prepare_tex_state_gv(TexState& e, bool texture) {
         bool vram = texture && (is_vram(e.t.dir) || is_vram_high(e.t.dir) || is_twin(e.t.dir));
         have = !vram && !dual_side;
         last = in; memcpy((void*)&last_e, (const void*)&e, sizeof(e)); last_key = e.chain ? e.chain->key : 0;
+        vtv = have && e.texture && psp_tex_variant ? tex_variant_memo(e.t.dir) : 0; vfr = frames_drawn;
     }
     tsm_st[m][1] += perf_clock() - c0;
+}
+static uint64_t sp_st[3];   // sprites, reused, differences
+static void prepare_tex_state_sp(TexState& e, bool texture, bool cleared) {   // sprites: the same register snapshot memo as the vertex path (TTT_SPRITE_MEMO, 0 = old path)
+    struct In { uint32_t r1[13], r2[112]; int g[25]; uint32_t ep; };
+    static In last; static TexState last_e; static bool have = false; static uint64_t last_key = 0, vfr = 0; static int on = -1; static uint32_t vtv = 0;
+    if (on < 0) { const char* x = getenv("TTT_SPRITE_MEMO"); on = x && *x ? atoi(x) : 1; }
+    sp_st[0]++;
+    if (on <= 0 || dual_side) { prepare_tex_state(e, texture, cleared, false); return; }
+    In in;
+    memset(&in, 0, sizeof(in));
+    memcpy(in.r1, &R[0x1C], sizeof(in.r1));
+    memcpy(in.r2, &R[0x90], sizeof(in.r2));
+    int g[25] = {texture, split_clip, sp_x0, sp_x1, sp_y0, sp_y1, pnl_on, pnl_hide, pnl_x0, pnl_x1, pnl_y0, pnl_y1, cap_on, dual_side, (int)clut_bytes, prim_mat, prim_blink,
+                 toon_dmg1, toon_who, toon_only_nrm, (int)ly_tex_force, (int)mat_live_gen, scale_int(), (int)psp_tex_force, cleared};
+    memcpy(in.g, g, sizeof(g));
+    in.ep = tsm_epoch;
+    if (have && !memcmp(&in, &last, sizeof(in))) {
+        const Chain* ch = last_e.chain;
+        int i = ch ? (int)(ch - cache) : -1;
+        if ((!ch || (i >= 0 && i < N_CACHE && cache[i].nn && cache[i].key == last_key)) && tsm_variant_ok(last_e, vfr, vtv)) {
+            memcpy((void*)&e, (const void*)&last_e, sizeof(e));
+            if (ch) { cache_viva[i] = 1; cache[i].stamp = ++cache_clock; e.gltex = ch->gl; }
+            sp_st[1]++;
+            static int chk = -1;
+            if (chk < 0) { const char* x = getenv("TTT_TEXSTATE_CHECK"); chk = x && *x == '1'; }
+            if (chk) {
+                TexState f;
+                prepare_tex_state(f, texture, cleared, false);
+                if (memcmp(&f, &e, sizeof(f))) {
+                    sp_st[2]++;
+                    static int logs = 0;
+                    if (logs++ < 10) { printf("estado: diferencia en sprite con textura 0x%08X %dx%d fmt %d\n", f.t.dir, f.t.w, f.t.h, f.t.fmt); fflush(stdout); }
+                }
+            }
+            return;
+        }
+    }
+    prepare_tex_state(e, texture, cleared, false);
+    bool vram = texture && (is_vram(e.t.dir) || is_vram_high(e.t.dir) || is_twin(e.t.dir));
+    have = !vram;
+    last = in; memcpy((void*)&last_e, (const void*)&e, sizeof(e)); last_key = e.chain ? e.chain->key : 0;
+    vtv = have && e.texture && psp_tex_variant ? tex_variant_memo(e.t.dir) : 0; vfr = frames_drawn;
 }
 // native fighter bodies (TTT_NATIVE_FIGHTERS): the body sublist is walked by the port, the texture state is computed once per state run
 static bool nf_in = false, nf_dirty = true, nf_ev = false;
@@ -5227,11 +5305,11 @@ static uint64_t mg_n[10], mg_rs[21], mg_br[257], mg_tc[4], mg_b12[5];   // group
 int psp_ge_map_scope();
 uint32_t psp_ge_stop();
 int psp_ge_stack(const uint32_t** st, int* map_sp);
-static bool mg_on() {   // default by GPU: dedicated on, Intel integrated off (the per-frame transform costs it more than the CPU path)
+static bool mg_on() {   // default by GPU: dedicated on; Intel integrated only with the direct raster draw (the transform pass costs it more than the CPU path)
     if (mg_var < 0) {
         const char* e = getenv("TTT_NATIVE_MAP");
         if (e && *e) mg_var = atoi(e);
-        else if (bm_gl_name[0]) mg_var = strncmp(bm_gl_name, "Intel", 5) ? 1 : 0;
+        else if (bm_gl_name[0]) mg_var = strncmp(bm_gl_name, "Intel", 5) || gd_mode() > 0 ? 1 : 0;
         else return false;
         printf("nativo: mapa %s\n", mg_var > 0 ? "por grupos" : "por la lista"); fflush(stdout);
     }
@@ -5244,10 +5322,34 @@ static size_t mg_i = 0;
 static uint32_t mg_no0 = 0, mg_no1 = 0;
 static bool mg_elig(const Fmt& fm) {   // a static prim of the battle map list (0x041E0100): drawn from a resident mesh
     if (fm.wt || fm.through || !fm.pos || nf_in || !psp_ge_map_scope() || !mg_on() || gr_mode() <= 0) return false;
-    const bool c[19] = {dual2(), split_pass != 0, split_hud != 0, hud_code != 0, view2d_on, pnl_on, m3_mode, cap_on, cap_zoom, rm_zoom, rm_fit, sm_on, lt_drop, bf_side >= 0, sz_dbg != 0, cap_dg != 0, surf_now != 0, false, (R[0xC0] & 3) == 2};
+    const bool c[19] = {dual2(), split_pass != 0, split_hud != 0, hud_code != 0, view2d_on, pnl_on && (pnl_hide || !np_on()), m3_mode && !np_on(), cap_on, cap_zoom, rm_zoom, rm_fit, sm_on, lt_drop, bf_side >= 0, sz_dbg != 0, cap_dg != 0, surf_now != 0, false, (R[0xC0] & 3) == 2};
     for (int k = 0; k < 19; k++) if (c[k]) { mg_rs[k]++; return false; }
     if (fb().width < 480) { mg_rs[19]++; return false; }
     mg_rs[20]++;
+    return true;
+}
+struct FxSeen { uint64_t h; uint32_t last, cf, bad; uint8_t chg; };
+static std::unordered_map<uint64_t, FxSeen> fx_seen;
+static uint64_t fx_n[14];   // resident, vertices, by the list: indexed, few vertices, new, changing, refused state, build; all effect prims, 4 vertices, 5-23, 24+, their vertices
+static int fx_var = -1;
+static bool fx_on() { if (fx_var < 0) { const char* e = getenv("TTT_NATIVE_FX"); fx_var = e && *e ? atoi(e) : 1; } return fx_var > 0; }
+static bool fx_elig(const Fmt& fm, int n) {   // a static unweighted 3D prim outside the map list (effects): resident mesh after two equal frames
+    if (fm.wt || fm.through || !fm.pos || nf_in || toon_now || fig_now || psp_ge_map_scope()) return false;
+    fx_n[8]++; fx_n[n <= 4 ? 9 : n < 24 ? 10 : 11]++; fx_n[12] += (uint64_t)n;
+    {
+        static uint32_t pf = 0; static int pl = 0; uint32_t fr = (uint32_t)sc_frame;
+        if (fr - pf >= 600) {
+            if (pf && pl < 20 && fx_n[8] > 600) { pl++; double k = 1.0 / (fr - pf); printf("nativo: efectos por cuadro: %.0f prims (%.0f de 4 vertices, %.0f de 5 a 23, %.0f de 24 o mas; %.0f vertices) | residentes %.0f (%.0f vertices) | por la lista: indices %.0f, pocos vertices %.0f, nuevos %.0f, cambian %.0f, estado %.0f, malla %.0f\n", fx_n[8] * k, fx_n[9] * k, fx_n[10] * k, fx_n[11] * k, fx_n[12] * k, fx_n[0] * k, fx_n[1] * k, fx_n[2] * k, fx_n[3] * k, fx_n[4] * k, fx_n[5] * k, fx_n[6] * k, fx_n[7] * k); fflush(stdout); }
+            for (auto& v : fx_n) v = 0;
+            pf = fr;
+        }
+    }
+    if (!fx_on() || gr_mode() <= 0 || !mg_on()) return false;
+    if (fm.idx) { fx_n[2]++; return false; }
+    if (n < 24) { fx_n[3]++; return false; }
+    const bool c[19] = {dual2(), split_pass != 0, split_hud != 0, hud_code != 0, view2d_on, pnl_on, m3_mode, cap_on, cap_zoom, rm_zoom, rm_fit, sm_on, lt_drop, bf_side >= 0, sz_dbg != 0, cap_dg != 0, surf_now != 0, false, (R[0xC0] & 3) == 2};
+    for (int k = 0; k < 19; k++) if (c[k]) { fx_n[6]++; return false; }
+    if (fb().width < 480) { fx_n[6]++; return false; }
     return true;
 }
 static bool mg_skip(uint32_t arg) {   // a PRIM already drawn by the group of its run
@@ -5327,7 +5429,7 @@ static bool mg_build_(GrDraw& g) {
     gr_st[2]++; gr_st[3] += g.nu;
     return true;
 }
-static bool gr_try_map(const Fmt& fm, int type, int n, TexState& e, float sw, float sh, float tw, float th) {
+static bool gr_try_map(const Fmt& fm, int type, int n, TexState& e, float sw, float sh, float tw, float th, bool fx = false) {
     uint64_t t0 = perf_clock();
     uint32_t pc0 = cur_prim_addr;
     mg_pc.clear(); mg_i = 0;
@@ -5336,7 +5438,7 @@ static bool gr_try_map(const Fmt& fm, int type, int n, TexState& e, float sw, fl
     if (gr_cnow) { mg_n[5]++; return false; }
     mg_sub.clear();
     mg_sub.push_back({v_addr & 0x0FFFFFFFu, fm.idx ? i_addr & 0x0FFFFFFFu : 0u, R[0x12] & 0xFFFFFF, (uint32_t)n, (uint32_t)type, (uint32_t)fm.stride});
-    if (!fm.idx && !(pc0 > mg_no0 && pc0 < mg_no1) && (psp_l32(pc0) >> 24) == 0x04) {   // the run of PRIMs up to the next state word
+    if (!fx && !fm.idx && !(pc0 > mg_no0 && pc0 < mg_no1) && (psp_l32(pc0) >> 24) == 0x04) {   // the run of PRIMs up to the next state word
         uint32_t stop = psp_ge_stop(), va = (v_addr + (uint32_t)n * fm.stride) & 0x0FFFFFFFu, r10 = R[0x10], vt = R[0x12] & 0xFFFFFF, sd = (uint32_t)fm.stride, off = offset_addr;
         const uint32_t* gst; int msp = 0, sp = psp_ge_stack(&gst, &msp);
         uint32_t rs[32]; for (int k = 0; k < sp && k < 32; k++) rs[k] = gst[k];
@@ -5365,20 +5467,37 @@ static bool gr_try_map(const Fmt& fm, int type, int n, TexState& e, float sw, fl
     }
     uint64_t t1 = perf_clock(); mg_tc[0] += t1 - t0;
     auto fail = [&](int k) { mg_n[k]++; mg_no0 = pc0; mg_no1 = mg_pc.empty() ? pc0 : mg_pc.back() + 4; mg_pc.clear(); mg_i = 0; return false; };
-    uint64_t key = 0x6D61705F67727570ull;
+    uint64_t key = fx ? 0x66785F7265736964ull : 0x6D61705F67727570ull;
     for (auto& s : mg_sub) { key = (key ^ s.va) * 0x100000001B3ull; key = (key ^ (s.ia | (uint64_t)s.vt << 32)) * 0x100000001B3ull; key = (key ^ (s.n | s.ty << 16)) * 0x9E3779B97F4A7C15ull; }
     uint32_t fr = (uint32_t)sc_frame;
+    uint64_t fxh = 0;
+    if (fx) {   // per-frame particle buffers never get a mesh: two frames with the same bytes first
+        fxh = gr_hash(mg_sub[0].va, mg_sub[0].n * mg_sub[0].st);
+        if (gr_draws.find(key) == gr_draws.end()) {
+            if (fx_seen.size() > 8192) fx_seen.clear();
+            auto sn = fx_seen.find(key);
+            if (sn == fx_seen.end()) { fx_seen.emplace(key, FxSeen{fxh, fr, fr, 0, 0}); fx_n[4]++; return false; }
+            FxSeen& q = sn->second;
+            if (q.bad > fr) { fx_n[5]++; return false; }
+            if (q.h != fxh) {
+                if (fr - q.cf < 120) { if (++q.chg >= 3) { q.bad = fr + 600; q.chg = 0; } } else q.chg = 1;
+                q.cf = fr; q.h = fxh; q.last = fr; fx_n[5]++; return false;
+            }
+            if (q.last == fr) { fx_n[4]++; return false; }
+            fx_seen.erase(sn);
+        }
+    }
     auto it = gr_draws.find(key);
     GrDraw* g = it != gr_draws.end() ? &it->second : nullptr;
     if (g && g->vt != 0xFFFFFFFFu) return fail(7);
     if (g && g->bad > fr) return fail(6);
     if (!g) {
         GrDraw nd;
-        if (!mg_build(nd)) return fail(7);
-        nd.h = mg_sig(); nd.last = fr; nd.cf = fr;
+        if (!mg_build(nd)) { if (fx) fx_n[7]++; return fail(7); }
+        nd.h = fx ? fxh : mg_sig(); nd.last = fr; nd.cf = fr;
         g = &gr_draws.emplace(key, std::move(nd)).first->second;
     } else if (g->last != fr) {
-        uint64_t h = mg_sig();
+        uint64_t h = fx ? fxh : mg_sig();
         if (h != g->h) {
             gr_st[4]++;
             if (fr - g->cf < 120) { if (++g->chg >= 3) { g->bad = fr + 600; g->chg = 0; return fail(6); } } else g->chg = 1;
@@ -5406,7 +5525,7 @@ static bool gr_try_map(const Fmt& fm, int type, int n, TexState& e, float sw, fl
     float* K = P + 148;
     float pys = (R[0x43] >> 23) & 1 ? 1.0f : -1.0f;
     K[0] = asp_x; K[1] = asp_y; K[2] = sp_sx; K[3] = sp_sy;
-    K[4] = sp_ox; K[5] = sp_oy; K[6] = split_now ? 1.0f : 0.0f; K[7] = 0.0f;
+    K[4] = sp_ox; K[5] = sp_oy; K[6] = split_now ? 1.0f : 0.0f; K[7] = pnl_on ? 1.0f : 0.0f;
     K[8] = pnl_s; K[9] = pnl_ox; K[10] = pnl_dy; K[11] = pys;
     K[12] = sw; K[13] = sh; K[14] = tw; K[15] = th;
     K[16] = (float)itw; K[17] = (float)ith; K[18] = 0.0f; K[19] = (float)(gr_nc - 1);
@@ -5429,6 +5548,7 @@ static bool gr_try_map(const Fmt& fm, int type, int n, TexState& e, float sw, fl
         gr_smp.push_back(vi[0]); gr_smp.push_back(vi[1]); gr_smp.push_back(vi[2]); gr_smp.push_back(g->nu * 0.125f);
         mat44(m_proj, vi[0], vi[1], vi[2], o);
         o[0] *= asp_x; o[1] *= asp_y;
+        if (pnl_on) { o[0] = o[0] * pnl_s + pnl_ox * o[3]; o[1] = o[1] * pnl_s + pnl_dy * pys * o[3]; }
         float vz = std::fabs(vi[2]); a.z0 = std::min(a.z0, vz); a.z1 = std::max(a.z1, vz);
         if (!(o[3] > 1e-4f)) { a.big = true; continue; }
         float iw = 1.0f / o[3], x = (C.vx + C.sx * o[0] * iw - C.ox) * C.ke, y = (C.vy + C.sy * o[1] * iw - C.oy) * C.ke;
@@ -5459,16 +5579,18 @@ static bool gr_try_map(const Fmt& fm, int type, int n, TexState& e, float sw, fl
     if (ty0 < 0) ty0 = 0;
     if (ty0 <= ty1) note_target(e, ty0, ty1);
     uint32_t rest = 0; for (size_t k = 1; k < mg_sub.size(); k++) rest += mg_sub[k].n;
-    if (rest) atm_note((int)rest);
+    if (rest && !pnl_on) atm_note((int)rest);
     gv_n[2] += g->nu; gv_n[3] += ni / 3;
     gr_st[0]++; gr_st[1] += g->nu; gr_st[9] += perf_clock() - t0;
     mg_tc[3] += perf_clock() - t3;
-    mg_n[0]++; mg_n[1] += mg_sub.size(); mg_n[2] += g->nu; mg_n[3] += perf_clock() - t0; if (mg_sub.size() == 1) mg_n[9]++;
+    if (fx) { fx_n[0]++; fx_n[1] += g->nu; }
+    else { mg_n[0]++; mg_n[1] += mg_sub.size(); mg_n[2] += g->nu; mg_n[3] += perf_clock() - t0; if (mg_sub.size() == 1) mg_n[9]++; if (pnl_on) pn_c[2]++; }
     mg_i = 0;
     return true;
 }
 #else
 static bool mg_elig(const Fmt&) { return false; }
+static bool fx_elig(const Fmt&, int) { return false; }
 static bool mg_skip(uint32_t) { return false; }
 #endif
 static bool gv_prim(const Fmt& fm, int type, int n, bool texture) {
@@ -5478,14 +5600,15 @@ static bool gv_prim(const Fmt& fm, int type, int n, bool texture) {
     if (!gv_on()) return false;
     static int gskin = -1;
     if (gskin < 0) { const char* e = getenv("TTT_GPU_SKIN"); gskin = e && *e ? atoi(e) : 1; }
-    int why = (fm.wt && !gskin) ? 0 : (R[0x1D] & 1) ? 1 : !(R[0x50] & 1) ? 2 : ((toon_now || fig_now) && !gskin) ? 3 : sm_rec ? 4 : ((psp_map_water && !gv_water_on()) || (surf_now && !gv_surf_on())) ? 5 : ((pnl_on && (cap_face_prim || !gv_pnl_on())) || cap_on || cap_zoom || rm_zoom) ? 6 :
+    int why = (fm.wt && !gskin) ? 0 : (R[0x1D] & 1) ? 1 : !(R[0x50] & 1) ? 2 : ((toon_now || fig_now) && !gskin) ? 3 : sm_rec ? 4 : ((psp_map_water && !gv_water_on()) || (surf_now && !gv_surf_on())) ? 5 : ((pnl_on && ((cap_face_prim && !(nf_grp && np_on())) || !gv_pnl_on())) || cap_on || cap_zoom || rm_zoom) ? 6 :
               (fm.through || n < 3 || !glr_enabled() || !defer() || (R[0xD3] & 1) || in_2d || tint() || watch_tex() || batch_cap()) ? 7 : -1;
     if (why >= 0) { gv_old[why] += (uint64_t)n; gv_why_last = why; return false; }
     static int cull = -1;
     if (cull < 0) { const char* e = getenv("TTT_GPU_CULL"); cull = e && *e ? atoi(e) : 1; }
     uint64_t pc0 = perf_clock();
     bool outside;
-    bool mg = !fm.wt && mg_elig(fm);
+    bool mg = !fm.wt && mg_elig(fm), fxr = !fm.wt && !mg && fx_elig(fm, n);
+    if (pnl_on && !fm.wt && !mg && !fm.through) { pn_c[3]++; if (psp_ge_map_scope()) pn_c[4]++; }
     { GSUB("prim: caja fuera"); outside = cull && fm.pos && !fm.wt && !mg && prim_outside(fm, n); }
     if (outside) { gv_n[5]++; gv_p[0] += perf_clock() - pc0; return true; }   // whole box outside the view: no decode
     uint64_t pc1 = perf_clock(); gv_p[0] += pc1 - pc0;
@@ -5514,7 +5637,9 @@ static bool gv_prim(const Fmt& fm, int type, int n, bool texture) {
     uint32_t base = (uint32_t)gv_vtx.size();
     bool tt = toon_now && texture, tf_ = fig_now && texture;
     if (mg) { if (gr_try_map(fm, type, n, e, sw, sh, tw, th)) { gv_p[1] += perf_clock() - pc1; return true; } mg_n[4]++; }
+    if (fxr && gr_try_map(fm, type, n, e, sw, sh, tw, th, true)) { gv_p[1] += perf_clock() - pc1; return true; }
     if (fm.wt && gr_mode() > 0 && (!tt || grc_on()) && gr_try(fm, type, n, e, sw, sh, tw, th, tf_, tt)) { gv_p[1] += perf_clock() - pc1; return true; }
+    if (pnl_on && cap_face_prim) { gv_old[6] += (uint64_t)n; gv_why_last = 6; gv_p[1] += perf_clock() - pc1; return false; }
     const bool cpe = cp_on();
     uint64_t* cpm = cp_em[fm.wt ? 1 : 0];
     auto emit = [&](uint32_t d) {
@@ -5992,6 +6117,7 @@ static void primitive_one(uint32_t arg) {
         glow_now = 0;
         if (fig_now && glow_opt()) { int mt = -1, fl = 0; if (tpart(&mt, &fl) >= 0 && mt >= 0) glow_now = toon_glow(toon_last_hdr, mt); }
         cap_face_prim = false;
+        if (pnl_on && !cap_zoom) { int mt = -1, fl = 0; cap_face_prim = tpart(&mt, &fl) >= 0 && fl == 6; }
         prim_mat = -1; prim_blink = false;
         if (patch_char_textures.val && psp_tex_matid && toon_who && (!toon_only_nrm || fm.nrm)) { int mt = -1, fl = 0; if (tpart(&mt, &fl) >= 0 && mt >= 0) { prim_mat = mt; prim_blink = fl == 6 && (toon_eyes || blink_now(toon_who - 1)); } }
         pqk(2);
@@ -6006,6 +6132,7 @@ static void primitive_one(uint32_t arg) {
                     float l = std::sqrt(x.f * x.f + y.f * y.f + z.f * z.f);
                     if (l > 0.5f && l < 1.5f) { sx = x.f / l; sy = y.f / l; sz = z.f / l; }
                 }
+                cel_sun_pick(sx, sy, sz);
                 mat43(m_view, sx, sy, sz, nf_lv, false);
                 float l = std::sqrt(nf_lv[0] * nf_lv[0] + nf_lv[1] * nf_lv[1] + nf_lv[2] * nf_lv[2]);
                 if (l > 1e-6f) { for (int k = 0; k < 3; k++) nf_lv[k] /= l; nf_sun = 1; } else nf_sun = 2;
@@ -6082,6 +6209,8 @@ static void primitive_one(uint32_t arg) {
             float l = std::sqrt(x.f * x.f + y.f * y.f + z.f * z.f);
             if (l > 0.5f && l < 1.5f) { sx = x.f / l; sy = y.f / l; sz = z.f / l; sun_src = 1; } else sun_src = 0;
         } else sun_src = 0;
+        if (psp_map_lgtb[3] > 0.5f) sun_src = 2;
+        cel_sun_pick(sx, sy, sz);
         mat43(m_view, sx, sy, sz, toon_lv, false);
         float l = std::sqrt(toon_lv[0] * toon_lv[0] + toon_lv[1] * toon_lv[1] + toon_lv[2] * toon_lv[2]);
         if (l > 1e-6f) { for (int k = 0; k < 3; k++) toon_lv[k] /= l; toon_now = true; }
@@ -6093,7 +6222,7 @@ static void primitive_one(uint32_t arg) {
         static int logs = 0;
         static int last_src = -1; static float last_s[3];
         if (sun_src != last_src || std::fabs(sx - last_s[0]) + std::fabs(sy - last_s[1]) + std::fabs(sz - last_s[2]) > 0.01f) { last_src = sun_src; last_s[0] = sx; last_s[1] = sy; last_s[2] = sz; static int tot = 0; if (logs >= 1 && tot < 10) { logs = 0; tot++; } }
-        if (logs < 1) { logs++; printf("cel: sol %s", sun_src ? "del escenario" : "por defecto"); printf("  (%.3f %.3f %.3f), luz en vista (%.3f %.3f %.3f), modo %d\n", sx, sy, sz, toon_lv[0], toon_lv[1], toon_lv[2], toon_mode()); }
+        if (logs < 1) { logs++; printf("cel: sol %s", sun_src == 2 ? "BT3 (luz B)" : sun_src ? "del escenario" : "por defecto"); printf("  (%.3f %.3f %.3f), luz en vista (%.3f %.3f %.3f), modo %d\n", sx, sy, sz, toon_lv[0], toon_lv[1], toon_lv[2], toon_mode()); }
     }
     pqk(4);
     if (cap_dg && ((cap_on && !cap_map) || (cap_dg_post >= 0 && cap_dg_post < 400 && d3 && (R[0x21] & 1))) && cap_dg_n < 900) {
@@ -7676,6 +7805,15 @@ static void psp_gpu_cmd_(int c, uint32_t arg) {
         }
         else if (tag == 0xE9) {
             rm_fit = false; rm_zoom = false; rm_show = false; pnl_face_age++; if (pnl_on && pnl_face[2] - pnl_face[0] >= 8.0f && pnl_face[3] - pnl_face[1] >= 8.0f) { memcpy(pnl_face_last, pnl_face, sizeof pnl_face); pnl_face_age = 0; } if (pnl_on) { psp_gpu_flush_by(PC_VDEST, __LINE__); memcpy(R, pnl_R, sizeof R); }
+            if (pnl_on) {
+                static int pl = 0;
+                if (++pn_f >= 300) {
+                    double k = 1.0 / pn_f;
+                    if (pl++ < 20) { printf("nativo: panel 3D por panel: luchadores nativos %.1f, por la lista %.1f, grupos de rostro %.1f | mapa: grupos %.1f, prims sin pesos por la lista %.1f (%.1f dentro de la lista del mapa)\n", pn_c[0] * k, pn_c[1] * k, pn_c[5] * k, pn_c[2] * k, pn_c[3] * k, pn_c[4] * k); fflush(stdout); }
+                    for (auto& v : pn_c) v = 0;
+                    pn_f = 0;
+                }
+            }
             if (pnl_on && m3_mode) {
                 static int lg = 0;
                 if (pnl_np_last > 40 && pnl_np * 2 < pnl_np_last && lg++ < 40) printf("gpu: panel 3D casi vacio: %d primitivas (antes %d)\n", pnl_np, pnl_np_last);
@@ -8305,7 +8443,7 @@ std::string psp_gpu_bm_cpu(bool reset) {
 
 // native fighter bodies (EBOOT_TTT 161): the CALL into [ent + 0x16C0] is consumed here instead of by the list walker
 // fighter model read once (pMdl parts at +0x60, submesh blocks: count, then 16-byte entries: vertices, bones, 4 bone ids, VTYPE, vertex offset)
-struct NfSub { uint32_t va, vt; uint16_t n, nb, st; uint8_t bone[4]; int part; };
+struct NfSub { uint32_t va, vt; uint16_t n, nb, st; uint8_t bone[4]; int part, key; };
 struct NfMdl { uint32_t sig = 0; int parts = 0, faces = 0, maxb = 0, strip = 0, maxid = -1; uint32_t nv = 0; std::vector<NfSub> sub; std::unordered_map<uint32_t, int> by_va; };
 static std::unordered_map<uint32_t, NfMdl> nf_mdls;
 static uint64_t nf_ck_n[8];
@@ -8328,6 +8466,7 @@ static int nf_read(uint32_t hdr, int part0, NfMdl& M) {
             b.n = (uint16_t)psp_l16(s); b.nb = (uint16_t)psp_l16(s + 2);
             for (int k = 0; k < 4; k++) b.bone[k] = (uint8_t)psp_l8(s + 4 + k);
             b.vt = psp_l32(s + 8); b.va = (nf_gp(vo) ? vo : t7 + vo) & 0x0FFFFFFFu; b.part = part0 + (int)i;
+            { uint32_t tk = psp_l16(e + 0x10); b.key = tk & 0x8000 ? (int)(tk & 0xFF) : (int)psp_l8(e); }   // BT3: texture key apart from the shared material
             if (b.nb > 4) return -5;
             b.st = (uint16_t)format(b.vt & 0xFFFFFF).stride;
             for (int k = 0; k < b.nb; k++) if (b.bone[k] != 0xFF) M.maxid = std::max(M.maxid, (int)b.bone[k]);
@@ -8609,6 +8748,11 @@ static bool gr_try_grp(TexState& e, float sw, float sh, float tw, float th, bool
     gr_sn.push_back(ns);
     gr_ft.insert(gr_ft.end(), ft, ft + 4);
     if (g->id.empty()) a.big = true;
+    if (pnl_on && cap_face_prim && !cap_zoom && !a.big && a.b[0] <= a.b[2]) {
+        float ik = 1.0f / (float)scale_int();
+        pnl_face[0] = std::min(pnl_face[0], a.b[0] * ik); pnl_face[1] = std::min(pnl_face[1], a.b[1] * ik); pnl_face[2] = std::max(pnl_face[2], a.b[2] * ik); pnl_face[3] = std::max(pnl_face[3], a.b[3] * ik);
+        pn_c[5]++;
+    }
     if (a.b[0] <= a.b[2]) {
         float px = (a.b[2] - a.b[0]) * 0.01f + 1.0f, py = (a.b[3] - a.b[1]) * 0.01f + 1.0f; a.b[0] -= px; a.b[2] += px; a.b[1] -= py; a.b[3] += py;
         double n = (double)ni, cx = 0.5 * (a.b[0] + a.b[2]), cy = 0.5 * (a.b[1] + a.b[3]), wx = a.b[2] - a.b[0], wy = a.b[3] - a.b[1];
@@ -8696,7 +8840,7 @@ int psp_gpu_fig_body(uint32_t pc0, uint32_t stop, uint32_t* gbase, uint32_t* wor
     if (!glr_enabled() || gr_mode() <= 0 || !gv_on() || !defer()) why = 1;
     else if (dual2() || split_pass || split_hud || hud_code || view2d_on) why = 2;
     else if (fb().width < 480 && !(nf_shadow_on() && nf_grp_on())) why = 3;
-    else if (cap_on || cap_zoom || rm_zoom || rm_fit || pnl_on || m3_mode) why = 4;
+    else if (cap_on || cap_zoom || rm_zoom || rm_fit || ((pnl_on || m3_mode) && !np_on()) || (pnl_on && pnl_hide)) why = 4;
     else if (sm_on) why = 5;
     else if (lt_drop || bf_side >= 0 || sz_dbg || cap_dg || lg) why = 6;
     else if ((R[0x1D] & 1) || !(R[0x50] & 1) || (R[0xD3] & 1) || in_2d || (psp_map_water && !gv_water_on())) why = 9;
@@ -8716,7 +8860,8 @@ int psp_gpu_fig_body(uint32_t pc0, uint32_t stop, uint32_t* gbase, uint32_t* wor
         if (why < 0 && !end) why = 10;
         else if (why < 0 && st && st >= pc0 && st <= end + 4) why = 8;
     }
-    if (why >= 0) { nf_rj[why]++; return 0; }
+    if (why >= 0) { nf_rj[why]++; if (pnl_on) pn_c[1]++; return 0; }
+    if (pnl_on) pn_c[0]++;
     nf_in = true; nf_dirty = true; nf_ev = false; nf_sun = 0; nf_atm = 0;
     bool ck = nf_mode() >= 2 && nf_gp(ent), gp = !ck && nf_gp(ent) && nf_grp_on();
     const NfMdl* md = ck || gp ? nf_model(ent) : nullptr;
@@ -8731,12 +8876,13 @@ int psp_gpu_fig_body(uint32_t pc0, uint32_t stop, uint32_t* gbase, uint32_t* wor
         nw++;
         if (c == 0x2B) { tc_gen++; if (i_bone < 96) { m_bone[i_bone / 12][i_bone % 12] = f24(arg); i_bone++; } continue; }
         if (c == 0x2A) { tc_gen++; i_bone = arg & 0x7F; continue; }
-        if (c == 0x04 && pc < g_end) { nf_n[1]++; nf_atm += arg & 0xFFFF; v_addr += (arg & 0xFFFF) * (uint32_t)format(R[0x12] & 0xFFFFFF).stride; continue; }   // covered by the group drawn at the run's first PRIM
+        if (c == 0x04 && pc < g_end) { nf_n[1]++; if (pnl_on) pnl_np++; nf_atm += arg & 0xFFFF; v_addr += (arg & 0xFFFF) * (uint32_t)format(R[0x12] & 0xFFFFFF).stride; continue; }   // covered by the group drawn at the run's first PRIM
         if (c == 0x04 && gp && pc >= g_no) {   // the run of PRIMs up to the next state word, every one a submesh of the model
             nf_run.M = md; nf_run.ent = ent; nf_run.sub.clear(); nf_run.ty.clear(); nf_run.sl.clear();
             int16_t ts[8]; memcpy(ts, sl, sizeof ts);
             uint32_t va = v_addr & 0x0FFFFFFFu, r10 = R[0x10], vt = R[0x12] & 0xFFFFFF, last = pc;
             Fmt f0 = format(vt);
+            int k0 = -1;
             for (uint32_t q = pc; q < end; q += 4) {
                 uint32_t qw = psp_l32(q), qa = qw & 0xFFFFFF; int qc = (int)(qw >> 24);
                 if (qc == 0x2A || qc == 0x2B || qc == 0xFF) continue;
@@ -8753,6 +8899,7 @@ int psp_gpu_fig_body(uint32_t pc0, uint32_t stop, uint32_t* gbase, uint32_t* wor
                 const NfSub& b = md->sub[(size_t)f->second];
                 int ty = (int)((qa >> 16) & 7);
                 if ((b.vt & 0xFFFFFF) != vt || b.n != (qa & 0xFFFF) || ty < 3 || ty > 5) break;
+                if (k0 < 0) k0 = b.key; else if (b.key != k0) break;   // another texture of a merged material: its own run
                 nf_run.sub.push_back(f->second); nf_run.ty.push_back((uint8_t)ty); last = q;
                 sl_set(ts, b); nf_run.sl.insert(nf_run.sl.end(), ts, ts + 8);
                 va += (qa & 0xFFFF) * b.st;
@@ -8776,7 +8923,7 @@ int psp_gpu_fig_body(uint32_t pc0, uint32_t stop, uint32_t* gbase, uint32_t* wor
         else if (c != 0x01 && c != 0x12 && c != 0xFF) nf_dirty = true;
         psp_gpu_cmd(c, arg);
     }
-    if (nf_atm && fb().width >= 480) atm_note((int)nf_atm);
+    if (nf_atm && fb().width >= 480 && !pnl_on) atm_note((int)nf_atm);
     nf_in = false;
     *words = nw + 1;
     return 1;

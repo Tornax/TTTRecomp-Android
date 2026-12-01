@@ -585,12 +585,14 @@ static uint32_t lip_voice[64];   // shout id a voice started (lip sync)
 static void sas_src(SasVoice& v, Ctx& c) {
     uint32_t ch = 0, st[4] = {0, 0, 0, 0};
     sfx_origin(c.r[29], &ch, st);
-    if (st[1] != 0x0893D6F4u && st[1] != 0x0893D684u) return;
-    uint32_t q = psp_l32(0x08A7DBC8u), e = c.r[20];
+    if (st[0] != 0x0893D6F4u && st[0] != 0x0893D684u) return;
+    uint32_t q = psp_l32(0x08A7DBC8u), e = psp_l32(c.r[29] + 16 + 48 + 16 + 144 + 64 + 48 + 0x10 + 8);   // the queue entry (EBOOT_TTT 144.2), as the lip sync reads it
     if (!q || q >= 0x10000000u || e < q || e >= q + 0x400u || (e & 3)) return;
     FReg y; y.u = psp_l32(e + 4);
     if (!(y.f == y.f) || std::fabs(y.f) > 1e6f) return;
     v.src_ok = 1; v.src_y = y.f; v.src_owner = (int8_t)(psp_l32(e + 0x1C) & 0xFF);
+    static int logs = 0;
+    if (uw_mask.load() && logs++ < 12) printf("agua: sonido %d de la cola, dueno %d, altura %.1f\n", (int)psp_l32(e + 0x18), v.src_owner, y.f);
 }
 static int uw_on() {
     static int v = 1, n = 0;

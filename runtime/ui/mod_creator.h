@@ -4,7 +4,7 @@
 #include <shlobj.h>
 
 enum { IDC_NAME = 3000, IDC_VERSION, IDC_AUTHOR, IDC_LINK, IDC_DESC, IDC_IMAGE, IDC_PICK_IMG, IDC_REMOVE_IMG, IDC_LIST, IDC_ADD, IDC_REMOVE,
-       IDC_CREATE, IDC_CLOSE, IDC_NOTICE, IDC_TITLE, IDC_SUB, IDC_HINT, IDC_LABEL = 3100, IDC_TAB0 = 3120, IDC_TAB1, IDC_TAB2, IDC_TAB3, IDC_SAVE = 3130 };
+       IDC_CREATE, IDC_CLOSE, IDC_NOTICE, IDC_TITLE, IDC_SUB, IDC_HINT, IDC_LABEL = 3100, IDC_TAB0 = 3120, IDC_TAB1, IDC_TAB2, IDC_TAB3, IDC_TAB4, IDC_SAVE = 3130 };
 struct CmContenido { std::string base, rel, top; bool dir; };
 static HWND cm = nullptr, cm_list = nullptr, cm_image = nullptr, cm_notice = nullptr, cm_label[MOD_NTAGS];
 static HBITMAP cm_bmp = nullptr;
@@ -12,10 +12,10 @@ static std::vector<CmContenido> cm_content;
 static std::string cm_img;
 static std::vector<std::pair<std::string, std::string>> cm_extra;   // mod.txt keys the creator does not edit (voces, codigo, parches...)
 static const int CM_IMG_W = 464, CM_IMG_H = 261;
-static const int CM_DY = 40, CM_W[3] = {1280, 1280, 1280}, CM_H[3] = {720, 720, 720}, CM_RAIL = 168;
+static const int CM_DY = 40, CM_W[4] = {1280, 1280, 1280, 1280}, CM_H[4] = {720, 720, 720, 720}, CM_RAIL = 168;
 static const int CM_FIELDS[5][4] = {{180, 30, 408, 24}, {180, 66, 120, 24}, {180, 102, 408, 24}, {180, 138, 408, 24}, {180, 174, 408, 110}};   // x relative to the page (the rail is added); rows end at y 60, 96, 132, 168, 292
 static int cm_tab = 0, cm_mk = -1, cm_dx = 0, cm_dy = 0;
-static std::vector<HWND> cm_page[3];
+static std::vector<HWND> cm_page[4];
 
 static HWND cm_ctl(const wchar_t* cls, const wchar_t* txt, DWORD st, int x, int y, int w, int h, int id, HFONT f = nullptr) {
     HWND c = CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | st, E(x + cm_dx), E(y + cm_dy), E(w), E(h), cm, (HMENU)(INT_PTR)id, GetModuleHandle(nullptr), nullptr);
@@ -186,6 +186,7 @@ static std::string cm_escape(std::string s) {
 static void cm_select_tab(int k);
 #include "ui/roster_editor.h"
 #include "ui/stage_editor.h"
+#include "ui/support_editor.h"
 
 // Mods window: an installed mod folder packed back into a .mkpak (same writer as the mod creator)
 // mod folder -> .mkpak (sorted entries, hidden and system files skipped); also used by the library to publish
@@ -246,12 +247,13 @@ static bool mw_repack(const std::string& src, const std::string& dest, const std
 static void cm_close();
 static void cm_create(bool restart = true, bool install = false) {
     std::string nombre = cm_text(IDC_NAME);
-    bool roster = re_has_content(), maps = se_has_content();
+    bool roster = re_has_content(), maps = se_has_content(), sups = sp_has_content();
     if (nombre.empty()) { cm_notify(L"Type the mod name"); if (cm_tab) cm_select_tab(0); SetFocus(GetDlgItem(cm, IDC_NAME)); return; }
-    if (cm_content.empty() && !roster && !maps) { cm_notify(L"Add at least one Packfile, Shared or Roster folder or file, edit the roster or add a map"); return; }
+    if (cm_content.empty() && !roster && !maps && !sups) { cm_notify(L"Add at least one Packfile, Shared or Roster folder or file, edit the roster, add a map or a support"); return; }
     std::wstring err;
     if (roster && !re_validate(err)) { cm_notify(err); cm_select_tab(1); re_rebuild(); return; }
     if (maps && !se_validate(err)) { cm_notify(err); cm_select_tab(2); se_rebuild(); return; }
+    if (sups && !sp_validate(err)) { cm_notify(err); cm_select_tab(3); return; }
     bool save = !re_mod_src.empty() || install;   // editing an installed mod, or a new one installed directly: written in its folder
     std::string id = !re_mod_src.empty() ? re_mod_src : mod_clean_id(nombre), dest;
     if (install && id.empty()) { cm_notify(L"Type a valid mod name"); return; }
@@ -350,6 +352,7 @@ static void cm_create(bool restart = true, bool install = false) {
     if (ok && roster) { ok = re_export(add, files, err); if (!ok && err.empty()) err = L"Failed to write the mkpak"; }
     lap(0);
     if (ok && maps) { ok = se_export(add, files, err); if (!ok && err.empty()) err = L"Failed to write the mkpak"; }
+    if (ok && sups) { ok = sp_export(add, files, err); if (!ok && err.empty()) err = L"Failed to write the mkpak"; }
     lap(1);
     std::error_code ec;
     for (auto& c : cm_content) {
@@ -416,10 +419,10 @@ static void cm_load_mod(int k) {
     SetWindowTextW(GetDlgItem(cm, IDC_CREATE), k > 0 ? L"Save and restart" : L"Create .mkpak...");
     SetWindowTextW(GetDlgItem(cm, IDC_SAVE), k > 0 ? L"Save" : L"Install");
     cm_extra.clear();
-    if (k <= 0) { re_reset_all(); se_reset(); re_rebuild(); se_rebuild(); cm_notify(L"New mod: the original roster and maps"); return; }
+    if (k <= 0) { re_reset_all(); se_reset(); sp_reset(); re_rebuild(); se_rebuild(); sp_rebuild(); cm_notify(L"New mod: the original roster and maps"); return; }
     wchar_t t[512] = L""; SendMessageW(GetDlgItem(cm, IDR_MOD), CB_GETLBTEXT, k, (LPARAM)t);
     std::string mod = mw_u8(t);
-    std::vector<std::string> skip = re_load_mod(root, mod), mskip = se_load_mod(root, mod);
+    std::vector<std::string> skip = re_load_mod(root, mod), mskip = se_load_mod(root, mod), pskip = sp_load_mod(root, mod);
     ModInfo m; m.id = mod; mod_read_txt(root, m);
     for (auto& e : m.data_)
         if (e.first != "id" && e.first != "nombre" && e.first != "version" && e.first != "autor" && e.first != "etiquetas" && e.first != "descripcion" && e.first != "enlace") cm_extra.push_back(e);
@@ -462,6 +465,13 @@ static void cm_load_mod(int k) {
             }
             continue;
         }
+        if (n == "Extra_Characters" && p.is_directory(ec)) {   // its supports travel through the Supports tab
+            for (auto& q : std::filesystem::directory_iterator(p.path(), ec)) {
+                std::string r = "Extra_Characters/" + q.path().filename().u8string();
+                if (std::find(pskip.begin(), pskip.end(), r) == pskip.end()) cm_push(q.path().u8string(), r, "Packfile", q.is_directory(ec));
+            }
+            continue;
+        }
         if (n != "Characters" || !p.is_directory(ec)) { cm_push(p.path().u8string(), n, "Packfile", p.is_directory(ec)); continue; }
         for (auto& q : std::filesystem::directory_iterator(p.path(), ec)) {
             std::string r = "Characters/" + q.path().filename().u8string();
@@ -497,6 +507,7 @@ static void cm_load_mod(int k) {
     cm_fill();
     re_rebuild();
     se_rebuild();
+    sp_rebuild();
     cm_notify(L"");
 }
 
@@ -504,8 +515,8 @@ static void cm_place(int id, int x, int y, int w, int h) { MoveWindow(GetDlgItem
 
 static void cm_select_tab(int k) {
     cm_tab = k;
-    for (int t = 0; t < 3; t++) for (HWND c : cm_page[t]) ShowWindow(c, t == k ? SW_SHOW : SW_HIDE);
-    for (int t = 0; t < 4; t++) InvalidateRect(GetDlgItem(cm, IDC_TAB0 + t), nullptr, TRUE);
+    for (int t = 0; t < 4; t++) for (HWND c : cm_page[t]) ShowWindow(c, t == k ? SW_SHOW : SW_HIDE);
+    for (int t = 0; t < 5; t++) InvalidateRect(GetDlgItem(cm, IDC_TAB0 + t), nullptr, TRUE);
     int W = CM_W[k], H = CM_H[k];
     RECT r = {0, 0, E(W), E(H)};
     AdjustWindowRectEx(&r, (DWORD)GetWindowLongW(cm, GWL_STYLE), FALSE, (DWORD)GetWindowLongW(cm, GWL_EXSTYLE));
@@ -518,12 +529,13 @@ static void cm_select_tab(int k) {
     }
     SetWindowPos(cm, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     bool chars = k == 1 && re_view == 0;   // Characters: the list fills the left column, messages go under the cards
-    cm_place(IDC_NOTICE, chars ? 412 : CM_RAIL + 16, H - 40, chars ? 852 : k >= 1 ? 684 : W - CM_RAIL - 32, 28);
+    cm_place(IDC_NOTICE, chars ? 412 : k == 3 ? SP_X : CM_RAIL + 16, H - 40, chars ? 852 : k == 3 ? 1264 - SP_X : k >= 1 ? 684 : W - CM_RAIL - 32, 28);
     cm_place(IDC_SAVE, 12, H - 130, 144, 32);
     cm_place(IDC_CREATE, 12, H - 92, 144, 32);
     cm_place(IDC_CLOSE, 12, H - 54, 144, 32);
     if (k == 1) { re_rebuild(); SetFocus(re_view ? re_main.h : rv_list); }
     if (k == 2) { se_rebuild(); SetFocus(se_grid); }
+    if (k == 3) { if (!sp_scanned) sp_scan(); sp_rebuild(); SetFocus(sp_list); }
     InvalidateRect(cm, nullptr, TRUE);
 }
 
@@ -533,7 +545,8 @@ static void cm_close() {
     SetForegroundWindow(ventana);
     for (int i = 0; i < MOD_NTAGS; i++) theme_primary.erase(cm_label[i]);
     se_close();
-    for (int t = 0; t < 3; t++) { for (HWND c : cm_page[t]) { theme_primary.erase(c); theme_exists.erase(c); theme_switch.erase(c); theme_modded.erase(c); } cm_page[t].clear(); theme_primary.erase(GetDlgItem(cm, IDC_TAB0 + t)); }
+    sp_close();
+    for (int t = 0; t < 4; t++) { for (HWND c : cm_page[t]) { theme_primary.erase(c); theme_exists.erase(c); theme_switch.erase(c); theme_modded.erase(c); } cm_page[t].clear(); theme_primary.erase(GetDlgItem(cm, IDC_TAB0 + t)); }
     theme_primary.erase(GetDlgItem(cm, IDC_SAVE));
     re_ready = false;
     DestroyWindow(cm);
@@ -554,6 +567,7 @@ static void cm_command(int id) {
         case IDC_TAB0: cm_select_tab(0); break;
         case IDC_TAB1: case IDC_TAB3: re_view_set(id == IDC_TAB3); cm_select_tab(1); break;
         case IDC_TAB2: cm_select_tab(2); break;
+        case IDC_TAB4: cm_select_tab(3); break;
         case IDC_ADD: cm_pick_folder(); break;
         case IDC_REMOVE: { int k = (int)SendMessageW(cm_list, LB_GETCURSEL, 0, 0); if (k >= 0 && k < (int)cm_content.size()) { cm_content.erase(cm_content.begin() + k); cm_fill(); } break; }
         case IDC_PICK_IMG: cm_pick_image(); break;
@@ -628,6 +642,7 @@ static LRESULT CALLBACK cm_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_COMMAND) {
         int id = LOWORD(w);
         if (id >= IDS_NEW && id < IDS_LAST) { se_command(id, HIWORD(w)); return 0; }
+        if (id >= IDU_NEW && id < IDU_LAST) { sp_command(id, HIWORD(w)); return 0; }
         if (id >= IDR_NEW && id < IDR_LAST) {
             if (id == IDR_MOD && HIWORD(w) == CBN_SELCHANGE) cm_load_mod((int)SendMessageW((HWND)l, CB_GETCURSEL, 0, 0));
             else re_command(id, HIWORD(w));
@@ -661,6 +676,8 @@ static LRESULT CALLBACK cm_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         } else if (cm_tab == 2) {
             theme_frame_e(dc, 183, 63, 614, 594);
             cm_paint_maps(dc);
+        } else if (cm_tab == 3) {
+            sp_paint(dc);
         } else if (re_view == 0) {
             HPEN p = CreatePen(PS_SOLID, 1, THEME_BORDER); HGDIOBJ op = SelectObject(dc, p);
             MoveToEx(dc, E(412), E(124), nullptr); LineTo(dc, E(1264), E(124));
@@ -680,6 +697,7 @@ static LRESULT CALLBACK cm_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         UINT n = DragQueryFileW(hd, 0xFFFFFFFF, nullptr, 0);
         if (cm_tab == 1) re_drop_files(hd);
         else if (cm_tab == 2) se_drop_files(hd);
+        else if (cm_tab == 3) sp_drop_files(hd);
         else for (UINT i = 0; i < n; i++) { wchar_t fpath[4096]; if (DragQueryFileW(hd, i, fpath, 4096)) cm_add(mw_u8(fpath)); }
         DragFinish(hd);
         return 0;
@@ -711,6 +729,7 @@ static void cm_open() {
         cm_ctl(L"BUTTON", L"Characters", BS_OWNERDRAW | WS_TABSTOP, 8, 192, 152, 36, IDC_TAB1);
         cm_ctl(L"BUTTON", L"Select screen", BS_OWNERDRAW | WS_TABSTOP, 8, 152, 152, 36, IDC_TAB3);
         cm_ctl(L"BUTTON", L"Maps", BS_OWNERDRAW | WS_TABSTOP, 8, 232, 152, 36, IDC_TAB2);
+        cm_ctl(L"BUTTON", L"Supports", BS_OWNERDRAW | WS_TABSTOP, 8, 272, 152, 36, IDC_TAB4);
         cm_mk = 0;
         cm_dx = CM_RAIL;
         cm_ctl(L"STATIC", L"Name", 0, 16, 33, 140, 18, -1);
@@ -818,6 +837,8 @@ static void cm_open() {
         se_controls();
         cm_dx = 0;
         MoveWindow(se_grid, E(184), E(64), E(612), E(592), TRUE);
+        cm_mk = 3;
+        sp_controls(CH);
         cm_mk = -1;
 
         cm_ctl(L"STATIC", L"Mod to edit", 0, 16, 50, 140, 18, IDR_MOD_L);

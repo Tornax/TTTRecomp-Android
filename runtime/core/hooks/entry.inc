@@ -123,3 +123,4 @@ const char* psp_import_name(int id) {
 }
 
 int psp_imports_n() { return IMPORTS_N; }
+int psp_bank_index() { int b = psp_bank_current(); return b >= 0 ? BANKS[b].indice : -1; }   // pak number - 1 of the current overlay (12 = title 13_D)

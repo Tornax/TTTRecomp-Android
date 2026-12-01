@@ -140,6 +140,11 @@ struct Config {
 };
 static Config cfg;
 static bool icons_title();
+static uint64_t icons_title_age();
+int psp_bank_index();
+// title overlay (13_D: "press start" and Continue / New game): the game takes Start there, Accept also presses it
+static bool tt_armed = false;
+static bool title_start_ok() { tt_armed = psp_bank_index() == 12 || icons_title(); return tt_armed; }
 
 static bool pad_editable(int a) { return ACT[a].k_pad != K_NONE && ACT[a].from_pad < 0; }
 static bool kb_editable(int a) { return ACT[a].k_kb != K_NONE && ACT[a].from_kb < 0; }
@@ -808,9 +813,11 @@ static void engine(int ctx, bool focused, bool mouse_ok, uint32_t* b, float* sx,
         if (right >= 0.5f) r |= PB_RIGHT;
     }
     // title screen and its demo battle only take Start: Accept also presses it there
-    if (icons_title())
-        for (int d = 0; d < 2; d++)
-            if (binds_strength(binds_of(A_M_ACCEPT, d == 0), d == 0, focused, mouse_ok, nullptr) >= 0.5f) r |= PB_START;
+    if (eng == eng_st) {
+        bool acc = false;
+        for (int d = 0; d < 2; d++) if (binds_strength(binds_of(A_M_ACCEPT, d == 0), d == 0, focused, mouse_ok, nullptr) >= 0.5f) acc = true;
+        if (title_start_ok() && acc) r |= PB_START;
+    }
     if (clash) {
         r &= ~CLASH_ALL;
         int st = eng->clash_k ? (int)((now - eng->clash_t0) / STEP_MS) : 0;
@@ -1207,6 +1214,12 @@ static void input_read(uint32_t* b, uint8_t* sx, uint8_t* sy, bool focused) {
         padv = padv_main;
     }
     icons_update(ctx);
+    {
+        static bool lb_prev = false;
+        bool lb = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+        if (lb && !lb_prev && ctx == CTX_MENU) { static int lg = 0; if (lg++ < 10) printf("input: clic en menus: titulo %d (pagina vista hace %llu ms), foco %d, dentro %d, retenido %d, raton %d, jugadores %d, start %d, aceptar %d\n", (int)tt_armed, (unsigned long long)icons_title_age(), (int)focused, (int)cursor_in(ventana), (int)mouse_hold, (int)mouse, n, (int)((*b & PB_START) != 0), (int)((*b & PB_CRO) != 0)); }
+        lb_prev = lb;
+    }
     LeaveCriticalSection(&input_cs);
     int ix = 128 + (int)(x * 127.0f), iy = 128 + (int)(y * 127.0f);
     *sx = (uint8_t)(ix < 0 ? 0 : ix > 255 ? 255 : ix);

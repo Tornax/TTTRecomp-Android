@@ -198,8 +198,12 @@ static std::atomic<uint64_t> icon_title_ms{0};
 static std::atomic<uint64_t> icon_dyn_ms{0};
 void icons_bound(int page) {
     if (page >= 0 && page < (int)icon_pages.size() && icon_pages[page].dyn) icon_dyn_ms.store(GetTickCount64(), std::memory_order_relaxed);
-    if (page < (int)icon_pages.size() && icon_pages[page].pat.find("press_start") != std::string::npos) icon_title_ms.store(GetTickCount64(), std::memory_order_relaxed);
+    if (page < (int)icon_pages.size() && icon_pages[page].pat.find("press_start") != std::string::npos) {
+        icon_title_ms.store(GetTickCount64(), std::memory_order_relaxed);
+        static long n = 0; if (n++ < 3) printf("icons: pagina del titulo usada (%s)\n", icon_pages[page].pat.c_str());
+    }
 }
+static uint64_t icons_title_age() { uint64_t t = icon_title_ms.load(std::memory_order_relaxed); return t ? GetTickCount64() - t : 0; }
 static bool icons_title() { return GetTickCount64() - icon_title_ms.load(std::memory_order_relaxed) < 300; }
 
 static std::atomic<uint32_t> glyph_tab{0};

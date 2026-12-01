@@ -1,4 +1,4 @@
-# Builds dist/TTTRecomp-Setup-v<version>.exe: the setup with the port files (tracked by git) embedded at the end
+# Builds dist/TTTRecomp-Setup-v<version>-windows-x64.exe (and the same name .zip): the setup with the port files (tracked by git) embedded at the end
 import argparse, io, os, re, shutil, struct, subprocess, sys, zipfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -68,14 +68,19 @@ def main():
         for f in files:
             z.write(os.path.join(REPO, f), f)
     data = buf.getvalue()
-    out = os.path.join(dist, 'TTTRecomp-Setup-v%s.exe' % ver)
+    name = 'TTTRecomp-Setup-v%s-windows-x64' % ver
+    out = os.path.join(dist, name + '.exe')
     with open(out, 'wb') as o:
         o.write(open(exe, 'rb').read())
         o.write(data)
         o.write(struct.pack('<Q', len(data)) + b'TTTPORT1')
     os.remove(exe)
+    zout = os.path.join(dist, name + '.zip')
+    with zipfile.ZipFile(zout, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        z.write(out, name + '.exe')
     print('%d archivos del port dentro del asistente' % len(files))
-    print('listo: %s (%.1f MB)' % (out, os.path.getsize(out) / 1048576))
+    for f in (out, zout):
+        print('listo: %s (%.1f MB)' % (f, os.path.getsize(f) / 1048576))
 
 if __name__ == '__main__':
     main()

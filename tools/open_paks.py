@@ -1552,6 +1552,50 @@ def registrar_tamanos(assets):
     print('tamanos de texturas: %d registrados, %d nuevos' % (len(hechos), nuevos))
 
 
+# --abrir: every top-level pak is independent (its own folder), so they open in parallel processes
+_PK = {}
+def _pk_init(raiz, reglas, porcuenta, plantillas, conservar):
+    _PK.update(raiz=raiz, reglas=reglas, porcuenta=porcuenta, plantillas=plantillas, conservar=conservar)
+
+
+def _pk_uno(rel):
+    raiz, reglas, porcuenta, plantillas = _PK['raiz'], _PK['reglas'], _PK['porcuenta'], _PK['plantillas']
+    hechos, distintos, desorden, sin = collections.Counter(), [], [], collections.Counter()
+    ctx = {'reglas': reglas, 'porcuenta': porcuenta, 'plantillas': plantillas, 'sin': sin}
+    ruta = os.path.join(raiz, rel)
+    with open(ruta, 'rb') as f:
+        d = f.read()
+    r = analizar(d)
+    if not r:
+        return hechos, distintos, desorden, sin
+    nombre_plantilla = plantilla_de(rel, r['n'], reglas, porcuenta)
+    if nombre_plantilla == '!':
+        return hechos, distintos, desorden, sin
+    if not nombre_plantilla:
+        sin[(os.path.dirname(rel), r['n'])] += 1
+        return hechos, distintos, desorden, sin
+    plant = plantillas.get(nombre_plantilla, {}) if nombre_plantilla != '-' else {}
+    carpeta = abrir(ruta, d, r, plant)
+    if not carpeta:
+        desorden.append('%s (plantilla %s)' % (rel, nombre_plantilla))
+        return hechos, distintos, desorden, sin
+    if mismo_contenido(empaquetar(carpeta), d):
+        if not _PK['conservar']:
+            os.remove(ruta)
+    else:
+        distintos.append(rel)
+    hechos[nombre_plantilla] += 1
+    a2, p2 = abrir_anidados(carpeta, rel, ctx)
+    hechos.update(a2)
+    distintos += p2
+    return hechos, distintos, desorden, sin
+
+
+def _pk_hilos():
+    e = os.environ.get('TTT_ASSET_JOBS')
+    return min(61, max(1, int(e)) if e and e.isdigit() else max(1, os.cpu_count() or 1))   # Windows process pools take at most 61
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--assets', default=os.path.join(BASE, 'assets'))
@@ -1683,33 +1727,20 @@ def main():
         if not mismo_txt1(d, empaquetar_txt1(ruta)):
             distintos.append(rel + ' (txt1 no coincide al rearmar)')
         hechos['txt1'] += 1
-    for rel in con_pak:
-        ruta = os.path.join(raiz, rel)
-        with open(ruta, 'rb') as f:
-            d = f.read()
-        r = analizar(d)
-        if not r:
-            continue
-        nombre_plantilla = plantilla_de(rel, r['n'], reglas, porcuenta)
-        if nombre_plantilla == '!':
-            continue
-        if not nombre_plantilla:
-            sin[(os.path.dirname(rel), r['n'])] += 1
-            continue
-        plant = plantillas.get(nombre_plantilla, {}) if nombre_plantilla != '-' else {}
-        carpeta = abrir(ruta, d, r, plant)
-        if not carpeta:
-            desorden.append('%s (plantilla %s)' % (rel, nombre_plantilla))
-            continue
-        if mismo_contenido(empaquetar(carpeta), d):
-            if not a.conservar:
-                os.remove(ruta)
-        else:
-            distintos.append(rel)
-        hechos[nombre_plantilla] += 1
-        a2, p2 = abrir_anidados(carpeta, rel, ctx)
-        hechos.update(a2)
-        distintos += p2
+    orden = sorted(con_pak, key=lambda x: -os.path.getsize(os.path.join(raiz, x)))   # biggest first: the workers end together
+    nh = min(_pk_hilos(), max(1, len(orden)))
+    t0 = time.time()
+    if nh > 1:
+        import concurrent.futures
+        with concurrent.futures.ProcessPoolExecutor(nh, initializer=_pk_init, initargs=(raiz, reglas, porcuenta, plantillas, a.conservar)) as ex:
+            res = list(ex.map(_pk_uno, orden, chunksize=1))
+    else:
+        _pk_init(raiz, reglas, porcuenta, plantillas, a.conservar)
+        res = [_pk_uno(x) for x in orden]
+    por_rel = dict(zip(orden, res))
+    for h, di, de, si in (por_rel[x] for x in con_pak):   # results in the manifest order, as before
+        hechos.update(h); distintos += di; desorden += de; sin.update(si)
+    print('paks abiertos en %d procesos en %.1f s' % (nh, time.time() - t0))
     # paks ya abiertos en sesiones anteriores: solo se abre lo anidado que quede cerrado
     for rel in abiertos:
         a2, p2 = abrir_anidados(os.path.join(raiz, os.path.splitext(rel)[0]), rel, ctx)

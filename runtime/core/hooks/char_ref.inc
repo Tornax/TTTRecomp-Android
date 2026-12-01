@@ -26,6 +26,7 @@ enum { CP_LOAD, CP_ANIM, CP_LIST, CP_DET, CP_PROF, CP_VOICE, CP_COMM, CP_MODEL, 
 enum { CS_ROW, CS_BAR, CS_POINT, CS_GUIDE, CS_AUP, CS_ADOWN, CS_A_EYE, CS_A_MOUTH, CS_B_EYE, CS_B_MOUTH, CS_NAME, CS_FORM, CS_MSG, CS_GUIDE_BAR,
        CS_PLATE1, CS_PLATE5 = CS_PLATE1 + 4, CS_NUM, CS_PBOX, CS_VBOX, CS_ALEFT, CS_ARIGHT, CS_NAME1, CS_FORM1, CS_VOICE, CS_PROFILE, CS_ART, CS_FRAME, CS_VICON, CS_LABEL, CS_VALUE, CS_N };
 
+static uint32_t cr_allocs[4] = {0, 0, 0, 0}, cr_alloc_n = 0;   // main menu lists allocated with room for the 8th holder
 static uint32_t cr_mem = 0, cr_list = 0, cr_list_alloc = 0, cr_w = 0, cr_loader = 0, cr_loader2 = 0, cr_fb = 0, cr_rmem = 0, cr_rhnd = 0;
 static int cr_rfor = -1, cr_rbuf = 0;
 static uint32_t cr_hnd[4], cr_hld[CK_N], cr_hdr = 0, cr_nav = 0;
@@ -206,7 +207,7 @@ static uint32_t cr_u16(const std::string& s, int buf) {
 // name of the root node of a holder's state (empty when the AGS does not have it)
 static std::string cr_state_name(uint32_t h, int st) {
     uint32_t inst = h ? au_record(h, st) : 0, sc = inst ? psp_l32(inst + 0x30) : 0, node = sc ? psp_l32(sc) : 0, nm = node ? psp_l32(node + 8) : 0;
-    if (nm < 0x08800000u || nm >= 0x0A000000u) return "";
+    if (nm < 0x08800000u || nm >= 0x10000000u) return "";   // the heap spill puts menus above 0x0A000000
     std::string r;
     for (int i = 0; i < 48; i++) { uint8_t ch = psp_l8(nm + i); if (!ch) break; if (ch < 32 || ch > 126) return ""; r += (char)ch; }
     return r;
@@ -230,16 +231,20 @@ static const int CR_ORD[8] = {0, 1, 2, 3, 4, 5, 7, 6};
 static int cr_ordpos(int v) { for (int i = 0; i < 8; i++) if (CR_ORD[i] == v) return i; return 0; }
 static bool cr_menu_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
     if (dir == 0x089BFDF4u) {   // main menu list object (0x08A83220): one more word for the 8th holder
+        if (c.r[4] == 0xA4u && c.r[31] != 0x08A83224u && cr_on()) { static int lg = 0; if (lg++ < 10) printf("cr: reserva de 0xA4 bytes desde ra 0x%08X (no es la lista del menu principal)\n", c.r[31]); }
         if (c.r[31] != 0x08A83224u || c.r[4] != 0xA4u || !cr_on()) return false;
         c.r[4] = 0xA8u;
         orig(c);
+        cr_allocs[cr_alloc_n++ & 3] = c.r[2];
         cr_list_alloc = c.r[2];
         return true;
     }
     if (dir == 0x08A83554u) {   // list load: 7 holders, then the 8th one
         uint32_t L = c.r[4];
         Ctx c0 = c;
-        bool big = L && L == cr_list_alloc;
+        bool big = false;
+        for (uint32_t a : cr_allocs) if (L && a == L) big = true;
+        if (!big) { static int lg = 0; if (lg++ < 10) printf("cr: menu principal cargado sin el espacio del elemento 8 (lista 0x%08X, ultimas reservas 0x%08X 0x%08X 0x%08X 0x%08X, activo %d)\n", L, cr_allocs[0], cr_allocs[1], cr_allocs[2], cr_allocs[3], (int)cr_on()); }
         if (big) psp_s32(L + 0xA4, 0);
         cr_wheel = false;
         orig(c);
@@ -268,6 +273,7 @@ static bool cr_menu_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
     }
     if (dir == 0x08A836F0u) {   // list unload
         uint32_t L = c.r[4];
+        for (uint32_t& a : cr_allocs) if (L && a == L) a = 0;
         if (L && L == cr_list) {
             uint32_t h = psp_l32(L + 0xA4);
             if (h) mpm_call(c, 0x089D248Cu, h, 3);

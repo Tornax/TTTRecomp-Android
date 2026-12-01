@@ -1688,6 +1688,7 @@ static const BhTex* sm_piece_rot(const char* name, bool cw) {
         return true;
     });
 }
+static const int SM_LOCKED = 0x49;   // TTT's own mark for a locked character (blue "?") in the small renders AGS 017
 static const BhTex* sm_small(int menu) {
     return sm_get("s:" + std::to_string(menu), [menu](std::vector<uint32_t>& px, int* w, int* h) { return psp_sel_small(menu, px, w, h); });
 }
@@ -1982,11 +1983,11 @@ static void sm_side_draw(const Ctx& c, int k) {
                 sm_qc(t, 0, (float)t->ow, 0, (float)t->oh, X0, X1, Y0, Y1, ca, cx0, cx1, cy0, cy1);
             };
             if (mi == -1) q(sm_piece("cell_x"), x + 2, y + 2, -1, -1, s);
-            else q(sm_small(mi), x + 2, y + 2, 46, 30, s);
+            else q(sm_small(mi == -3 ? SM_LOCKED : mi), x + 2, y + 2, 46, 30, s);
             q(sm_piece("cell_frame"), x, y, -1, -1, s);
             if (cursor) q(sm_piece("cursor"), x - 2, y - 2, -1, -1, s2);
         };
-        auto row_mi = [&](bool fr, int r0, int i) { return fr ? (i < cl.n ? cl.ids[i] : -1) : (r0 + i < n ? sm_cell(r0 + i).ids[0] : -2); };
+        auto row_mi = [&](bool fr, int r0, int i) { return fr ? (i < cl.n ? cl.ids[i] : -1) : (r0 + i < n ? (sm_open(r0 + i) ? sm_cell(r0 + i).ids[0] : -3) : -2); };   // -3 locked
         int r0 = forms ? 0 : d.pos / 7 * 7;
         if (plain && !forms) r0 = d.pos / 7 * 7;
         if (sliding) for (int i = 0; i < 7; i++) { int mi = row_mi(false, a.rold, i); if (mi != -2) chip(mi, i, sy + 3 + dy - a.rdir * 40, 1, 1, false); }
@@ -2582,7 +2583,8 @@ static void mc_draw(const Ctx& c, float xa = -1) {   // xa >= 0: the battle star
         bool open = forms || sm_open(i);
         if (m >= 0 && open) sm_at(mc_mid(m), x + 2, y + 1.5f, 28, 19.5f, C);
         else if (open) mz_txt("?", 2, x + 2, y + 2, 28, 18, 1, C, 20);
-        sm_at(mz_piece("cell"), x, y, CW, CH, open ? C : sm_a(a * ga * edge * 0.4f));
+        else sm_at(mz_piece("cell_locked"), x + 2, y + 1.5f, 28, 19.5f, C);
+        sm_at(mz_piece("cell"), x, y, CW, CH, C);
     }
     if (n > MC_C * MC_R) {
         sm_at(mz_piece("scroll_track"), 224, GY + 1, 3, PY * MC_R - 4, W);
