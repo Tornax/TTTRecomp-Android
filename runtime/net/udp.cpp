@@ -11,6 +11,8 @@ typedef int socklen_t;
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -105,6 +107,22 @@ static void udp_interfaces() {
             for (uint32_t x : v) if (x == b) dup = true;
             if (!dup) v.push_back(b);
         }
+    }
+#else
+    // POSIX (Linux, Android): each IPv4 interface that is up and has a broadcast address (Wi-Fi, Ethernet, hotspot)
+    ifaddrs* ifs = nullptr;
+    if (getifaddrs(&ifs) == 0) {
+        for (ifaddrs* i = ifs; i; i = i->ifa_next) {
+            if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !i->ifa_netmask) continue;
+            if (!(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK) || !(i->ifa_flags & IFF_BROADCAST)) continue;
+            uint32_t ip = ntohl(((sockaddr_in*)i->ifa_addr)->sin_addr.s_addr), mask = ntohl(((sockaddr_in*)i->ifa_netmask)->sin_addr.s_addr);
+            if (!ip || !mask) continue;
+            uint32_t b = ip | ~mask;
+            bool dup = false;
+            for (uint32_t x : v) if (x == b) dup = true;
+            if (!dup) v.push_back(b);
+        }
+        freeifaddrs(ifs);
     }
 #endif
     if (v.empty()) v.push_back(INADDR_BROADCAST);

@@ -2,6 +2,7 @@ package local.tttrecomp.port;
 
 import android.content.Intent;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.Settings;
@@ -56,6 +57,30 @@ public class TTTActivity extends SDLActivity {
     protected void onResume() {
         super.onResume();
         hideSystemBars();
+        lanLock(true);
+    }
+
+    @Override
+    protected void onPause() {
+        lanLock(false);
+        super.onPause();
+    }
+
+    // LAN play finds the other players by UDP broadcast: many Wi-Fi drivers drop broadcast and multicast packets to save
+    // power unless an app holds this lock. Held only while the game is in the foreground.
+    private WifiManager.MulticastLock lan;
+
+    private void lanLock(boolean on) {
+        try {
+            if (lan == null) {
+                WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+                if (wm == null) return;
+                lan = wm.createMulticastLock("TTTRecomp LAN");
+                lan.setReferenceCounted(false);
+            }
+            if (on) lan.acquire(); else lan.release();
+        } catch (Exception ignored) {
+        }
     }
 
     @Override

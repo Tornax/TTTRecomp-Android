@@ -15,6 +15,11 @@
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- multiplayer: LAN over UDP (broadcast on Wi-Fi needs the multicast lock) and online play / mod library over HTTPS -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!-- reads the user's ISO/EBOOT by path and keeps the game data in /storage/emulated/0/TTTRecomp (or the chosen folder) -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <!-- the build: a foreground service with a progress notification, kept awake -->
