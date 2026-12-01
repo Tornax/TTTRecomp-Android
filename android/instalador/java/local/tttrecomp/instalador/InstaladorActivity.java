@@ -463,6 +463,8 @@ public class InstaladorActivity extends Activity {
             return;
         }
         CompilarService.corriendo = true;   // until the service takes over, so the buttons change at once
+        CompilarService.inicio = System.currentTimeMillis();   // the elapsed time counts from 0 until the service sets it
+        CompilarService.pasoK = CompilarService.pasoN = CompilarService.avA = CompilarService.avB = 0;
         CompilarService.error = null;
         CompilarService.listo = false;
         refrescar();
