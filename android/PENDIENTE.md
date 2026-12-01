@@ -3,6 +3,16 @@
 Actualizado: 2026-11-30. Rama `android-port`: commits locales hasta ad8fea7 (sin push). Detalle de cada tema en `PLAN_HILO_GE.md`, `NOTAS.md` y
 `ROADMAP_ANDROID.md`. Orden sugerido de arriba abajo.
 
+## 000. Merge con upstream c0b6118 (2026-12-01)
+
+Commit `7108909`: 16 commits de upstream (filtro de estados GL repetidos, sombra desenfocada por adelantado, menús 3D
+nativos, efectos residentes, programa ligero con paleta, supports BT3, extracción de assets en paralelo...). Detalle de las
+adaptaciones en el mensaje del commit. Termux con driver nativo: 60 fps, 0 errores GL; sombra de upstream -6 % de GPU en
+combate frente a la nuestra (A/B por cuadro), queda por defecto. APK personal 12:04 en /sdcard (datos sincronizados).
+- [ ] Teléfono: fps, `gl: error` (0), sombras de los luchadores (ahora desenfoque previo: `sombra: silueta ... desenfocada`),
+      menús 3D (panel de selección, elegir mapa), llamas de sparking detrás del escenario, selección BT3.
+- [ ] APK instaladora nueva con el merge (extracción en paralelo: probar el tiempo de instalación).
+
 ## 00. Optimización de GPU tras el merge (2026-11-29 tarde, APK 16:51)
 
 Registro del teléfono con la APK 13:44 (`run_android.1344.log`): 60 fps casi siempre, 0 errores GL, luchadores nativos
