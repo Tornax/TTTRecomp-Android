@@ -234,7 +234,7 @@ static unsigned mn_ms() { return SDL_GetTicks(); }
 
 // ---- menu state
 static bool mn_open = false, mn_req = false, mn_mask = false;
-static int mn_mode = 0;          // 0 settings, 1 on-screen controls editor
+static int mn_mode = 0;          // 0 settings, 1 on-screen controls editor, 2 mod library (ui/library_menu_sdl.inc)
 static int mn_tab = 0, mn_sub = 0, mn_row = -1, mn_confirm = 0, mn_yes = 1;   // confirm: 1 quit, 2 restart needed
 static int mn_subs_t[4];
 static float mn_scroll = 0;
@@ -249,7 +249,17 @@ enum { MN_NTABS = 4, MN_TAB_GFX = 1 };
 
 static bool mn_es() { settings_load(); return language == 3; }
 static const char* mn_s(const char* en, const char* es) { return mn_es() ? es : en; }
-static bool mn_need_restart() { return (gw_loaded && gw_needs_restart()) || (lang_boot && language != lang_boot); }
+#ifdef TTT_CURL
+static void lib_open();
+static bool lib_capture(const SDL_Event& ev);
+static void lib_step();
+static void lib_draw(int cw, int ch);
+static bool lib_need_restart();
+static void ov_close();
+#else
+static bool lib_need_restart() { return false; }
+#endif
+static bool mn_need_restart() { return (gw_loaded && gw_needs_restart()) || (lang_boot && language != lang_boot) || lib_need_restart(); }
 
 enum { MK_HEAD, MK_VALUE, MK_ACTION };
 struct MnRow {
@@ -292,6 +302,9 @@ static std::vector<MnRow> mn_page() {
     auto OFF = []() { return mn_onoff(); };
     if (mn_tab == 0) {
         r.push_back(mn_act("Resume", "Volver al juego", [] { mn_close(); }));
+#ifdef TTT_CURL
+        r.push_back(mn_act("Mod library", "Biblioteca de mods", [] { lib_open(); }));
+#endif
         r.push_back(mn_val("Language", "Idioma", [] { return language == 3 ? 1 : 0; }, [](int v) { language = v ? 3 : 1; settings_save(); }, {"English", "Español"}, true));
         r.push_back(mn_gw("Skip intro credits", "Saltar créditos iniciales", &g.skipcr, OFF()));
         r.push_back(mn_act("Quit game", "Cerrar el juego", [] { mn_confirm = 1; mn_yes = 0; }));
@@ -735,6 +748,9 @@ static bool mn_capture(const SDL_Event& ev) {
         }
     }
     if (!mn_open) return false;
+#ifdef TTT_CURL
+    if (mn_mode == 2) return lib_capture(ev);
+#endif
     switch (ev.type) {
     case SDL_KEYDOWN:
         switch (ev.key.keysym.scancode) {
@@ -806,6 +822,7 @@ static bool mn_capture(const SDL_Event& ev) {
 
 // held directions (keyboard arrows, d-pad, left stick) with repeat
 static void mn_dirs() {
+    if (mn_mode == 2) return;   // the library reads its own
     static int prev = 0;
     static unsigned next = 0;
     const Uint8* k = SDL_GetKeyboardState(nullptr);
@@ -964,12 +981,19 @@ static void fps_draw() {
     mn_txt(0, 0.52f, std::to_string(shown) + " FPS", x, y, W, H, 1, 0xFFFFFF);
 }
 
+#ifdef TTT_CURL
+#include "ui/library_menu_sdl.inc"
+#endif
+
 // on top of the frame: touch controls, FPS counter, then the menu or the keyboard
 static void mn_draw_all(int cw, int ch) {
     if (!mn_open && !osk_on) touch_draw_all(cw, ch, false, false);
     if (!mn_gl_begin(cw, ch)) return;
     if (!mn_open) fps_draw();
     if (mn_open && mn_mode == 1) mn_draw_editor();
+#ifdef TTT_CURL
+    else if (mn_open && mn_mode == 2) lib_draw(cw, ch);
+#endif
     else if (mn_open) mn_draw_panel();
     else if (osk_on) osk_draw();
     mn_gl_end();
@@ -1006,11 +1030,17 @@ static void mn_run() {
     while (mn_open && abierta) {
         if (!eventos()) break;
         mn_dirs();
+#ifdef TTT_CURL
+        if (mn_mode == 2) lib_step();
+#endif
         pintar_gl();
         SDL_Delay(12);
     }
     pause_end();
     if (mn_mode == 1) mn_edit_end(false);
+#ifdef TTT_CURL
+    if (mn_mode == 2) ov_close();
+#endif
     mn_open = false; mn_mask = true;
     fingers.clear(); touch_bits = 0; t_stick_x = t_stick_y = 0;
     if (osk_on) SDL_StartTextInput();

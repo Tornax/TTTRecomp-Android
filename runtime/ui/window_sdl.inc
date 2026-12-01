@@ -760,9 +760,13 @@ static bool eventos() {
         // (not while a sign-in waits in the browser: the press that closes the menu would cancel it, net/online.cpp)
         case SDL_APP_WILLENTERBACKGROUND:
         {
-            bool fuera = net_account_browser_wait();   // sign-in in the browser
+#ifdef TTT_CURL
+            bool fuera = net_account_browser_wait() || lib_browser_wait();   // sign-in in the browser, library picker
+#else
+            bool fuera = net_account_browser_wait();
+#endif
             if (!fuera) mn_req = true;
-            printf("ciclo: a segundo plano%s\n", fuera ? " (en el navegador, sin menu)" : ""); fflush(stdout);
+            printf("ciclo: a segundo plano%s\n", fuera ? " (en el navegador o el selector, sin menu)" : ""); fflush(stdout);
         }
             break;
         case SDL_APP_DIDENTERFOREGROUND: {

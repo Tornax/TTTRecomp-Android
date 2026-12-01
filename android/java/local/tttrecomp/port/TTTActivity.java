@@ -1,10 +1,12 @@
 package local.tttrecomp.port;
 
 import android.content.Intent;
+import android.database.Cursor;
 import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Bundle;
 import android.os.Environment;
+import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.system.Os;
 import android.view.Window;
@@ -14,6 +16,9 @@ import android.view.WindowManager;
 import org.libsdl.app.SDL;
 import org.libsdl.app.SDLActivity;
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 
 // SDLActivity with the port's libraries and arguments. The game data lives in /storage/emulated/0/TTTRecomp,
 // so the first launch asks for "All files access" (the native side explains what is missing if it cannot read it).
@@ -87,6 +92,68 @@ public class TTTActivity extends SDLActivity {
         } catch (Exception ignored) {
         }
     }
+
+    // Mod library (ui/library_sdl.inc): the system document picker for a .mkpak (kind 0) or an image (kind 1). The chosen
+    // document is copied into the app's cache (a content:// document has no path) off the UI thread, then handed to the
+    // game; null when cancelled. Called from the game's thread through JNI.
+    private static final int PICK_REQ = 0x7700;
+
+    public void pickFile(final int kind) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType(kind == 1 ? "image/*" : "*/*");
+                try {
+                    startActivityForResult(i, PICK_REQ + kind);
+                } catch (Exception e) {
+                    nativePicked(null);
+                }
+            }
+        });
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        if (req != PICK_REQ && req != PICK_REQ + 1) {
+            super.onActivityResult(req, res, data);
+            return;
+        }
+        final Uri u = res == RESULT_OK && data != null ? data.getData() : null;
+        if (u == null) {
+            nativePicked(null);
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                nativePicked(copyPicked(u));
+            }
+        }).start();
+    }
+
+    private String copyPicked(Uri u) {
+        String name = "archivo";
+        try (Cursor c = getContentResolver().query(u, new String[] { OpenableColumns.DISPLAY_NAME }, null, null, null)) {
+            if (c != null && c.moveToFirst() && c.getString(0) != null) name = c.getString(0);
+        } catch (Exception ignored) {
+        }
+        name = name.replaceAll("[^A-Za-z0-9._ -]", "_");
+        File dir = new File(getCacheDir(), "pick");
+        dir.mkdirs();
+        File out = new File(dir, name);
+        try (InputStream in = getContentResolver().openInputStream(u); OutputStream os = new FileOutputStream(out)) {
+            if (in == null) return null;
+            byte[] b = new byte[1 << 16];
+            for (int n; (n = in.read(b)) > 0;) os.write(b, 0, n);
+            return out.getAbsolutePath();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public static native void nativePicked(String path);
 
     @Override
     protected String[] getLibraries() {

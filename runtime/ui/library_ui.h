@@ -1,8 +1,10 @@
 #pragma once
 // Mod library: network, sign in, install and publish; drawn by the settings menu (overlay_lib.h): catalog in the online service (/lib), files in GitHub Releases of each modder. Included from mods_ui.h
+#ifdef _WIN32
 #include <winhttp.h>
 #include <wincred.h>
 #include <bcrypt.h>
+#endif
 #include <deque>
 #include <functional>
 #include <condition_variable>
@@ -133,6 +135,8 @@ static std::string lb_urlenc(const std::string& s) {
 struct LbResp { int st = 0; std::string body; };
 typedef std::function<bool(uint64_t, uint64_t)> LbProg;
 
+// Linux / Android (TTT_SDL): lb_http, lb_upload, LbSha, the secrets and the pickers are in ui/library_sdl.inc
+#ifdef _WIN32
 static HINTERNET lb_ses() {
     static HINTERNET s = nullptr;
     static std::once_flag f;
@@ -184,9 +188,12 @@ static LbResp lb_http(const char* method, const std::string& url, const std::str
     if (con) WinHttpCloseHandle(con);
     return r;
 }
+#else
+#endif
 
 static std::string lb_hex(const uint8_t* d, size_t n) { std::string o; char b[3]; for (size_t i = 0; i < n; i++) { snprintf(b, 3, "%02x", d[i]); o += b; } return o; }
 
+#ifdef _WIN32
 struct LbSha {
     BCRYPT_ALG_HANDLE a = nullptr; BCRYPT_HASH_HANDLE h = nullptr;
     LbSha() { if (BCryptOpenAlgorithmProvider(&a, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0) BCryptCreateHash(a, &h, nullptr, 0, nullptr, 0, 0); }
@@ -213,6 +220,9 @@ static void lb_cred_set(const wchar_t* name, const std::string& v) {
 }
 
 static void lb_cred_del(const wchar_t* name) { CredDeleteW(name, CRED_TYPE_GENERIC, 0); }
+#else
+#include "ui/library_sdl.inc"
+#endif
 
 // ---- async: work on detached threads, results run on the window loop (lb_poll)
 static std::mutex lb_qm;
@@ -627,15 +637,23 @@ static void lb_act(int act, int arg) {
     switch (act) {
         case LA_SHARE: {
             std::wstring u = mw_w(lb_base() + "/m/" + lb_cur.id);
+#ifndef _WIN32
+            lb_clip_set(mw_u8(u.c_str()));
+#else
             if (OpenClipboard(ventana)) {
                 HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (u.size() + 1) * sizeof(wchar_t));
                 if (g) { memcpy(GlobalLock(g), u.c_str(), (u.size() + 1) * sizeof(wchar_t)); GlobalUnlock(g); EmptyClipboard(); if (!SetClipboardData(CF_UNICODETEXT, g)) GlobalFree(g); }
                 CloseClipboard();
             }
+#endif
             lb_notice(L"Link copied: " + u);
             break;
         }
+#ifdef _WIN32
         case LA_REPO: if (!lb_me.login.empty()) ShellExecuteW(ventana, L"open", mw_w("https://github.com/" + lb_me.login + "/tttrecomp-mods/releases").c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
+#else
+        case LA_REPO: if (!lb_me.login.empty()) lb_open_url("https://github.com/" + lb_me.login + "/tttrecomp-mods/releases"); break;
+#endif
         case LA_SIGNIN: lb_login_start(); break;
         case LA_SIGNOUT: lb_signout(); break;
         case LA_TAG: lb_tag = arg; lb_view = 0; lb_load(false); break;
@@ -653,6 +671,7 @@ static void lb_act(int act, int arg) {
         case LA_PUBLISH: if (!lb_me.in) lb_login_start(); else { mw_mods = mods_list(mw_root); lb_overlay = 3; } break;
         case LA_PICK: if (arg >= 0 && arg < (int)mw_mods.size()) lb_pub_open(mw_mods[arg].id); break;
         case LA_PUB_GO: lb_pub_go(); break;
+#ifdef _WIN32
         case LA_PICK_FILE: {
             wchar_t fn[4096] = L"";
             OPENFILENAMEW of; memset(&of, 0, sizeof(of));
@@ -664,12 +683,22 @@ static void lb_act(int act, int arg) {
             break;
         }
         case LA_COVER: { std::string p = lb_pick_image(); if (!p.empty()) lb_pub.cover = "file:" + p; break; }
+#else
+        // Android: the system picker runs while the game waits; the result comes back through lb_post
+        case LA_PICK_FILE: lb_pick(0, [](const std::string& p) { lb_pub_open_file(p); }); break;
+        case LA_COVER: lb_pick(1, [](const std::string& p) { if (lb_image_ok(p)) lb_pub.cover = "file:" + p; }); break;
+#endif
         case LA_COVER_DEL: lb_pub.cover.clear(); break;
+#ifdef _WIN32
         case LA_SHOT_ADD: if (lb_pub.shots.size() < 4) { std::string p = lb_pick_image(); if (!p.empty()) lb_pub.shots.push_back("file:" + p); } break;
+#else
+        case LA_SHOT_ADD: if (lb_pub.shots.size() < 4) lb_pick(1, [](const std::string& p) { if (lb_image_ok(p) && lb_pub.shots.size() < 4) lb_pub.shots.push_back("file:" + p); }); break;
+#endif
         case LA_SHOT_DEL: if (arg >= 0 && arg < (int)lb_pub.shots.size()) lb_pub.shots.erase(lb_pub.shots.begin() + arg); break;
         case LA_PTAG: if (lb_has_tag(arg)) lb_pub.tags.erase(std::find(lb_pub.tags.begin(), lb_pub.tags.end(), arg)); else lb_pub.tags.push_back(arg); std::sort(lb_pub.tags.begin(), lb_pub.tags.end()); break;
         case LA_PRANKED: lb_pub.ranked = lb_pub.ranked ? 0 : 1; break;
         case LA_EDIT: lb_edit_open(); break;
+#ifdef _WIN32
         case LA_COPYOPEN:
             if (!lb_code.empty() && OpenClipboard(ventana)) {
                 std::wstring c = mw_w(lb_code);
@@ -680,6 +709,10 @@ static void lb_act(int act, int arg) {
             ShellExecuteW(ventana, L"open", mw_w(lb_verify).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             break;
         case LA_LINK: if (lb_cur.link.rfind("http://", 0) == 0 || lb_cur.link.rfind("https://", 0) == 0) ShellExecuteW(ventana, L"open", mw_w(lb_cur.link).c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
+#else
+        case LA_COPYOPEN: if (!lb_code.empty()) lb_clip_set(lb_code); lb_open_url(lb_verify); break;
+        case LA_LINK: if (lb_cur.link.rfind("http://", 0) == 0 || lb_cur.link.rfind("https://", 0) == 0) lb_open_url(lb_cur.link); break;
+#endif
         case LA_AUTHOR: lb_view = 0; lb_tag = -1; lb_col = 0; lb_text = lb_cur.author; lb_load(false); break;
         case LA_RETRY: lb_load(false); break;
         case LA_HIDE: lb_action("POST", "admin/hide/" + lb_cur.id, lb_cur.hidden ? "{\"hidden\":0}" : "{\"hidden\":1}", lb_cur.hidden ? L"The mod is visible again." : L"The mod is hidden.", false); break;
@@ -930,6 +963,7 @@ static void lb_publish_from(const std::string& folder) {
     if (!lb_me_checking) { lb_notice(L"Sign in with GitHub to publish."); lb_login_start(); }
 }
 
+#ifdef _WIN32
 static std::string lb_pick_image() {
     wchar_t fn[4096] = L"";
     OPENFILENAMEW of; memset(&of, 0, sizeof(of));
@@ -985,6 +1019,9 @@ static LbResp lb_upload(const std::string& url, const std::string& hdr, const st
     fclose(f);
     return r;
 }
+#else
+#include "ui/library_sdl_up.inc"
+#endif
 
 static std::string lb_slug(const std::string& s) {
     std::string o;

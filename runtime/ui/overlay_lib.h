@@ -267,12 +267,18 @@ static void ol_char(wchar_t c) {
     if (c == 13) q += "\n";
     else if (c == 8) { while (!q.empty() && ((unsigned char)q.back() & 0xC0) == 0x80) q.pop_back(); if (!q.empty()) q.pop_back(); }
     else if (c == 22) {
+#ifdef _WIN32
         if (!OpenClipboard(ventana)) return;
         HANDLE h = GetClipboardData(CF_UNICODETEXT);
         const wchar_t* w = h ? (const wchar_t*)GlobalLock(h) : nullptr;
         std::string t = w ? mw_u8(w) : "";
         if (w) GlobalUnlock(h);
         CloseClipboard();
+#else
+        char* sc = SDL_GetClipboardText();
+        std::string t = sc ? sc : "";
+        if (sc) SDL_free(sc);
+#endif
         for (char ch : t) if (ch == '\n' && ol_tgt == 4) q += ch; else if (ch == '\n' || ch == '\t') q += ' '; else if (ch != '\r') q += ch;
     }
     else if (c >= 32 && (c < 0xD800 || c > 0xDFFF)) { wchar_t w[2] = {c, 0}; q += mw_u8(w); }
