@@ -47,7 +47,7 @@ def link_libmain(a, gen, sdl, b, so):
     obj = os.path.join(b, 'obj')
     os.makedirs(obj, exist_ok=True)
     flags = ['-O2', '-std=c++17', '-fno-strict-aliasing', '-w', '-fPIC', '-I' + os.path.join(ROOT, 'runtime'), '-I' + gen,
-             '-DTTT_SDL=1', '-DTTT_APK=1', '-fno-emulated-tls', '-I' + os.path.join(sdl, 'include')]
+             '-DTTT_SDL=1', '-DTTT_APK=1', '-DTTT_CURL=1', '-fno-emulated-tls', '-I' + os.path.join(sdl, 'include')]
     # gpu and online too: they have thread_local variables, and the Termux objects use the executable-only TLS model
     rebuilt = ('boot', 'window', 'gpu', 'online')
     for name, srcf in (('boot', 'core/boot.cpp'), ('window', 'ui/window.cpp'), ('gpu', 'gpu/gpu.cpp'), ('online', 'net/online.cpp')):
@@ -55,7 +55,40 @@ def link_libmain(a, gen, sdl, b, so):
     objs = [o for o in sorted(glob.glob(os.path.join(gen, '*.o'))) if os.path.basename(o)[:-2] not in rebuilt]
     objs += [os.path.join(obj, n + '.o') for n in rebuilt]
     run(['clang++', '-shared', '-Wl,-Bsymbolic', '-Wl,-soname,libmain.so', '-o', so] + objs +
-        ['-L' + os.path.join(b, 'sdl'), '-lSDL2', '-L' + NDK, '-L' + os.path.join(PREFIX, 'lib'), '-landroid-execinfo', '-ldl', '-llog'])
+        ['-L' + os.path.join(b, 'sdl'), '-lSDL2', '-L' + NDK, '-L' + os.path.join(PREFIX, 'lib'), '-lcurl', '-landroid-execinfo', '-ldl', '-llog'])
+
+
+SYSTEM_LIBS = {'libc.so', 'libm.so', 'libdl.so', 'liblog.so', 'libandroid.so'}
+
+
+def elf_dyn(path, tag):
+    out = subprocess.run(['readelf', '-d', path], capture_output=True, text=True).stdout
+    return [l.split('[')[1].rstrip(']') for l in out.splitlines() if '(%s)' % tag in l]
+
+
+def bundle_tree(libs, root):
+    """Copies Termux's `root` (e.g. libcurl.so, for online play) and every library it needs into the APK. Android only
+    unpacks lib*.so files: a versioned name (libssl.so.3) becomes libssl3.so, in its SONAME and in every NEEDED entry."""
+    new = lambda n: n if n.endswith('.so') else n.split('.so.')[0] + n.split('.so.')[1].replace('.', '_') + '.so'
+    seen, todo = [], [root]
+    while todo:
+        n = todo.pop()
+        if n in seen or n in SYSTEM_LIBS or os.path.isfile(os.path.join(libs, n)):
+            continue
+        seen.append(n)
+        src = os.path.realpath(os.path.join(PREFIX, 'lib', n))
+        dst = os.path.join(libs, new(n))
+        shutil.copy(src, dst)
+        os.chmod(dst, 0o755)
+        todo += elf_dyn(dst, 'NEEDED')
+    for f in glob.glob(os.path.join(libs, '*.so')):
+        for n in elf_dyn(f, 'NEEDED'):
+            if n != new(n):
+                run(['patchelf', '--replace-needed', n, new(n), f])
+        for n in elf_dyn(f, 'SONAME'):
+            if n != new(n):
+                run(['patchelf', '--set-soname', new(n), f])
+    print('en el APK con %s: %s' % (root, ', '.join(new(n) for n in seen)))
 
 
 def main():
@@ -88,14 +121,14 @@ def main():
     shutil.copy(os.path.join(b, 'sdl', 'libSDL2.so'), libs)
     for dep in ('libc++_shared.so', 'libandroid-execinfo.so'):
         shutil.copy(os.path.join(PREFIX, 'lib', dep), libs)
+    bundle_tree(libs, 'libcurl.so')   # online play and the mod library: HTTPS and WebSocket (net/online_curl.inc)
     # Termux's clang writes a RUNPATH to its own lib folder, which the app cannot (and must not) read
     for f in glob.glob(os.path.join(libs, '*.so')):
         run(['patchelf', '--remove-rpath', f])
     out = subprocess.run(['readelf', '-d', so], capture_output=True, text=True).stdout
     needed = [l.split('[')[1].rstrip(']') for l in out.splitlines() if 'NEEDED' in l]
     print('libmain.so necesita: ' + ', '.join(needed))
-    system = {'libc.so', 'libm.so', 'libdl.so', 'liblog.so', 'libandroid.so'}
-    bad = [n for n in needed if n not in system and not os.path.isfile(os.path.join(libs, n))]
+    bad = [n for n in needed if n not in SYSTEM_LIBS and not os.path.isfile(os.path.join(libs, n))]
     if bad:
         sys.exit('libmain.so depende de bibliotecas que no van en el APK: ' + ', '.join(bad))
 

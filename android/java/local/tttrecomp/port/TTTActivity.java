@@ -27,6 +27,11 @@ public class TTTActivity extends SDLActivity {
                 startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
             }
         }
+        // the online account (name and session key) stays in the app's private storage, not in the shared data folder
+        try {
+            Os.setenv("TTT_ONLINE_CFG", new File(getFilesDir(), "online.cfg").getAbsolutePath(), false);
+        } catch (Exception ignored) {
+        }
         super.onCreate(state);
         hideSystemBars();
     }

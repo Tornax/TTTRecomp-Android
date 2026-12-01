@@ -3,6 +3,6 @@
 # The Makefile does not track the .inc files: pass the objects to rebuild (default window.o), e.g. sh mk_termux.sh window.o gpu.o
 cd "$(dirname "$0")/../generated/src" || exit 1
 rm -f ${@:-window.o}
-F="-O2 -std=c++17 -fno-strict-aliasing -w -fno-emulated-tls -I../../runtime -I. -DTTT_SDL=1 $(pkg-config --cflags sdl2)"
-L="$(pkg-config --libs sdl2) -lpthread -landroid-execinfo"
+F="-O2 -std=c++17 -fno-strict-aliasing -w -fno-emulated-tls -I../../runtime -I. -DTTT_SDL=1 -DTTT_CURL=1 $(pkg-config --cflags sdl2)"
+L="$(pkg-config --libs sdl2) -lcurl -lpthread -landroid-execinfo"
 make tttrecomp CXXFLAGS="$F" RTFLAGS="$F" LIBS="$L" -j2 2>&1 | grep -E "error|Error" ; ls -la tttrecomp | awk '{print $6, $7, $8}'

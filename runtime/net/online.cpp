@@ -15,12 +15,26 @@
 #include <random>
 #include <ctime>
 
+#if defined(_WIN32) || defined(TTT_CURL)
 #ifdef _WIN32
 #include <winsock2.h>
 #include <windows.h>
 #include <winhttp.h>
 #include <bcrypt.h>
 #include <shellapi.h>
+#else
+// Linux / Android: HTTPS and WebSocket with libcurl (net/online_curl.inc), the rest is the same code
+#include <curl/curl.h>
+#include <dirent.h>
+#include <limits.h>
+#include <poll.h>
+#include <unistd.h>
+typedef void* HINTERNET;
+#ifndef MAX_PATH
+#define MAX_PATH PATH_MAX
+#endif
+static void Sleep(unsigned ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+#endif
 #define JUICE_STATIC
 #include "net/juice/juice.h"
 #include "net/online.h"
@@ -42,7 +56,9 @@ static std::recursive_mutex on_mtx;
 static std::deque<std::vector<uint8_t>> on_rx;
 static std::mutex on_rxm;
 
+#ifdef _WIN32
 struct OnWs { HINTERNET con = nullptr, ws = nullptr; std::mutex sm; std::atomic<bool> alive{true}; };
+#endif
 static std::shared_ptr<OnWs> on_host_ws;
 
 static uint64_t on_ms() { return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -142,6 +158,7 @@ static bool on_parse_url(std::string s) {
     return !s.empty();
 }
 
+#ifdef _WIN32
 static HINTERNET on_open(const char* method, const std::string& path, bool ws, int* status, HINTERNET* con_out) {
     *status = 0;
     HINTERNET con = WinHttpConnect(on_ses, on_whost.c_str(), (INTERNET_PORT)on_port, 0);
@@ -231,6 +248,9 @@ static void on_ws_close(const std::shared_ptr<OnWs>& w) {
     std::lock_guard<std::mutex> g(w->sm);
     WinHttpWebSocketClose(w->ws, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
 }
+#else
+#include "net/online_curl.inc"
+#endif
 
 static std::atomic<int> on_gen{0}, on_status{OS_IDLE}, on_err{0}, on_nconn{0}, on_acc_state{OA_NONE}, on_list_state{0}, on_acc_ok{0};
 static std::atomic<bool> on_list_busy{false};
@@ -524,7 +544,7 @@ static void on_join_thread(int gen, std::string id, std::string pw) {
 
 static std::mutex on_am;
 static bool on_init();
-static std::atomic<int> on_kind{AK_NONE}, on_steam_stop{0};
+static std::atomic<int> on_kind{AK_NONE}, on_steam_stop{0}, on_browser_wait{0};
 static char on_pub_name[24], on_pub_acc[24];
 
 static void on_publish() {
@@ -544,10 +564,15 @@ static std::vector<uint8_t> on_unhex(const std::string& s) {
 
 static std::string on_rand_hex(int n) {
     std::vector<uint8_t> b(n);
+#ifdef _WIN32
     if (BCryptGenRandom(nullptr, b.data(), n, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) { std::random_device rd; for (auto& x : b) x = (uint8_t)rd(); }
+#else
+    on_rand_fill(b.data(), b.size());
+#endif
     return on_hex(b.data(), n);
 }
 
+#ifdef _WIN32
 typedef BOOL (WINAPI* OnCrypt)(DATA_BLOB*, LPCWSTR, DATA_BLOB*, PVOID, PVOID, DWORD, DATA_BLOB*);
 static OnCrypt on_dpapi(bool prot) {
     static HMODULE m = LoadLibraryA("crypt32.dll");
@@ -573,6 +598,11 @@ static std::string on_unseal(const std::string& k) {
     LocalFree(out.pbData);
     return r;
 }
+#else
+// no DPAPI: the Android app keeps online.cfg in its private storage (TTT_ONLINE_CFG, set by TTTActivity)
+static std::string on_seal(const std::string& k) { return k; }
+static std::string on_unseal(const std::string& k) { return k.rfind("d:", 0) == 0 ? "" : k; }
+#endif
 
 static void on_cfg_save() {
     FILE* f = fopen(on_cfg.c_str(), "w");
@@ -589,7 +619,12 @@ static void on_cfg_load() {
     done = true;
     if (const char* e = getenv("TTT_ONLINE_CFG")) if (*e) on_cfg = e;
     char full[MAX_PATH] = "";
+#ifdef _WIN32
     GetFullPathNameA(on_cfg.c_str(), MAX_PATH, full, nullptr);
+#else
+    if (on_cfg[0] == '/' || !getcwd(full, sizeof(full))) snprintf(full, sizeof(full), "%s", on_cfg.c_str());
+    else snprintf(full + strlen(full), sizeof(full) - strlen(full), "/%s", on_cfg.c_str());
+#endif
     if (const char* e = getenv("TTT_ACCOUNT_RESET")) if (*e == '1') { remove(on_cfg.c_str()); on_log("perfil: TTT_ACCOUNT_RESET=1, se olvida la cuenta (%s)", full); }
     on_log("perfil: archivo %s", full);
     std::string kind, name, key, steam;
@@ -615,6 +650,7 @@ static void on_cfg_load() {
     on_log("perfil: %s%s", on_kind == AK_NONE ? "ninguno (primer arranque)" : on_kind == AK_OFFLINE ? "sin conexion, " : "cuenta Steam, ", on_acc_name.c_str());
 }
 
+#ifdef _WIN32
 static std::string on_post_body(const std::string& path, const std::string& json, int* st) {
     std::string body;
     *st = 0;
@@ -639,6 +675,7 @@ static std::string on_post_body(const std::string& path, const std::string& json
     WinHttpCloseHandle(con);
     return body;
 }
+#endif
 
 static std::string on_jf(const char* k, const std::string& v) { return std::string("\"") + k + "\":\"" + js_esc(v) + "\""; }
 
@@ -711,10 +748,15 @@ static bool on_init() {
     if (!on_parse_url(url && *url ? url : ON_URL)) { on_log("direccion del servicio no valida"); return false; }
     if (const char* e = getenv("TTT_ONLINE_RELAY")) on_relay_only = atoi(e);
     if (const char* e = getenv("TTT_ONLINE_WSRELAY")) on_wsrelay = atoi(e);
+#ifdef _WIN32
     on_ses = WinHttpOpen(L"TTTRecomp", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!on_ses) on_ses = WinHttpOpen(L"TTTRecomp", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!on_ses) { on_log("WinHTTP no disponible"); return false; }
     WinHttpSetTimeouts(on_ses, 8000, 8000, 8000, 60000);
+#else
+    on_ses = on_http_init();
+    if (!on_ses) { on_log("libcurl no disponible"); return false; }
+#endif
     juice_set_log_level(JUICE_LOG_LEVEL_WARN);
     juice_set_log_handler(on_jlog);
     on_log("servicio %s, cuenta %s", on_host_name.c_str(), on_kind == AK_ACCOUNT ? on_acc_name.c_str() : "(ninguna)");
@@ -784,18 +826,27 @@ void net_account_steam_login() {
         if (st != 200) return on_code(st);
         std::string origin = (on_tls ? "https://" : "http://") + on_host_name + (on_port != (on_tls ? 443 : 80) ? ":" + std::to_string(on_port) : "");
         std::string url = origin + "/steam/start?s=" + s;
+#ifdef _WIN32
         DWORD pid = 0, n = sizeof(pid);
         bool client = RegGetValueA(HKEY_CURRENT_USER, "Software\\Valve\\Steam\\ActiveProcess", "pid", RRF_RT_REG_DWORD, nullptr, &pid, &n) == ERROR_SUCCESS && pid;
+#else
+        bool client = false;   // the phone's browser signs in on steamcommunity.com (or hands it to the Steam app)
+#endif
         if (client) {
             // Steam's own browser only keeps Valve pages: open the OpenID page directly, as /steam/start would redirect
             const std::string sel = "http://specs.openid.net/auth/2.0/identifier_select";
             url = "steam://openurl/https://steamcommunity.com/openid/login?openid.ns=" + on_q("http://specs.openid.net/auth/2.0") + "&openid.mode=checkid_setup&openid.return_to=" +
                   on_q(origin + "/steam/back?s=" + s) + "&openid.realm=" + on_q(origin) + "&openid.identity=" + on_q(sel) + "&openid.claimed_id=" + on_q(sel);
         }
+#ifdef _WIN32
         ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#else
+        on_open_url(url);
+#endif
         on_log("cuenta: %s abierto para Steam, esperando", client ? "cliente de Steam" : "navegador");
         uint64_t t0 = on_ms();
         on_steam_stop = 0;
+        struct Wait { Wait() { on_browser_wait = 1; } ~Wait() { on_browser_wait = 0; } } wait;   // see net_account_browser_wait
         while (on_ms() - t0 < 600000) {
             Sleep(2000);
             if (on_steam_stop) { on_log("cuenta: Steam cancelado en el juego"); return (int)OA_CANCEL; }
@@ -812,10 +863,21 @@ void net_account_steam_login() {
 }
 
 void net_account_steam_cancel() { on_steam_stop = 1; }
+// the Steam sign-in is in the browser: on Android leaving the app for it must not open the pause menu, whose closing
+// press would reach the "waiting for Steam" dialog and cancel the sign-in on the way back
+bool net_account_browser_wait() { return on_browser_wait != 0; }
 
 static void on_acc_wait() { for (int i = 0; i < 6000 && on_acc_state == OA_BUSY; i++) Sleep(100); }
 
+#ifdef _WIN32
 #include "net/discord.h"
+#else
+// Discord Rich Presence talks to the desktop client's local pipe: nothing to talk to on a phone
+static void net_discord_boot() {}
+void net_discord_enable(bool) {}
+int net_discord_state() { return 0; }
+void net_discord_presence(const char*, const char*, const char*, int, int) {}
+#endif
 
 void net_account_boot() {
     on_cfg_load();
@@ -1248,6 +1310,7 @@ static bool av_hash_ok(const std::string& h) {
     return true;
 }
 
+#ifdef _WIN32
 static int av_https_get(const wchar_t* host, const std::string& path, std::string& body) {
     body.clear();
     HINTERNET con = WinHttpConnect(on_ses, host, 443, 0);
@@ -1270,6 +1333,7 @@ static int av_https_get(const wchar_t* host, const std::string& path, std::strin
     WinHttpCloseHandle(con);
     return st;
 }
+#endif
 
 // any size to 64x64 RGBA (box average when larger, nearest when smaller)
 static std::vector<uint8_t> av_fit(const uint8_t* p, int w, int h) {
@@ -1392,6 +1456,7 @@ void net_account_logout() {}
 void net_account_delete() {}
 void net_account_steam_login() {}
 void net_account_steam_cancel() {}
+bool net_account_browser_wait() { return false; }
 int net_online_account_state() { return OA_ERROR; }
 void net_online_refresh() {}
 int net_online_rooms(OnRoomInfo*, int, int* state) { if (state) *state = 3; return 0; }

@@ -31,6 +31,7 @@ void net_account_logout();
 void net_account_delete();
 void net_account_steam_login();
 void net_account_steam_cancel();
+bool net_account_browser_wait();
 void net_online_refresh();
 int net_online_rooms(OnRoomInfo* out, int max, int* state);
 void net_online_host(const char* name, const char* pw, int max, int pub);

@@ -723,6 +723,7 @@ static void alternar_completa() {
 }
 
 static void rumble_apply();
+bool net_account_browser_wait();   // net/online.cpp
 // Android: while the app is in the background SDL blocks the event loop on the main thread, so no frames are
 // presented; the watchdog must not take that for a hang. The watch runs when the event is pushed (Java thread),
 // before the loop blocks
@@ -756,7 +757,14 @@ static bool eventos() {
             if (ev.cbutton.button == SDL_CONTROLLER_BUTTON_GUIDE) mn_req = true;
             break;
         // Android: leaving the app pauses the game in the menu, so it does not go on alone after coming back
-        case SDL_APP_WILLENTERBACKGROUND: mn_req = true; printf("ciclo: a segundo plano\n"); fflush(stdout); break;
+        // (not while a sign-in waits in the browser: the press that closes the menu would cancel it, net/online.cpp)
+        case SDL_APP_WILLENTERBACKGROUND:
+        {
+            bool fuera = net_account_browser_wait();   // sign-in in the browser
+            if (!fuera) mn_req = true;
+            printf("ciclo: a segundo plano%s\n", fuera ? " (en el navegador, sin menu)" : ""); fflush(stdout);
+        }
+            break;
         case SDL_APP_DIDENTERFOREGROUND: {
             int dw = 0, dh = 0;
             gl_drawable(ventana, &dw, &dh);
