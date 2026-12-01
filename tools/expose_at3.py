@@ -134,7 +134,8 @@ def decodificar(dec, ruta, d, musica, salida):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--assets', default=os.path.join(BASE, 'assets'))
-    ap.add_argument('--decodificador', default=None)
+    # TTT_AT3_DEC: decodificador ya compilado (la app de Android lo lleva dentro: alli no se puede compilar ni ejecutar en tools/)
+    ap.add_argument('--decodificador', default=os.environ.get('TTT_AT3_DEC') or None)
     ap.add_argument('--rehacer', action='store_true')
     ap.add_argument('--solo', default=None)
     a = ap.parse_args()

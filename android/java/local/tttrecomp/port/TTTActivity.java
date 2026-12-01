@@ -5,11 +5,14 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.Settings;
+import android.system.Os;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import org.libsdl.app.SDL;
 import org.libsdl.app.SDLActivity;
+import java.io.File;
 
 // SDLActivity with the port's libraries and arguments. The game data lives in /storage/emulated/0/TTTRecomp,
 // so the first launch asks for "All files access" (the native side explains what is missing if it cannot read it).
@@ -59,6 +62,37 @@ public class TTTActivity extends SDLActivity {
     protected String[] getLibraries() {
         // dependencies first: Termux's libc++ and execinfo travel inside the APK
         return new String[] { "c++_shared", "android-execinfo", "SDL2", "main" };
+    }
+
+    // Installer app (android/instalador): the game's libmain.so is not in the APK but built on the phone into
+    // files/game/, and the data folder is the one chosen in the installer. The personal APK has neither.
+    private File builtMain() {
+        File f = new File(getFilesDir(), "game/libmain.so");
+        return f.isFile() ? f : null;
+    }
+
+    @Override
+    public void loadLibraries() {
+        File f = builtMain();
+        if (f == null) {
+            super.loadLibraries();
+            return;
+        }
+        String datos = getSharedPreferences("instalador", MODE_PRIVATE).getString("datos", null);
+        if (datos != null) {
+            try {
+                Os.setenv("TTT_DATA_DIR", datos, true);
+            } catch (Exception ignored) {
+            }
+        }
+        for (String lib : new String[] { "c++_shared", "android-execinfo", "SDL2" }) SDL.loadLibrary(lib, this);
+        System.load(f.getAbsolutePath());
+    }
+
+    @Override
+    protected String getMainSharedObject() {
+        File f = builtMain();
+        return f != null ? f.getAbsolutePath() : super.getMainSharedObject();
     }
 
     @Override

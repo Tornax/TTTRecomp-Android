@@ -77,10 +77,19 @@ def sfo_id(d):
 
 
 def stage(root):
+    app = bool(os.environ.get('TTT_APP_CXX'))
     for name in OWN:
         dst = os.path.join(root, name)
-        if not os.path.isdir(dst) and os.path.abspath(dst) != os.path.join(REPO, name):
+        if os.path.abspath(dst) == os.path.join(REPO, name):
+            continue
+        if not os.path.isdir(dst):
             shutil.copytree(os.path.join(REPO, name), dst)
+        elif app:
+            # Android installer app: its copy of the repo comes with each app update, so the install folder always
+            # takes it (games/ keeps any extra files of the user; the code folders are replaced whole)
+            if name != 'games':
+                shutil.rmtree(dst)
+            shutil.copytree(os.path.join(REPO, name), dst, dirs_exist_ok=True)
     os.makedirs(os.path.join(root, 'game', 'overlays'), exist_ok=True)
     os.makedirs(os.path.join(root, 'generated', 'src'), exist_ok=True)
 
@@ -227,6 +236,7 @@ def main():
         return say('@fin')
 
     if not skip(4, 'traducir', ht):
+        step(4, 'traducir')
         st.pop('compilar', None)
         translate(root, py)
         st['traducir'] = ht
@@ -234,7 +244,10 @@ def main():
     if last == 4:
         return say('@fin')
 
-    if not skip(5, 'compilar', hc):
+    # app: its libmain.so lives in the app's own storage, which can be wiped while the install folder stays
+    app_lost = app and not os.path.isfile(os.environ.get('TTT_APP_OUT') or os.path.join(root, 'generated', 'libmain.so'))
+    if app_lost or not skip(5, 'compilar', hc):
+        step(5, 'compilar')
         build_app(a, root) if app else build(a, root)
         st['compilar'] = hc
         save()

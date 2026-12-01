@@ -66,15 +66,40 @@ contra las bibliotecas reales del sistema, como en Termux).
   un enlace simbólico a la ISO del usuario (o la ruta en un ajuste) si la app tiene acceso a ella.
 
 ### F2. Interfaz del instalador (Java sin Gradle, como `TTTActivity`)
-- [ ] Aviso de fase temprana y aviso legal (tu propia copia; nada del juego viene en la app).
-- [ ] Elegir la ISO y el EBOOT (selector del sistema; con `MANAGE_EXTERNAL_STORAGE`, que ya pedimos, se puede usar la ruta).
-- [ ] Comprobaciones previas: espacio libre, ISO correcta (`iso_probe.py`), EBOOT descifrado y versión 1.00.
-- [ ] Progreso por pasos (las líneas `@avance` del pipeline), registro visible, reintentar y reanudar (`--resume`).
+Hecho 2026-11-30 (`android/instalador/`, `build_installer.py` → `apk-tools/TTTRecomp-installer.apk`, 86,7 MB):
+- App `io.github.tornax.tttrecomp` (no choca con la APK personal `local.tttrecomp.port`), firmada con
+  `apk-tools/tttrecomp-release.keystore` (guardarla: las actualizaciones necesitan la misma clave).
+- `InstaladorActivity` (lanzador): si el juego ya está compilado para esta versión de la app (preferencia `listo` =
+  versionCode-lastUpdateTime y `files/game/libmain.so`), abre el juego; si no, el instalador. Segundo icono
+  «TTTRecomp: instalar» (activity-alias `.Instalar`) que siempre abre el instalador. Interfaz en código (sin recursos),
+  español o inglés según el idioma del teléfono (`T.java`).
+- [x] Aviso de fase temprana y aviso legal.
+- [x] ISO y EBOOT: campo de ruta + selector del sistema (ruta sacada del id del documento: `primary:`, `raw:`, `_data`, o el
+      nombre en Descargas) + «Buscar en el teléfono» (recorre el almacenamiento compartido 5 niveles: `.iso` > 500 MB y
+      ELF de 2-8 MB). Ayuda para volcar el EBOOT con PPSSPP.
+- [x] Comprobaciones previas: permiso, tamaño de la ISO, cabecera del EBOOT (`~PSP` = cifrado, `\x7fELF` = bien), espacio
+      libre (~7 GB la primera vez; aviso si ya hay `assets/Packfile`). El ID del disco y el sha1 del EBOOT los comprueba
+      `build_from_iso.py` (`@error`).
+- [x] Progreso: paso K/N con nombre, barra con `@avance`, tiempo, últimas 14 líneas, error en rojo, botón Jugar;
+      registro completo en `<datos>/install.log`. Reanudar = volver a pulsar Compilar (`--resume`; las unidades ya
+      compiladas se conservan).
+- `TTTActivity` (proceso `:juego`): si existe `files/game/libmain.so` lo carga con `System.load` (y SDL lo usa con
+  `getMainSharedObject`) y pone `TTT_DATA_DIR` con la carpeta elegida; la APK personal sigue igual.
+- Herramientas (`Herramientas.java`): `sysroot.zip`, `python.zip`, `repo.zip` (archivos que git sigue en recompiler/,
+  patchers/, games/, runtime/, tools/ + `rt/libtttrt.a`) se descomprimen en `files/tc` una vez por versión; enlaces en
+  `files/bin` (clang, clang++, ld.lld, at3_to_wav).
+- Pipeline: en modo app `stage()` reemplaza las carpetas de código del repo en la carpeta de datos (games/ se mezcla), el
+  paso compilar se rehace si falta el `libmain.so` de la app, y `expose_at3.py` usa `TTT_AT3_DEC` (el decodificador va
+  precompilado como `libtc_at3.so`: en /sdcard no se puede compilar ni ejecutar).
+- [ ] Teléfono: instalación completa desde cero (con otra carpeta de datos para no tocar la actual) y sobre la carpeta actual.
 
 ### F3. Compilación larga y fiable
-- [ ] Servicio en primer plano con notificación y wake lock (la compilación dura bastante; Android mata procesos en segundo plano).
-- [ ] Hilos según RAM (hoy `-j 2`) y pausa si el móvil se calienta demasiado.
-- [ ] Datos en `/sdcard/TTTRecomp` como ahora (o `Android/data/<paquete>`; decidir).
+- [x] Servicio en primer plano (`CompilarService`, tipo dataSync) con notificación de progreso y wake lock parcial (6 h máx.).
+- [x] Hilos según RAM: `min(4, (RAM GB − 3) / 1,5, núcleos − 2)`.
+- [ ] Pausa si el móvil se calienta demasiado (PowerManager thermal status).
+- [x] Datos en `/storage/emulated/0/TTTRecomp` por defecto (el usuario puede cambiar la carpeta).
+- [ ] La copia de la ISO a `game/game.iso` (1,3 GB): en /sdcard no hay enlaces simbólicos; si la ISO ya está en
+      `<datos>/game/game.iso` no se copia. Mejora posible: que el runtime acepte la ruta de la ISO en un ajuste.
 
 ### F4. Descifrar el EBOOT sin PPSSPP (opcional, gran mejora de uso)
 - [ ] Investigar el descifrado de PRX de PSP (KIRK) y su licencia: PPSSPP es GPLv2+, compatible con la GPLv3 del proyecto.

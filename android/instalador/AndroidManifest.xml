@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Installer app of the Android port (android/PLAN_INSTALADOR.md): contains nothing from the game. It carries a compiler
+     (Termux's clang/lld), Python and the port's prebuilt runtime; the user picks their own ISO and decrypted EBOOT and the
+     game is built on the phone (CompilarService), then loaded from the app's storage by TTTActivity. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.tornax.tttrecomp"
+    android:versionCode="1"
+    android:versionName="0.1.0-alpha">
+
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="34" />
+    <uses-feature android:glEsVersion="0x00030002" android:required="true" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- reads the user's ISO/EBOOT by path and keeps the game data in /storage/emulated/0/TTTRecomp (or the chosen folder) -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <!-- the build: a foreground service with a progress notification, kept awake -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <application android:label="TTTRecomp"
+        android:allowBackup="false"
+        android:extractNativeLibs="true"
+        android:hardwareAccelerated="true">
+        <!-- see android/AndroidManifest.xml: keeps SDL_getenv from calling into Java -->
+        <meta-data android:name="SDL_ENV.TTT_APK" android:value="1" />
+
+        <activity android:name="local.tttrecomp.instalador.InstaladorActivity"
+            android:label="TTTRecomp"
+            android:theme="@android:style/Theme.Material"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- second icon: always opens the installer (rebuild, change files, read the progress) -->
+        <activity-alias android:name="local.tttrecomp.instalador.Instalar"
+            android:label="TTTRecomp: instalar"
+            android:targetActivity="local.tttrecomp.instalador.InstaladorActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <service android:name="local.tttrecomp.instalador.CompilarService"
+            android:foregroundServiceType="dataSync"
+            android:exported="false" />
+
+        <!-- the game, in its own process (SDL ends the process when the game quits) -->
+        <activity android:name="local.tttrecomp.port.TTTActivity"
+            android:label="TTTRecomp"
+            android:process=":juego"
+            android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+            android:alwaysRetainTaskState="true"
+            android:launchMode="singleInstance"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:preferMinimalPostProcessing="true"
+            android:exported="false" />
+    </application>
+</manifest>
