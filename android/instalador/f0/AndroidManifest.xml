@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- F0 of android/PLAN_INSTALADOR.md: throwaway test app (Termux's clang/lld/Python inside an ordinary app).
+     Contains nothing from the game. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="local.tttrecomp.f0"
+    android:versionCode="1"
+    android:versionName="f0">
+
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="34" />
+    <!-- only to write the report to /storage/emulated/0/TTTRecomp/f0.log and read optional test sources there -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+
+    <application android:label="TTTRecomp F0"
+        android:allowBackup="false"
+        android:extractNativeLibs="true">
+        <activity android:name="local.tttrecomp.f0.F0Activity"
+            android:label="TTTRecomp F0"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

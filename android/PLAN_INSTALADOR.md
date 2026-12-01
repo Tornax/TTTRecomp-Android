@@ -20,12 +20,29 @@ temprana.
 ## Fases
 
 ### F0. Prototipos de los riesgos (antes de nada)
-- [ ] clang/lld ejecutados desde una APK: binarios como `lib*.so` en `nativeLibraryDir` (exec permitido con
+
+Estado 2026-11-30: APK de prueba `android/instalador/f0/` (`build_f0.py` → `apk-tools/TTTRecompF0.apk`, 76 MB, copiada a
+`/sdcard/TTTRecomp/`). Lleva clang/lld/python de Termux como `libtc_*.so` (dependencias con nombre `lib*.so`, `patchelf`
+sin RUNPATH), `sysroot.zip` (cabeceras de ndk-sysroot + crt + `-resource-dir` de clang, 45 MB sin comprimir) y `python.zip`
+(biblioteca estándar sin tests/GUI; sin `_hashlib`/`_ssl`/sqlite/curses). Prueba A (clang/lld, enlace simbólico en files/bin
+para que lld vea `ld.lld` como argv[0]), B (`System.load` de lo enlazado en files/, solo lectura), C (Python + clang por
+subprocess), D opcional (`/sdcard/TTTRecomp/f0/cmds.txt`: compila `f_04.cpp`/`f_12.cpp` reales; en Termux 5,3 s / 17,2 s).
+Simulado en Termux con las mismas rutas relativas: todo bien.
+**Teléfono (2026-11-30, S25 Ultra, Android 17 / SDK 37, targetSdk 34): todo bien** (`/sdcard/TTTRecomp/f0.log`):
+clang/lld se ejecutan desde `nativeLibraryDir` (directos y por enlace simbólico en files/bin), compilan y enlazan;
+`System.load` de la biblioteca enlazada en files/ (marcada solo lectura) funciona y se llama; Python con los 40 módulos
+del pipeline y 4 compilaciones en paralelo por subprocess. Extraer sysroot + Python: 0,5 s. Compilar código real dentro
+de la app: `f_04.cpp` 1,8 s y `f_12.cpp` 8,9 s (en Termux 5,3 / 17,2 s: la app en primer plano tiene los núcleos grandes).
+No hizo falta bajar el targetSdk.
+Con `--sysroot` y `-resource-dir` explícitos clang no usa ninguna ruta de Termux (solo añade `-L/system/lib64`: enlaza
+contra las bibliotecas reales del sistema, como en Termux).
+
+- [x] clang/lld ejecutados desde una APK: binarios como `lib*.so` en `nativeLibraryDir` (exec permitido con
       `extractNativeLibs=true`), `LD_LIBRARY_PATH` para libLLVM y sus dependencias, `-resource-dir` y `--sysroot` explícitos
       (Termux tiene rutas fijas a `/data/data/com.termux/files/usr`). Compilar un hola mundo y un `f_*.cpp` de `generated/`.
-- [ ] `System.load` de un `libmain.so` enlazado por la propia app en `files/` (Android 14+: el archivo cargado debe ser de
+- [x] `System.load` de un `libmain.so` enlazado por la propia app en `files/` (Android 14+: el archivo cargado debe ser de
       solo lectura). Si falla con targetSdk 34, probar targetSdk 28 (permite exec y carga desde el directorio de datos).
-- [ ] Python embebido (`libpython` + biblioteca estándar recortada, `PYTHONHOME`) ejecutando `build_from_iso.py --until iso`.
+- [x] Python embebido (módulos y subprocess probados; el pipeline entero se prueba en F1/F2) (`libpython` + biblioteca estándar recortada, `PYTHONHOME`) ejecutando `build_from_iso.py --until iso`.
 
 ### F1. Separar el runtime del juego
 - [ ] Comprobar que el runtime no incluye nada derivado del EBOOT: hoy se compila con `-I generated/src`, así que hay que
