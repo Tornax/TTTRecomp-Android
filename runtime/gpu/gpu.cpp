@@ -2528,6 +2528,7 @@ struct Job {
     float vi[12], eye[3]; uint8_t sv, wsf;   // wsf: a BT3 water surface triangle (surf_draw), for the water mask
     int ag = -1;   // per-prim sums computed by the vertex workers (gv_agv)
     int gr = -1;   // GPU resident draw: its prim in gr_pt
+    uint8_t gmap = 0;   // a battle map prim drawn from its resident mesh (gr_try_map, not effects): depth bias at the draw (mzb_set)
 };
 static int surf_now = 0;
 
@@ -5333,6 +5334,7 @@ static std::unordered_map<uint64_t, FxSeen> fx_seen;
 static uint64_t fx_n[14];   // resident, vertices, by the list: indexed, few vertices, new, changing, refused state, build; all effect prims, 4 vertices, 5-23, 24+, their vertices
 static int fx_var = -1;
 static bool fx_on() { if (fx_var < 0) { const char* e = getenv("TTT_NATIVE_FX"); fx_var = e && *e ? atoi(e) : 1; } return fx_var > 0; }
+static bool fx_zw() { static int v = -1; if (v < 0) { const char* e = getenv("TTT_NATIVE_FX_ZW"); v = e && *e ? atoi(e) : 0; } return v > 0; }   // 1: depth-writing effects resident too (before)
 static bool fx_elig(const Fmt& fm, int n) {   // a static unweighted 3D prim outside the map list (effects): resident mesh after two equal frames
     if (fm.wt || fm.through || !fm.pos || nf_in || toon_now || fig_now || psp_ge_map_scope()) return false;
     fx_n[8]++; fx_n[n <= 4 ? 9 : n < 24 ? 10 : 11]++; fx_n[12] += (uint64_t)n;
@@ -5347,6 +5349,9 @@ static bool fx_elig(const Fmt& fm, int n) {   // a static unweighted 3D prim out
     if (!fx_on() || gr_mode() <= 0 || !mg_on()) return false;
     if (fm.idx) { fx_n[2]++; return false; }
     if (n < 24) { fx_n[3]++; return false; }
+    // depth-writing effects (shore foam ribbons on Mountain Road): their short pieces (n < 24) go by the list, and the two paths
+    // round depth differently where the pieces meet or overlap -> specks and lines in motion. They stay whole on the list.
+    if ((R[0x23] & 1) && !(R[0xE7] & 1) && !fx_zw()) { fx_n[6]++; return false; }
     const bool c[19] = {dual2(), split_pass != 0, split_hud != 0, hud_code != 0, view2d_on, pnl_on, m3_mode, cap_on, cap_zoom, rm_zoom, rm_fit, sm_on, lt_drop, bf_side >= 0, sz_dbg != 0, cap_dg != 0, surf_now != 0, false, (R[0xC0] & 3) == 2};
     for (int k = 0; k < 19; k++) if (c[k]) { fx_n[6]++; return false; }
     if (fb().width < 480) { fx_n[6]++; return false; }
@@ -5570,7 +5575,7 @@ static bool gr_try_map(const Fmt& fm, int type, int n, TexState& e, float sw, fl
     memcpy(t.vi, view_inv, sizeof(t.vi)); memcpy(t.eye, proj_eye, sizeof(t.eye)); t.sv = (uint8_t)split_now; t.wsf = 0; t.back = (uint8_t)ef_now;
     t.x0 = (int)base; t.x1 = (int)g->nu; t.y0 = (int)ib; t.y1 = (int)ni;
     t.st_tex = tex_state_index(e);
-    t.gr = (int)pi;
+    t.gr = (int)pi; t.gmap = fx ? 0 : 1;
     t.ag = (int)gv_agv.size(); gv_agv.push_back(a);
     gr_jobs.push_back((int)queue.size());
     queue.push_back(t);

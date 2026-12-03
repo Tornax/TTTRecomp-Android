@@ -1447,6 +1447,25 @@ static std::vector<GrUp> gr_up;
 static std::vector<int> gr_jobs;
 static std::vector<VtxGL> gr_ref;
 static std::vector<float> gr_smp;   // per prim samples: view position and vertex weight (water)
+// battle map prims drawn from their resident meshes (Job::gmap) get a small depth bias away from the camera: the transform pass
+// rounds their depth unlike the list path, and what the game draws over the map by the list (river water along the banks) fought
+// with it in specks and lines that move with the camera (TTT_MAP_ZBIAS = factor,units; 0 = off)
+static float mzb_f = 1.0f, mzb_u = 4.0f; static int mzb_on = 0; static GLenum mzb_df = 0;
+static void mzb_read() {
+    static int n = 0; static bool lg = false;
+    if ((n++ & 255) && !ab_live()) return;
+    const char* e = getenv("TTT_MAP_ZBIAS"); mzb_f = 1.0f; mzb_u = 4.0f;
+    if (e && *e) { float f = 0, u = 0; int k = sscanf(e, "%f,%f", &f, &u); mzb_f = k >= 1 ? f : 0; mzb_u = k >= 2 ? u : k >= 1 && f != 0 ? 4.0f : 0; }
+    if (!lg) { lg = true; printf("mapa: desplazamiento de profundidad de los grupos residentes %.2f, %.2f\n", mzb_f, mzb_u); }
+}
+static void mzb_set(int on) {
+    if (on && mzb_f == 0 && mzb_u == 0) on = 0;
+    if (!on) { if (mzb_on) glDisable(GL_POLYGON_OFFSET_FILL); mzb_on = 0; return; }
+    float s = gls.df == GL_GEQUAL || gls.df == GL_GREATER ? -1.0f : 1.0f;   // farther: a larger depth, or a smaller one with a reversed test
+    glPolygonOffset(s * mzb_f, s * mzb_u);
+    if (!mzb_on) glEnable(GL_POLYGON_OFFSET_FILL);
+    mzb_on = 1; mzb_df = gls.df;
+}
 static std::vector<uint32_t> gr_so, gr_sn;
 static uint32_t gr_nv = 0, gr_np = 0, gr_nc = 0, gr_mcap = 0, gr_pcap = 0;
 static uint64_t gr_cgen = 0;
@@ -5903,6 +5922,7 @@ static void glr_flush_queue() {
     { static int id = perf_sub_id("vaciado: subida"); perf_sub_add(id, gvu1 - gvu0); }
     bool scr_fade = gsn.scr_fade;   // a screen fade slot of the game is drawing (read when packing: pk_snap)
     uint64_t fl_cp = 0, fl_dr = 0, fl_mx = 0, wj_c = 0, wj_s[8] = {0, 0, 0, 0, 0, 0, 0, 0}; size_t wj_i = 0;
+    mzb_read(); if (mzb_on) mzb_set(0);
     for (size_t i = 0; i < queue.size(); i++) {
         const Job& t = queue[i];
         uint64_t jsg[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -5958,6 +5978,7 @@ static void glr_flush_queue() {
         }
         if (ljt_.t0) { ljt_.ex = cp_tj[0] + cp_tj[1] + cp_tj[2] + cp_tj[3] + cp_tj[7] - ljp; cp_lj[2] += perf_clock() - ljt_.t0 - ljt_.ex; }
         jsg[0] = perf_clock() - wjt_.t0;
+        { int gm = t.gmap && t.d3; if (gm != mzb_on) { glr_draw_batch(); st_prev = 0xFFFFFFFFu; mzb_set(gm); } }   // map bias: its own batches
         if (t.st_tex != st_prev && glr_mt_try(st_prev, t.st_tex, t, mainw, battle)) st_prev = t.st_tex;
         if (t.st_tex != st_prev) {
             if (ljt_.t0) lj_cmp(st_prev, t.st_tex);
@@ -6071,6 +6092,7 @@ static void glr_flush_queue() {
             mesh_on = mesh;
         }
         if (surf != surf_mask) { glr_draw_batch(); glDepthMask(surf ? GL_FALSE : (GLboolean)e.zwrite); surf_mask = surf; }
+        if (mzb_on && gls.df != mzb_df) { glr_draw_batch(); mzb_set(1); }   // the bias follows the depth test direction
         if (WAT_HIDE > 0 && wat_cam[0] && issurf) continue;   // diagnostic: no surface while the camera is under
         if (e.cleared) {
             int r = (int)((t.col_flat >> 24) & 0xFF);
@@ -6296,6 +6318,7 @@ static void glr_flush_queue() {
             }
         }
     }
+    if (mzb_on) { glr_draw_batch(); mzb_set(0); }
     glr_lite_keep = false; if (glr_lite && gls.prog == glr_lite) glUseProgram(glr_prog);
     gq_seg(4);
     uint64_t gvu2 = perf_clock(); gv_t[6] += gvu2 - gvu1;

@@ -121,6 +121,7 @@ typedef struct __GLsync* GLsync;
 #define GL_EQUAL 0x0202
 #define GL_DEPTH_FUNC 0x0B74
 #define GL_GREATER 0x0204
+#define GL_POLYGON_OFFSET_FILL 0x8037
 #define GL_NOTEQUAL 0x0205
 #define GL_GEQUAL 0x0206
 #define GL_SRC_COLOR 0x0300
@@ -172,6 +173,7 @@ typedef struct __GLsync* GLsync;
     X(void,   glBlendFunc,             (GLenum, GLenum)) \
     X(void,   glDepthFunc,             (GLenum)) \
     X(void,   glDepthMask,             (GLboolean)) \
+    X(void,   glPolygonOffset,         (GLfloat, GLfloat)) \
     X(void,   glColorMask,             (GLboolean, GLboolean, GLboolean, GLboolean)) \
     X(void,   glCullFace,              (GLenum)) \
     X(void,   glStencilFunc,           (GLenum, GLint, GLuint)) \
