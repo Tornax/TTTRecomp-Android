@@ -5379,7 +5379,6 @@ static std::unordered_map<uint64_t, FxSeen> fx_seen;
 static uint64_t fx_n[14];   // resident, vertices, by the list: indexed, few vertices, new, changing, refused state, build; all effect prims, 4 vertices, 5-23, 24+, their vertices
 static int fx_var = -1;
 static bool fx_on() { if (fx_var < 0) { const char* e = getenv("TTT_NATIVE_FX"); fx_var = e && *e ? atoi(e) : 1; } return fx_var > 0; }
-static bool fx_zw() { static int v = -1; if (v < 0) { const char* e = getenv("TTT_NATIVE_FX_ZW"); v = e && *e ? atoi(e) : 0; } return v > 0; }   // 1: depth-writing effects resident too (before)
 static bool fx_elig(const Fmt& fm, int n) {   // a static unweighted 3D prim outside the map list (effects): resident mesh after two equal frames
     if (fm.wt || fm.through || !fm.pos || nf_in || toon_now || fig_now || psp_ge_map_scope()) return false;
     fx_n[8]++; fx_n[n <= 4 ? 9 : n < 24 ? 10 : 11]++; fx_n[12] += (uint64_t)n;
@@ -5396,7 +5395,7 @@ static bool fx_elig(const Fmt& fm, int n) {   // a static unweighted 3D prim out
     if (n < 24) { fx_n[3]++; return false; }
     // depth-writing effects (shore foam ribbons on Mountain Road): their short pieces (n < 24) go by the list, and the two paths
     // round depth differently where the pieces meet or overlap -> specks and lines in motion. They stay whole on the list.
-    if ((R[0x23] & 1) && !(R[0xE7] & 1) && !fx_zw()) { fx_n[6]++; return false; }
+    if ((R[0x23] & 1) && !(R[0xE7] & 1)) { fx_n[6]++; return false; }
     const bool c[19] = {dual2(), split_pass != 0, split_hud != 0, hud_code != 0, view2d_on, pnl_on, m3_mode, cap_on, cap_zoom, rm_zoom, rm_fit, sm_on, lt_drop, bf_side >= 0, sz_dbg != 0, cap_dg != 0, surf_now != 0, false, (R[0xC0] & 3) == 2};
     for (int k = 0; k < 19; k++) if (c[k]) { fx_n[6]++; return false; }
     if (fb().width < 480) { fx_n[6]++; return false; }

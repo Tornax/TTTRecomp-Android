@@ -1332,7 +1332,6 @@ static bool glr_st_lite = false;   // the current state has no CLUT target, soft
 static float glr_bolt_w = 0.0f, glr_chg_x = 0.0f;
 static long glr_lite_n = 0, glr_draw_n = 0, glr_clr_n = 0; static double glr_a0_px = 0;
 static int glr_clr_var = -1, glr_a0_var = -1;
-static bool glr_clr_strips() { static int v = -2; if (v == -2 || ab_live()) { const char* e = getenv("TTT_CLR_STRIPS"); v = !(e && *e == '0'); } return v > 0; }   // runs of clear sprites tiling the scissor: one glClear
 static bool glr_clr_on() { if (glr_clr_var < 0) { const char* e = getenv("TTT_GL_CLEAR"); glr_clr_var = e && *e ? atoi(e) : 1; } return glr_clr_var > 0; }   // clear-mode sprites covering the scissor become glClear
 static bool glr_a0_on() { if (glr_a0_var < 0) { const char* e = getenv("TTT_SKIP_A0"); glr_a0_var = e && *e ? atoi(e) : 1; } return glr_a0_var > 0; }   // alpha-blended 2D draws with alpha 0 everywhere are not drawn
 static double gq_px[GQ_N]; static long gq_dn[GQ_N];   // fragments (Mpx, before depth/alpha test) and draws per zone
@@ -1388,7 +1387,6 @@ static void gq_area(int cat, const VtxGL* v, const uint32_t* idx, size_t n) {
 }
 static bool glr_vtx_plain(const VtxGL* v, size_t n, bool ki = true) {
     bool lk = ki && glr_lite_ki;
-    if (lk && ab_live()) { const char* e = getenv("TTT_LITE_KI"); lk = !(e && *e == '0'); }   // A/B runs flip it live
     for (size_t i = 0; i < n; i++) {
         const VtxGL& g = v[i];
         if (g.tl > -2.0f || g.wet > 0.0f || (g.pf > 0.5f && !lk) || (g.pf > 0.2f && glr_chg_x > 0.0f) || g.wd > -9000.0f || (g.tf > 0.5f && (glr_bolt_w != 0.0f || g.ext != 0u))) return false;
@@ -1724,8 +1722,7 @@ static bool glr_init() {
         gl_pu1i(glr_lite, glGetUniformLocation(glr_lite, "tex0"), 0);
         gl_pu4f = (T_pu4f)gl_proc("glProgramUniform4f"); gl_pu4fv = (T_pu4fv)gl_proc("glProgramUniform4fv");
         gll_tpx = glGetUniformLocation(glr_lite, "toon_px"); gll_fxlp = glGetUniformLocation(glr_lite, "fx_lp"); gll_fxlc = glGetUniformLocation(glr_lite, "fx_lc"); gll_kia = glGetUniformLocation(glr_lite, "ki_a"); gll_kicut = glGetUniformLocation(glr_lite, "ki_cut"); gll_kiq = glGetUniformLocation(glr_lite, "ki_q");
-        const char* e = getenv("TTT_LITE_KI");
-        glr_lite_ki = gl_pu4f && gl_pu4fv && gll_tpx >= 0 && gll_fxlp >= 0 && gll_fxlc >= 0 && !(e && *e == '0');
+        glr_lite_ki = gl_pu4f && gl_pu4fv && gll_tpx >= 0 && gll_fxlp >= 0 && gll_fxlc >= 0;
         if (gl_pu4f) gl_pu4f(glr_lite, gll_tpx, 0.0f, 0.0f, 0.0f, 0.0f);
         gl_pu1i(glr_lite, glGetUniformLocation(glr_lite, "pal0"), 1);
         gll_clut = glGetUniformLocation(glr_lite, "lt_clut"); gll_fmt = glGetUniformLocation(glr_lite, "lt_fmt"); gll_desp = glGetUniformLocation(glr_lite, "lt_desp"); gll_masc = glGetUniformLocation(glr_lite, "lt_masc"); gll_soft = glGetUniformLocation(glr_lite, "lt_soft"); gll_bl = glGetUniformLocation(glr_lite, "lt_bl"); gll_pkx = glGetUniformLocation(glr_lite, "lt_pkx"); gll_pky = glGetUniformLocation(glr_lite, "lt_pky");
@@ -1952,7 +1949,7 @@ static void glr_tex_par(const TexState& e, int use, bool soft) {   // sampling p
 
 static DestGL* cap_main = nullptr;   // the screen of the capture under way (gpu.cpp cap_*)
 
-// soft shadow occupancy (TTT_SHADOW_OCC=0 = off): one R8 texel per 8x8 block of the silhouette target, 1 where any texel has the
+// soft shadow occupancy: one R8 texel per 8x8 block of the silhouette target, 1 where any texel has the
 // shadow bit (the same test as bit_at). Built before the shadow draw, again when something drew into the target or on a new frame
 #ifndef GL_R8
 #define GL_R8 0x8229
@@ -1963,11 +1960,6 @@ static DestGL* cap_main = nullptr;   // the screen of the capture under way (gpu
 static GLuint occ_prog = 0, occ_vao = 0, occ_fbo = 0, occ_tex = 0; static GLint occ_u[5];
 static int occ_w = 0, occ_h = 0, occ_key[3] = {-1, -1, -1}; static uint32_t occ_fno = 0xFFFFFFFFu; static long occ_builds = 0;
 static uint32_t toon_fno_get();
-static bool sh_occ_on() {
-    static int v = -1, n = 0;
-    if (v < 0 || ab_live() || (n++ & 255) == 0) { const char* e = getenv("TTT_SHADOW_OCC"); v = !(e && *e == '0'); }
-    return v > 0;
-}
 static bool sh_occ_build(GLuint src, int w, int h, int rtfmt, int desp, int masc, int sg) {
     int ow = (w + 7) / 8, oh = (h + 7) / 8;
     if (src == occ_src && !occ_dirty && occ_fno == toon_fno_get() && occ_key[0] == rtfmt && occ_key[1] == desp && occ_key[2] == masc && ow == occ_w && oh == occ_h) return true;
@@ -1997,7 +1989,7 @@ static bool sh_occ_build(GLuint src, int w, int h, int rtfmt, int desp, int masc
         glGenVertexArrays(1, &occ_vao);
         occ_u[0] = glGetUniformLocation(occ_prog, "src"); occ_u[1] = glGetUniformLocation(occ_prog, "rt_fmt");
         occ_u[2] = glGetUniformLocation(occ_prog, "clut_desp"); occ_u[3] = glGetUniformLocation(occ_prog, "clut_masc"); occ_u[4] = glGetUniformLocation(occ_prog, "sg");
-        printf("sombra: mapa de ocupacion de la silueta activo (TTT_SHADOW_OCC=0 lo apaga)\n");
+        printf("sombra: mapa de ocupacion de la silueta activo\n");
     }
     if (!occ_tex || ow != occ_w || oh != occ_h) {
         if (!occ_tex) glGenTextures(1, &occ_tex);
@@ -2300,11 +2292,10 @@ static void glr_state(const TexState& e) {
         glm_1f(glu_pkx, pf_kx); glm_1f(glu_pky, pf_ky);
         glm_1i(glu_softbl, (SH_BL >= 2 || (SH_BL == 1 && scale_int() < 2)) ? 1 : 0);   // bilinear taps only at x1: at x2+ the silhouette is already fine
         int sgv = -1;
-        if (soft && use == 2 && !pfb) {   // channel and bit of the silhouette bit for textureGather (4444 and 8888 targets; TTT_SHADOW_GATHER=0 = per texel)
-            const char* g = getenv("TTT_SHADOW_GATHER"); int gv = g && *g ? atoi(g) : 1;
+        if (soft && use == 2 && !pfb) {   // channel and bit of the silhouette bit for textureGather (4444 and 8888 targets)
             int b = (int)((e.clutf >> 2) & 0x1F), cmb = 0; while (cmb < 8 && !((cm >> cmb) & 1)) cmb++; b += cmb;
             int ch = -1, bit = 0;
-            if (gv && gl_is_es() && cm && !(cm & (cm - 1))) {
+            if (gl_is_es() && cm && !(cm & (cm - 1))) {
                 if (e.gltex_rtfmt == 2 && b < 16) { ch = b >> 2; bit = 4 + (b & 3); }
                 else if (e.gltex_rtfmt == 3 && b < 32) { ch = b >> 3; bit = b & 7; }
             }
@@ -2313,7 +2304,7 @@ static void glr_state(const TexState& e) {
         }
         {   // occupancy map: only with clamped coordinates (repeat would wrap the taps into other blocks)
             int occ = 0;
-            if (soft && use == 2 && !pfb && (e.wrap & 1) && (e.wrap & 0x100) && sh_occ_on()) {
+            if (soft && use == 2 && !pfb && (e.wrap & 1) && (e.wrap & 0x100)) {
                 int tw = 0, th = 0; for (int i = 0; i < glr_dest_made; i++) if (glr_dest[i].tex == tx) { tw = glr_dest[i].w; th = glr_dest[i].h; break; }
                 if (tw > 0 && sh_occ_build(tx, tw, th, e.gltex_rtfmt, (int)((e.clutf >> 2) & 0x1F), (int)((e.clutf >> 8) & 0xFF), sgv)) occ = 1;
             }
@@ -2815,7 +2806,7 @@ static FxState fx;
 static double fx_fx[9], fx_fy[9], fx_fn[9], fx_px[9], fx_py[9], fx_pn[9];
 // bloom alone (no wobble, blur, shake, lines, aberration or impact frame this frame): the glow is blended over the target
 // (soft: screen blend 1-(1-c)(1-g) = ONE, ONE_MINUS_SRC_COLOR; quarter bloom: add), without the screen copy and the full
-// effects shader (TTT_FX_FASTBLOOM=0 = always the full pass)
+// effects shader
 static const char* FXC_FS =
     "#version 330 core\n"
     "uniform sampler2D glow; uniform vec4 wr; uniform float bk; out vec4 o;\n"
@@ -2923,10 +2914,8 @@ static bool fx_bloom_make(int w, int h) {
 static GLuint fx_pst[2][8], fx_psf[2][8]; static int fx_psw[2] = {0, 0}, fx_psh[2] = {0, 0}, fx_psn[2] = {0, 0}; static int fx_pk_ok = -1;
 static bool fx_pyr_make(int w, int h) {   // soft bloom: half size bright pass and a dual filter pyramid down to ~16 px (16-bit float)
     if (!fx_bloom_make(std::max(w / 4, 1), std::max(h / 4, 1))) return false;
-    // packed float (11/11/10 bits, half the bandwidth of RGBA16F; the glow has no alpha and never goes negative). TTT_BLOOM_FMT=16: RGBA16F
-    static int fv = -1;
-    if (fv < 0 || ab_live()) { const char* fe = getenv("TTT_BLOOM_FMT"); fv = fe && atoi(fe) == 16 ? 16 : 11; }
-    int set = fv == 16 || fx_pk_ok == 0 ? 0 : 1;
+    // packed float (11/11/10 bits, half the bandwidth of RGBA16F; the glow has no alpha and never goes negative); RGBA16F where it cannot be drawn into
+    int set = fx_pk_ok == 0 ? 0 : 1;
     if (fx_psw[set] != w || fx_psh[set] != h) {
         if (fx_psn[set]) { glDeleteFramebuffers(fx_psn[set], fx_psf[set]); glDeleteTextures(fx_psn[set], fx_pst[set]); }
         int n = 0, lw = w / 2, lh = h / 2;
@@ -3266,7 +3255,7 @@ static const char* ATM_FS =
     "  o = vec4(min(c, vec3(1.0)), 1.0);\n"
     "}\n";
 static GLuint at_prog = 0, at_vao = 0, at_dfbo = 0, at_dtex = 0, at_fbo[8] = {}, at_tex[8] = {}, at_sfbo[2] = {0, 0}, at_stex[2] = {0, 0};
-// ATM_FS variants (TTT_ATM_SPEC=0: always the full shader): only the parts this frame can reach are compiled. Uniform
+// ATM_FS variants (the full shader where a variant fails to build): only the parts this frame can reach are compiled. Uniform
 // branches cost little to skip, but the whole shader's register need (water, rain reflections, flames, flare) limited how
 // many pixels the GPU kept in flight. Bits: 1 water, 2 rain, 4 pan blur, 8 haze, 16 flames, 32 flare; 63 = everything.
 // 64: the main pass reads its own pixel by framebuffer fetch (GLES with the extension, no water/rain/pan blur/haze: those read
@@ -3289,8 +3278,6 @@ static void at_locs(AtVar& v) {
     for (int i = 0; i < 39; i++) v.u[i] = glGetUniformLocation(v.p, AT_UNOM[i]);
     v.cut = glGetUniformLocation(v.p, "cutm"); v.fbb = glGetUniformLocation(v.p, "fbb");
 }
-static int at_spec_var = -1;
-static bool at_spec_on() { if (at_spec_var < 0 || ab_live()) { const char* e = getenv("TTT_ATM_SPEC"); at_spec_var = !(e && *e == '0'); } return at_spec_var > 0; }
 static GLint at_ucut = -1, at_ufbb = -1;
 static GLint at_u[39];
 static std::set<int> at_bad;   // variants that failed to build: the full program from then on
@@ -3300,7 +3287,7 @@ static bool at_fbf_ok() { return gl_fbfetch(); }
 static bool at_fbf_ok() { return false; }
 #endif
 static GLuint at_variant(int k) {   // binds the variant's uniform locations into at_u; falls back to the full program
-    if (!at_spec_on() || at_bad.count(k)) k = AT_ALL;
+    if (at_bad.count(k)) k = AT_ALL;
     auto it = at_vars.find(k);
     if (it == at_vars.end()) {
         auto t0 = std::chrono::steady_clock::now();
@@ -3631,7 +3618,7 @@ static void atm_pass(DestGL* d, int w, int h) {
     {   // the parts of the shader this frame can reach (conservative: a bit on only keeps code)
         bool nsc = at_sun[2] > 0.5f && at_sun[0] > -0.15f * w && at_sun[0] < 1.15f * w && at_sun[1] > -0.15f * h && at_sun[1] < 1.15f * h;
         at_k = (wson ? 1 : 0) | (rson ? 2 : 0) | (at_pan[1] > 0.0f ? 4 : 0) | (psp_map_haze[9] && (psp_map_haze[0] & 1) ? 8 : 0) | (spk_any ? 16 : 0) | (gm == 2 && nsc ? 32 : 0);
-        if (!(at_k & 15) && !atb && !d->mfbo && at_spec_on() && at_fbf_ok()) at_k |= 64;
+        if (!(at_k & 15) && !atb && !d->mfbo && at_fbf_ok()) at_k |= 64;
     }
     glActiveTexture(GL_TEXTURE0 + 4);
     GLuint src = atb || (at_k & 64) ? d->tex : glr_copy_fb(d);
@@ -4188,8 +4175,7 @@ static void wat_pass(DestGL* d, int x0, int y0, int w, int h, float wave) {
     struct AtT { uint64_t t = 0; ~AtT() { if (t) cp_at[3] += perf_clock() - t; } } att_;
     bool fast = false;
     {
-        const char* e = getenv("TTT_FX_FASTBLOOM");
-        fast = !(e && *e == '0') && FX_BLOOM > 0 && wave <= 0 && !gfxw_now && fx.ab <= 0 && fx.lines <= 0 && !fx.imode && fx.rush <= 0 && !(fx.dash * FX_SPEEDK > 0) && fx.shx == 0.0f && fx.shy == 0.0f;
+        fast = FX_BLOOM > 0 && wave <= 0 && !gfxw_now && fx.ab <= 0 && fx.lines <= 0 && !fx.imode && fx.rush <= 0 && !(fx.dash * FX_SPEEDK > 0) && fx.shx == 0.0f && fx.shy == 0.0f;
         if (fast && !fxc_prog) {
             fxc_prog = gl_program(WAT_VS, FXC_FS);
             if (!fxc_prog) { printf("fx: no pude preparar el programa del bloom rapido\n"); fxc_prog = 0xFFFFFFFFu; }
@@ -5889,8 +5875,7 @@ static void glr_flush_queue() {
         glUniform4fv(glu_fxlp, 4, lp);
         float ka[4] = {0, 0, 0, 0};   // the most each light can add to a channel (wr <= 1, 0.35 + 0.65*c <= 1, before the gain's clamp)
         for (int j = 0; j < 4; j++) if (lc[j * 4 + 3] > 0) ka[j] = lc[j * 4 + 3] * std::max(std::max(lc[j * 4], lc[j * 4 + 1]), lc[j * 4 + 2]) * FX_VFXGAIN;
-        static float kcut = 0.5f / 255.0f; static int kn = 0;
-        if ((kn++ & 255) == 0 || ab_live()) { const char* e = getenv("TTT_KI_CUT"); kcut = e && *e ? (float)atof(e) / 255.0f : 0.5f / 255.0f; }   // in steps of 1/255; 0 = every pixel
+        const float kcut = 0.5f / 255.0f;   // half a step of 8 bits
         if (glu_kia >= 0) { glUniform4fv(glu_kia, 1, ka); glUniform1f(glu_kicut, kcut); }
         if (glr_lite_ki && gll_kia >= 0) { gl_pu4f(glr_lite, gll_kia, ka[0], ka[1], ka[2], ka[3]); gl_pu1f(glr_lite, gll_kicut, kcut); }
         // the same bound as one vector expression per pixel: rr + |P - p|^2 = (rr + |P|^2) - 2 P.p + |p|^2 for the 4 lights at once,
@@ -6401,7 +6386,6 @@ static void glr_flush_queue() {
             bool hgr = t.gr >= 0;
             static int mgl = -1; if (mgl < 0) { const char* e = getenv("TTT_MG_LITE"); mgl = e && *e ? atoi(e) : 1; }
             bool glk = glr_lite_ki;   // the light program also does the ki light on the map (port): ki-lit groups keep it, as in glr_vtx_plain
-            if (glk && ab_live()) { const char* e = getenv("TTT_LITE_KI"); glk = !(e && *e == '0'); }
             auto gplain = [&](const Job& q) {   // a static map group: the per-vertex flags of the lite check come from its row
                 if (q.gr < 0 || q.toon || q.fig || mgl <= 0) return false;
                 const float* P = gr_pt.data() + (size_t)q.gr * GR_PT * 4;
@@ -6476,7 +6460,7 @@ static void glr_flush_queue() {
             float ex = (float)(e.sx1 + 1), ey = (float)(e.sy1 + 1);
             bool cover = x0 <= (float)sx0 && y0 <= (float)sy0 && x1 >= ex && y1 >= ey;
             size_t clast = i;
-            if (!cover && glr_clr_strips()) {   // the game clears the screen in 32 px columns: a run of clear sprites with the same state, colour and
+            if (!cover) {   // the game clears the screen in 32 px columns: a run of clear sprites with the same state, colour and
                 // depth that tiles the scissor between them is one clear too (drawn, a tiler first loads the old colour, depth and stencil)
                 bool colv = x0 <= (float)sx0 && y0 <= (float)sy0 && y1 >= ey, rowh = x0 <= (float)sx0 && y0 <= (float)sy0 && x1 >= ex;
                 float cx = x1, cy = y1;

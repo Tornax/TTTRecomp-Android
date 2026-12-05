@@ -234,6 +234,11 @@ El usuario prefiere terminarla del todo, pensando en un posible modo de 120 fps.
 - [ ] Nombre del rival sobre su barra pequeña: arreglado, falta verlo en el teléfono (con upstream llega su propio arreglo).
 - [ ] Volver de segundo plano con el juego vivo (registro `ciclo:`): en el último registro el sistema cerró la app.
 - [ ] Mando Bluetooth genérico del usuario (`gamecontrollerdb.txt`, `input: mapeo supuesto`).
+- [x] Limpieza (2026-12-05): quitados los interruptores A/B de optimizaciones ya decididas, con su valor por defecto fijo:
+      `TTT_LITE_KI`, `TTT_KI_CUT`, `TTT_CLR_STRIPS`, `TTT_BLOOM_FMT`, `TTT_FX_FASTBLOOM`, `TTT_SHADOW_GATHER`, `TTT_SHADOW_OCC`,
+      `TTT_ATM_SPEC`, `TTT_NATIVE_FX_ZW` (las menciones en notas antiguas son historia). Se quedan como salida de emergencia en
+      GPUs no probadas (se pueden poner en `graphics.cfg`): hilo GE, GL asíncrono, `TTT_VRING`, `TTT_GLES`, `TTT_FBFETCH`,
+      `TTT_MAP_ZBIAS`, `TTT_GLDEBUG`/`TTT_GLGUARD`; y las herramientas de medida `TTT_AB*`, `TTT_NATIVE_EGL*`, `TTT_GPU_PROF`.
 - [x] Asignar teclas/botones desde el menú táctil (2026-12-05): Controles > Táctil (más vibración del mando: intensidad y
       prueba), Combate, Especiales, Menús, Historia. Fila «Asignaciones de»: mando o teclado y ratón (por defecto el mando si
       hay uno). Tocar una fila (o Aceptar) espera el botón que la sustituye; «+» (o derecha) añade, «-» (o izquierda) quita la
