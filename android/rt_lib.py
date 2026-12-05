@@ -6,12 +6,13 @@
 #   libmain.so = game objects + --whole-archive libtttrt.a + libSDL2.so (+ libc++_shared, libandroid-execinfo, libdl, liblog)
 # The source list comes from the Makefile template in recompiler/generator.py, so it follows upstream's changes.
 #   rt_lib.py SDL_SRC OUT_DIR [-j N] [--cxx "clang++ ..."]   (normally called from build_apk.py / the installer build)
-import argparse, concurrent.futures, os, re, shutil, subprocess, sys
+import argparse, concurrent.futures, glob, os, re, shutil, subprocess, sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 RT = os.path.join(ROOT, 'runtime')
-# compile flags of the runtime inside an app (TTT_APK: SDLActivity entry point, data folder from TTT_DATA_DIR)
-RT_FLAGS = ['-O2', '-std=c++17', '-fno-strict-aliasing', '-w', '-fPIC', '-fno-emulated-tls', '-DTTT_SDL=1', '-DTTT_APK=1']
+# compile flags of the runtime inside an app (TTT_APK: SDLActivity entry point, data folder from TTT_DATA_DIR; TTT_CURL:
+# online play and the mod library over libcurl, net/online_curl.inc)
+RT_FLAGS = ['-O2', '-std=c++17', '-fno-strict-aliasing', '-w', '-fPIC', '-fno-emulated-tls', '-DTTT_SDL=1', '-DTTT_APK=1', '-DTTT_CURL=1']
 JUICE_FLAGS = ['-x', 'c', '-O2', '-w', '-fPIC', '-DJUICE_STATIC', '-DNO_SERVER']
 # (the game's translated code is compiled on the phone by tools/build_from_iso.py, build_app)
 
@@ -37,13 +38,25 @@ def build(sdl_src, out, cxx=('clang++',), jobs=2, log=print):
     inc = ['-I' + RT, '-I' + os.path.join(sdl_src, 'include')]
     # backtrace() (crash log): bionic has it only from API 33; Termux's libandroid-execinfo provides it (the APK carries
     # its .so). Only its header is needed here, alone, so nothing else from Termux's include folder leaks in.
-    ei = os.path.join(os.environ.get('PREFIX', '/data/data/com.termux/files/usr'), 'include', 'execinfo.h')
+    # libcurl's headers likewise (the library itself travels in the APK, android/build_apk.py and the installer)
+    pre = os.path.join(os.environ.get('PREFIX', '/data/data/com.termux/files/usr'), 'include')
+    ei, cu = os.path.join(pre, 'execinfo.h'), os.path.join(pre, 'curl')
+    if not os.path.isfile(os.path.join(cu, 'curl.h')):
+        sys.exit('rt_lib: faltan las cabeceras de libcurl (pkg install libcurl)')
+    os.makedirs(os.path.join(out, 'inc'), exist_ok=True)
+    shutil.copytree(cu, os.path.join(out, 'inc', 'curl'), dirs_exist_ok=True)
     if os.path.isfile(ei):
-        os.makedirs(os.path.join(out, 'inc'), exist_ok=True)
         shutil.copy(ei, os.path.join(out, 'inc', 'execinfo.h'))
-        inc.append('-I' + os.path.join(out, 'inc'))
+    inc.append('-I' + os.path.join(out, 'inc'))
     newest_hdr = max(os.path.getmtime(os.path.join(d, f)) for d, _, fs in os.walk(RT) for f in fs
                      if f.endswith(('.h', '.inc', '.hpp')))
+    # objects built with other flags or another compiler line are stale too (dates alone would keep them)
+    stamp = os.path.join(obj, 'flags.txt')
+    want = ' '.join(list(cxx) + RT_FLAGS + JUICE_FLAGS)
+    if not os.path.isfile(stamp) or open(stamp).read() != want:
+        for f in glob.glob(os.path.join(obj, '*.o')):
+            os.remove(f)
+        open(stamp, 'w').write(want)
     jobs_l = []
     for name, src in sources():
         s, o = os.path.join(RT, src), os.path.join(obj, name + '.o')

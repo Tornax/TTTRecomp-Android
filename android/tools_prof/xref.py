@@ -1,6 +1,6 @@
 # xref.py: approximate call graph + global-variable use of gpu.cpp (with gpu_gl.h and its other includes inlined)
 import re, sys, json, collections, os
-R = os.path.expanduser('~/game2/TTTRecomp/runtime/')
+R = os.path.expanduser('~/CLAUDE-PROYECTOS/game2/TTTRecomp/runtime/')
 def load(p, seen=set()):
     out = []
     for line in open(p, encoding='utf-8', errors='replace'):

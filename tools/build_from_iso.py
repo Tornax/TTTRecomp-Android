@@ -439,6 +439,13 @@ def build(a, root):
         # Android (Termux): native thread_local instead of the emulated one (a function call per access); Android 10+
         if 'android' in subprocess.run(['clang', '-dumpmachine'], capture_output=True, text=True).stdout:
             flags += ' -fno-emulated-tls'
+        # online play and the mod library over libcurl (runtime/net/online_curl.inc), when libcurl is installed
+        try:
+            cf, lf = (subprocess.check_output(['pkg-config', x, 'libcurl'], text=True, stderr=subprocess.DEVNULL).strip() for x in ('--cflags', '--libs'))
+            flags += ' -DTTT_CURL=1 ' + cf
+            libs += ' ' + lf
+        except Exception:
+            say('compilar: sin libcurl (pkg-config libcurl): el juego online y la biblioteca de mods quedan fuera')
         run([make, '-C', src, 'tttrecomp', 'CXXFLAGS=' + flags, 'RTFLAGS=' + flags, 'LIBS=' + libs, '-j%d' % a.jobs], root, 'compilar', count)
         say('@avance %d %d' % (total, total))
         return

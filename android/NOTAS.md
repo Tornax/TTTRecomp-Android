@@ -11,7 +11,7 @@ ver el plan). Diagnóstico temporal que queda: `TTT_GLPROF` (gpu_gl.h, `glp_inst
 
 ## Estado
 
-- La APK se arma en el teléfono con `python3 android/build_apk.py -j 4` (sale en `~/game2/apk-tools/TTTRecomp.apk`
+- La APK se arma en el teléfono con `python3 android/build_apk.py -j 4` (sale en `~/CLAUDE-PROYECTOS/game2/apk-tools/TTTRecomp.apk`
   y se copia a `/sdcard/TTTRecomp/TTTRecomp.apk`). Es personal: lleva código traducido del EBOOT del usuario, no se comparte.
 - Datos en `/sdcard/TTTRecomp/{game,assets,games}` con `android/install_data.sh` (las tres carpetas hacen falta;
   sin `games/` no hay fuentes de nombres ni iconos). Registro de cada partida: `/sdcard/TTTRecomp/run_android.log`
@@ -392,7 +392,7 @@ Nombre del rival sobre su barra pequeña (fallo del repo, en todas las plataform
 - Verificado en Termux:X11 (Zink, GL, HUD clásico, Free Battle): anillo y placa visibles en todos los cuadros de combate.
 - Quitados todos los diagnósticos temporales de la investigación: `RINGDIAG` (`hud_bt3.inc`, `wrappers60.inc`, que vuelven a ser
   iguales al repo), `HUDTRACE`/`ht_scan` (`gpu.cpp`, `TTT_HUD_TRACE`, `TTT_HUD_TEX`) y `HUDTRACE`/`ZFILL` (`gpu_gl.h`,
-  `TTT_HUD_TRACE2`, `TTT_ZFILL`). Copia de antes de limpiar: `~/game2/bak_ringdiag/`.
+  `TTT_HUD_TRACE2`, `TTT_ZFILL`). Copia de antes de limpiar: `~/CLAUDE-PROYECTOS/game2/bak_ringdiag/`.
 - Observación aparte: `asset_patches.py --check` no ve las entradas que `unify_assets` movió a `assets/Shared/` («target
   missing», 22 fallos y 84 «por aplicar»). Ya pasaba antes; no afecta al juego, pero el informe engaña.
 - Termux:X11 sin la app abierta: `termux-x11 :0 &` basta para correr el juego y sacar capturas (`xshot`).

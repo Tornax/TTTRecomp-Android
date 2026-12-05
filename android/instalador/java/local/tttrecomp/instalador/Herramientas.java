@@ -85,7 +85,7 @@ final class Herramientas {
         e.put("PATH", bin + ":/system/bin");
         e.put("TTT_APP_CXX", cxx());
         e.put("TTT_APP_LINK", "-fuse-ld=lld --ld-path=" + bin + "/ld.lld -Wl,--whole-archive " + rt + " -Wl,--no-whole-archive -L" + nl +
-                              " -lSDL2 -landroid-execinfo -ldl -llog");
+                              " -lSDL2 -lcurl -landroid-execinfo -ldl -llog");
         e.put("TTT_APP_OUT", libmain);
         e.put("TTT_APP_ID", version(c));
         e.put("TTT_AT3_DEC", bin + "/at3_to_wav");

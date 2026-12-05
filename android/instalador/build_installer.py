@@ -74,7 +74,8 @@ def main():
     exes = {k: os.path.realpath(os.path.join(PREFIX, v)) for k, v in EXES.items()}
     pyext = [p for p in glob.glob(os.path.join(LIB, 'python' + PYVER, 'lib-dynload', '*.so'))
              if not os.path.basename(p).split('.')[0].startswith(PY_SKIP_EXT)]
-    deps = closure(list(exes.values()) + pyext + [os.path.join(LIB, 'libandroid-execinfo.so')])
+    # libcurl: the game's online play and mod library (the runtime is built with TTT_CURL, android/rt_lib.py)
+    deps = closure(list(exes.values()) + pyext + [os.path.join(LIB, 'libandroid-execinfo.so'), os.path.join(LIB, 'libcurl.so')])
     renames = {n: apk_name(n) for n in deps}
     for n, p in sorted(deps.items()):
         q = os.path.join(libs, renames[n])
@@ -83,7 +84,7 @@ def main():
     for k, p in exes.items():
         shutil.copy(p, os.path.join(libs, k))
         fix_elf(os.path.join(libs, k), renames)
-    for f in ('libandroid-execinfo.so',):
+    for f in ('libandroid-execinfo.so', 'libcurl.so'):
         shutil.copy(os.path.join(LIB, f), os.path.join(libs, f))
         fix_elf(os.path.join(libs, f), renames)
     shutil.copy(os.path.join(tools, 'build', 'sdl', 'libSDL2.so'), libs)
