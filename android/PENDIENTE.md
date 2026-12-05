@@ -30,7 +30,7 @@ sin GU y copias limpias en `game/orig`, pestaña Juego en ajustes, clave de desb
 - [ ] Teléfono: fps en combate, `gl: error` (0), menú táctil (pestaña Juego), vibración con mando, Kaio-ken / efectos de
       animación (hacen falta mods que los usen), anillo de fijación con el HUD clásico, arranque con el índice nuevo.
 - [x] Teléfono (APK 22:38): el usuario jugó dos partidas, todo bien (2026-12-05).
-- [x] APK instaladora con el merge: 91,0 MB, `/sdcard/TTTRecomp/TTTRecomp-installer.apk` (misma versión 0.1.0-alpha; al
+- [x] APK instaladora con el merge: 91,0 MB, `/sdcard/TTTRecomp/TTTRecomp-installer.apk` (sube a 0.2.0-alpha, versionCode 2, release v0.2.0-alpha; al
       actualizar, la app recompila el juego por la fecha de instalación). Falta probar una instalación completa en el teléfono.
 
 ## 000. Merge con upstream c0b6118 (2026-12-01)

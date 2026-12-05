@@ -17,9 +17,11 @@ Like the PC version, this is not an emulator. The game code is translated ahead 
 - Touch settings menu (the PC's F1 menu): open it with the Android back button, or Select + Start on a controller.
 - Pausing when the app goes to the background, and resuming afterwards.
 - Everything from the PC version that is not Windows-specific: 60 fps mode, higher resolutions, BT3-style select screen, mods.
+- Up to date with TTTRecomp 1.1.0 (Kaio-ken levels, Master CPU level, BT3 camera, animation effects, new songs from mods...).
+- Online play over the same server as the PC version, LAN play and the mod library (download, update and publish mods), using libcurl. Steam sign-in and installing mods from the library were tested on the phone; full online and LAN matches have not been tested yet.
 
 **Not working yet / untested:**
-- Online play (sockets and HTTP are not ported yet).
+- Online and LAN matches: ported, not yet tested in a real match. Discord is not available on Android.
 - Bluetooth controllers: mapping support is there but has not been tested with a real controller.
 - Remapping buttons from the touch menu (for now, edit `controls.cfg`).
 - Other phones and GPUs (Mali, older Adreno): unknown. A phone with a recent Snapdragon is recommended.
@@ -56,7 +58,7 @@ The game can also be built by hand on the phone with [Termux](https://termux.dev
 ```sh
 termux-setup-storage
 pkg install x11-repo
-pkg install git clang python make pkg-config sdl2 openjdk-17 aapt d8 apksigner patchelf ndk-multilib rsync
+pkg install git clang python make pkg-config sdl2 libcurl openjdk-17 aapt d8 apksigner patchelf ndk-multilib rsync
 
 git clone -b android-port https://github.com/Tornax/TTTRecomp-Android
 cd TTTRecomp-Android
@@ -105,4 +107,4 @@ Open an [issue](../../issues) with:
 
 TTTRecomp is a fan project. It is not affiliated with, endorsed by, or sponsored by Bandai Namco Entertainment, Spike, Bird Studio, Shueisha, Toei Animation, or Sony. *Dragon Ball* and all related names and characters are trademarks of their respective owners. This project does not include any copyrighted game code or assets, and does not support piracy: please use a copy of the game you own.
 
-Licensed under the GPL-3.0, like the original project. The installer app also bundles third-party software under its own licences: LLVM/clang and lld (Apache-2.0 with LLVM exception), Python (PSF), SDL2 (zlib), and libraries packaged by [Termux](https://github.com/termux/termux-packages) (zlib, zstd, xz, bzip2, expat, libffi, libxml2, libiconv), whose sources are available from their projects and from termux-packages. All credit for the recompiler and the PC port goes to [MarquitoK](https://github.com/MarquitoK) and the TTTRecomp contributors.
+Licensed under the GPL-3.0, like the original project. The installer app also bundles third-party software under its own licences: LLVM/clang and lld (Apache-2.0 with LLVM exception), Python (PSF), SDL2 (zlib), and libraries packaged by [Termux](https://github.com/termux/termux-packages) (zlib, zstd, xz, bzip2, expat, libffi, libxml2, libiconv), curl (curl licence), OpenSSL (Apache-2.0), nghttp2, nghttp3 and ngtcp2 (MIT) and libssh2 (BSD-3-Clause), whose sources are available from their projects and from termux-packages. All credit for the recompiler and the PC port goes to [MarquitoK](https://github.com/MarquitoK) and the TTTRecomp contributors.
