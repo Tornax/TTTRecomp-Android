@@ -66,6 +66,11 @@ Hecho (commits locales, sin cambio visual):
 - [x] Teléfono, APK 16:51 (`run_android.1651.log`, 2026-11-30): ~25 min, 242 tramos de combate, mediana 60, p10 59,98,
       solo 2 % por debajo de 57 (la APK 09:31 tenía 21 %), 0 errores GL, máx. 68,8 °C. Tramos bajos con la GPU a 389 MHz.
       Falta que el usuario confirme a ojo: luz del ki en el suelo y nada raro al empezar cuadro.
+- [x] 2026-12-05 (Termux, driver nativo, demo, A/B por cuadro, `scratchpad/h/bench.sh`): solo la comprobación por píxel de
+      la luz del ki (con luces y sin calcular nunca la luz: `TTT_KI_CUT=100000`, A/B `TTT_FX_VFXMAP=0`) costaba 7-12 % en
+      combate. Ahora es una sola expresión vectorial con `ki_q` precalculado en la CPU: **-2/7 %** (media 3-5 %) frente al
+      bucle; 0 decisiones distintas en 8 M puntos float32 aleatorios; el cálculo de la luz no cambia. El recorte por dibujo
+      ayudaría poco: el radio de corte (~22 radios de la luz) cubre casi todo el mapa.
 - Siguientes candidatos: efectos 3D (6-9 %), luz del ki aún 16-20 % (10 de luz real cerca; el test por píxel ~7 %: se
   podría saltar por dibujo con cajas en la CPU), escalado final (Catmull 9 lecturas + nitidez 4).
 
