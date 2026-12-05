@@ -88,6 +88,8 @@ static std::map<uint64_t, uint64_t> net_peer_sig;
 static std::map<uint64_t, std::string> net_peer_mods;
 
 static uint64_t net_rank_sig = 0, net_game_sig = 0;
+// network rules: mixed into the header signature so builds with other gameplay rules never meet; bump on every rule change
+static const uint64_t NET_RULES = 0x52554C4553000006ull;
 static std::string net_game_txt;
 // rooms and LAN: the same character and map mods as the host (cosmetic ones are free); ranked: nobody with character or map mods
 static uint64_t net_sig() { return net_online_ranked() ? net_rank_sig : net_game_sig; }
@@ -124,6 +126,14 @@ static void net_mods_init() {
         for (auto& m : mod_active)
             if (f.second.find("/" + m.first + "/") != std::string::npos) { owners.insert(m.first); break; }
     }
+    for (size_t i = SONG_OLD; i < song_defs.size(); i++) {   // new songs: not ranked, the same as the host in rooms and LAN
+        const SongDef& d = song_defs[i];
+        std::string k = "music/" + d.mod + "/" + std::to_string(i);
+        if (first.empty()) first = k;
+        for (char ch : k) g = (g ^ (uint8_t)ch) * 1099511628211ull;
+        gn++;
+        owners.insert(d.mod);
+    }
     net_rank_sig = gn ? (g ? g : 1) : 0;
     for (auto& m : mod_active) if (owners.count(m.first)) net_game_txt += m.first + "\t" + m.second + "\n";
     uint64_t c = g;
@@ -151,6 +161,12 @@ static std::vector<std::pair<std::string, std::string>> net_mods_parse(const std
 }
 
 static void net_mods_refused(uint64_t host) {
+    uint64_t raw = net_peer_sig.count(host) ? net_peer_sig[host] ^ NET_RULES : NET_RULES;
+    if (raw == 0 || raw == net_game_sig || raw == net_rank_sig) {   // a build without these rules (older port)
+        printf("net: union rechazada, el anfitrion usa otra version del port\n");
+        psp_net_notice("Your port version differs from the host's.", "", "", "", 4);
+        return;
+    }
     if (net_online_ranked()) {
         printf("net: union rechazada en clasificatoria (propia %016llX)\n", (unsigned long long)net_rank_sig);
         psp_net_notice("You can't play ranked with these mods.\n\nRanked only allows mods that change character textures. Mods that change or add characters, damaged costumes or maps are not allowed.\n\nTurn them off in F1 > Mods and restart the game.", "", "", "", 3);
@@ -222,7 +238,7 @@ static void net_build(std::vector<uint8_t>& p, int type, const uint8_t* dst, int
     memcpy(&p[24], net_group, 8);
     net_put32(&p[32], seq);
     net_put32(&p[36], ack);
-    for (int i = 0; i < 8; i++) p[40 + i] = (uint8_t)(net_sig() >> (8 * i));
+    for (int i = 0; i < 8; i++) p[40 + i] = (uint8_t)((net_sig() ^ NET_RULES) >> (8 * i));
     if (n) memcpy(&p[48], d, n);
 }
 
@@ -373,7 +389,7 @@ static void net_process(const uint8_t* p, int n) {
     uint64_t k = mac64(src);
     uint64_t sig = 0;
     for (int i = 7; i >= 0; i--) sig = sig << 8 | p[40 + i];
-    net_peer_sig[k] = sig;
+    net_peer_sig[k] = sig ^ NET_RULES;
     if (type == P_MODS) { net_peer_mods[k].assign((const char*)(p + 48), len); return; }
     if (type == P_INTRO && len >= 8) {
         uint32_t id = net_get32(p + 48), cnt = net_get32(p + 52);

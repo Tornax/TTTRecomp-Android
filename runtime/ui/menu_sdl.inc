@@ -236,16 +236,18 @@ static unsigned mn_ms() { return SDL_GetTicks(); }
 static bool mn_open = false, mn_req = false, mn_mask = false;
 static int mn_mode = 0;          // 0 settings, 1 on-screen controls editor, 2 mod library (ui/library_menu_sdl.inc)
 static int mn_tab = 0, mn_sub = 0, mn_row = -1, mn_confirm = 0, mn_yes = 1;   // confirm: 1 quit, 2 restart needed
-static int mn_subs_t[4];
+static int mn_subs_t[8];
 static float mn_scroll = 0;
 static unsigned mn_t0 = 0;
 static GwValues mn_warned;
 static int mn_warned_lang = 0;
 static bool mn_warned_set = false;
 struct MnTab { const char* en; const char* es; };
-static const MnTab MN_TABS[] = {{"System", "Sistema"}, {"Graphics", "Gráficos"}, {"Sound", "Sonido"}, {"Controls", "Controles"}};
-static const MnTab MN_SUBS[] = {{"Display", "Pantalla"}, {"Effects", "Efectos"}, {"Characters", "Personajes"}, {"Battle", "Combate"}, {"Renders", "Renders"}, {"Performance", "Rendimiento"}};
-enum { MN_NTABS = 4, MN_TAB_GFX = 1 };
+// same tabs as the PC menu (ui/overlay.h) without Mods and Developer
+static const MnTab MN_TABS[] = {{"System", "Sistema"}, {"Graphics", "Gráficos"}, {"Game", "Juego"}, {"Sound", "Sonido"}, {"Controls", "Controles"}};
+static const MnTab MN_SUBS[] = {{"Display", "Pantalla"}, {"Effects", "Efectos"}, {"Characters", "Personajes"}, {"Renders", "Renders"}, {"Performance", "Rendimiento"}};
+static const MnTab MN_GSUBS[] = {{"Gameplay", "Jugabilidad"}, {"HUD", "HUD"}, {"Menus", "Menús"}};
+enum { MN_NTABS = 5, MN_TAB_GFX = 1, MN_TAB_GAME = 2, MN_TAB_SND = 3, MN_TAB_CTL = 4 };
 
 static bool mn_es() { settings_load(); return language == 3; }
 static const char* mn_s(const char* en, const char* es) { return mn_es() ? es : en; }
@@ -292,8 +294,10 @@ static MnRow mn_act(const char* en, const char* es, std::function<void()> act, b
 }
 static void mn_close();
 static void mn_edit_begin();
-static int mn_nsubs() { return mn_tab == MN_TAB_GFX ? 6 : 0; }
+static int mn_nsubs() { return mn_tab == MN_TAB_GFX ? 5 : mn_tab == MN_TAB_GAME ? 3 : 0; }
+static const MnTab& mn_subname(int i) { return mn_tab == MN_TAB_GAME ? MN_GSUBS[i] : MN_SUBS[i]; }
 
+int psp_cr_pak();   // Character Reference mod installed (hooks/char_ref.inc)
 static std::vector<MnRow> mn_page() {
     if (!gw_loaded) { gw_read(); gw_start = gw_v; gw_loaded = true; }
     std::vector<MnRow> r;
@@ -308,11 +312,12 @@ static std::vector<MnRow> mn_page() {
         r.push_back(mn_val("Language", "Idioma", [] { return language == 3 ? 1 : 0; }, [](int v) { language = v ? 3 : 1; settings_save(); }, {"English", "Español"}, true));
         r.push_back(mn_gw("Skip intro credits", "Saltar créditos iniciales", &g.skipcr, OFF()));
         r.push_back(mn_act("Quit game", "Cerrar el juego", [] { mn_confirm = 1; mn_yes = 0; }));
-    } else if (mn_tab == 2) {
+    } else if (mn_tab == MN_TAB_SND) {
         r.push_back(mn_val("Sound", "Sonido", [] { return snd_3d < 0 ? 0 : snd_3d > 2 ? 2 : snd_3d; }, [](int v) { snd_3d = v; settings_save(); },
                            lv({{"Original stereo", "Estéreo original"}, {"3D stereo", "Estéreo 3D"}, {"Wide 3D stereo", "Estéreo 3D amplio"}})));
         r.push_back(mn_gw("Underwater sound", "Sonido bajo el agua", &g.sndw, OFF()));
-    } else if (mn_tab == 3) {
+        if (psp_cr_pak() >= 0) r.push_back(mn_gw("Voice on character select", "Voz al elegir personaje", &g.selv, OFF()));
+    } else if (mn_tab == MN_TAB_CTL) {
         r.push_back(mn_head("On-screen controls", "Controles en pantalla"));
         r.push_back(mn_val("Show controls", "Mostrar controles", [] { return tcfg.show == 1 ? 1 : tcfg.show == 0 ? 2 : 0; },
                            [](int v) { tcfg.show = v == 1 ? 1 : v == 2 ? 0 : 2; tcfg_save(); }, lv({{"When touched", "Al tocar la pantalla"}, {"Always", "Siempre"}, {"Never", "Nunca"}})));
@@ -324,6 +329,34 @@ static std::vector<MnRow> mn_page() {
         r.push_back(mn_val("Tap vibration", "Vibración al pulsar", [] { return tcfg.vibrate; }, [](int v) { tcfg.vibrate = v; tcfg_save(); }, OFF()));
         r.push_back(mn_act("Move controls...", "Mover controles...", [] { mn_edit_begin(); }));
         r.push_back(mn_act("Reset positions", "Restablecer posiciones", [] { memset(tcfg.off, 0, sizeof(tcfg.off)); tcfg_save(); touch_layout.clear(); }));
+    } else if (mn_tab == MN_TAB_GAME && mn_sub == 0) {   // Game tab: as the PC menu's ov_game_page
+        r.push_back(mn_head("Battle", "Combate"));
+        r.push_back(mn_gw("Mid-air floating", "Flotar en el aire", &g.floating, OFF()));
+        r.push_back(mn_gw("Transform wait", "Espera de transformación", &g.trwait, lv({{"Off", "No"}, {"Until loaded", "Hasta cargar"}, {"Loaded + 1 s", "Cargado + 1 s"}, {"Loaded + 2 s", "Cargado + 2 s"}, {"Loaded + 3 s", "Cargado + 3 s"}})));
+        r.push_back(mn_gw("Quick blast recovery (fix)", "Recuperación rápida de ráfaga (fix)", &g.blastend, OFF()));
+        r.push_back(mn_gw("Aerial clash", "Choque aéreo", &g.aclash, OFF()));
+        r.push_back(mn_gw("Two-phase charge (SZ)", "Carga en dos fases (SZ)", &g.chg2, OFF()));
+        r.push_back(mn_head("Camera", "Cámara"));
+        r.push_back(mn_gw("BT3 camera", "Cámara BT3", &g.bt3cam, OFF()));
+        r.push_back(mn_gw("Original close-cam silhouette", "Silueta original en cámara cercana", &g.camsil, OFF()));
+    } else if (mn_tab == MN_TAB_GAME && mn_sub == 1) {
+        std::vector<std::string> bars;
+        static const char* BAR_ES[4] = {"Original", "Original (completa)", "BT3", "Sparking Zero"};
+        for (int i = 0; i < gw_bars_n; i++) bars.push_back(mn_es() ? BAR_ES[gw_bars_v[i]] : (gw_bars_v[i] == 1 ? "Original (Full)" : BAR_ES[gw_bars_v[i]]));
+        r.push_back(mn_head("Battle interface", "Interfaz de combate"));
+        r.push_back(mn_gw("Battle HUD", "HUD de combate", &g.hud, OFF()));
+        r.push_back(mn_val("Life bars", "Barras de vida", [] { return gw_bars_sel(); }, [](int v) { if (v >= 0 && v < gw_bars_n) gw_v.bars = gw_bars_v[v]; gw_save(); }, bars));
+        r.push_back(mn_gw("Life bar names", "Nombres en las barras", &g.names, OFF()));
+        r.push_back(mn_gw("Bars behind fighters", "Barras detrás de los luchadores", &g.barsback, OFF()));
+        r.push_back(mn_gw("Technique list (SZ)", "Lista de técnicas (SZ)", &g.charge, OFF()));
+        r.push_back(mn_gw("Transformation wheel (SZ)", "Rueda de transformación (SZ)", &g.trwheel, OFF()));
+    } else if (mn_tab == MN_TAB_GAME) {
+        r.push_back(mn_head("Select screens", "Pantallas de selección"));
+        r.push_back(mn_gw("Character select style", "Estilo de la selección de personajes", &g.selstyle, lv({{"Original", "Original"}, {"BT3", "BT3"}, {"Sparking", "Sparking"}})));
+        r.push_back(mn_gw("3D model in select", "Modelo 3D en la selección", &g.sel3d, OFF(), true));
+        if (g.sel3d) r.push_back(mn_gw("3D view entrance", "Entrada en la vista 3D", &g.selentry, lv({{"Fall", "Caída"}, {"Teleport", "Teletransporte"}})));
+        r.push_back(mn_gw("3D map in select", "Mapa 3D en la selección", &g.map3d, OFF()));
+        r.push_back(mn_gw("Names as text", "Nombres como texto", &g.textn, OFF()));
     } else if (mn_sub == 0) {
         std::vector<std::string> scales = {mn_s("Auto", "Auto")};
         for (int i = 1; i <= 4; i++) scales.push_back("x" + std::to_string(i) + " (" + std::to_string(480 * i) + " x " + std::to_string(272 * i) + ")");
@@ -362,6 +395,11 @@ static std::vector<MnRow> mn_page() {
         r.push_back(mn_gw("Rain", "Lluvia", &g.rain, lv({{"BT3", "BT3"}, {"Enhanced", "Mejorada"}})));
         r.push_back(mn_gw("Wet surfaces", "Superficies mojadas", &g.wet, OFF()));
         r.push_back(mn_gw("Impact effects", "Efectos de impacto", &g.impact, lv({{"Off", "No"}, {"Shake", "Temblor"}, {"Lines + shake", "Líneas + temblor"}, {"Flash frames + shake", "Destellos + temblor"}})));
+        r.push_back(mn_head("Animation effects", "Efectos de animación"));
+        r.push_back(mn_gw("Impact frame", "Cuadro de impacto", &g.afximp, OFF()));
+        r.push_back(mn_gw("Aura outline", "Contorno de aura", &g.afxol, OFF()));
+        r.push_back(mn_gw("Afterimage trail", "Estela de imágenes", &g.afxtr, OFF()));
+        r.push_back(mn_gw("Metallic body", "Cuerpo metálico", &g.afxmt, OFF()));
     } else if (mn_sub == 2) {
         r.push_back(mn_head("Shading", "Sombreado"));
         r.push_back(mn_gw("Cel shading", "Cel shading", &g.cel, lv({{"Off", "No"}, {"Cel shading", "Cel shading"}, {"Cel BT3", "Cel BT3"}, {"Mixed", "Mixto"}, {"Mixed BT3", "Mixto BT3"}})));
@@ -378,33 +416,10 @@ static std::vector<MnRow> mn_page() {
         r.push_back(mn_gw("Lip sync", "Sincronía labial", &g.lip, OFF()));
         r.push_back(mn_gw("Blinking", "Parpadeo", &g.blink, OFF()));
     } else if (mn_sub == 3) {
-        std::vector<std::string> bars;
-        static const char* BAR_ES[4] = {"Original", "Original (completa)", "BT3", "Sparking Zero"};
-        for (int i = 0; i < gw_bars_n; i++) bars.push_back(mn_es() ? BAR_ES[gw_bars_v[i]] : (gw_bars_v[i] == 1 ? "Original (Full)" : BAR_ES[gw_bars_v[i]]));
-        r.push_back(mn_head("HUD", "HUD"));
-        r.push_back(mn_gw("Battle HUD", "HUD de combate", &g.hud, OFF()));
-        r.push_back(mn_val("Life bars", "Barras de vida", [] { return gw_bars_sel(); }, [](int v) { if (v >= 0 && v < gw_bars_n) gw_v.bars = gw_bars_v[v]; gw_save(); }, bars));
-        r.push_back(mn_gw("Life bar names", "Nombres en las barras", &g.names, OFF()));
-        r.push_back(mn_gw("Bars behind fighters", "Barras detrás de los luchadores", &g.barsback, OFF()));
-        r.push_back(mn_gw("Technique list (SZ)", "Lista de técnicas (SZ)", &g.charge, OFF()));
-        r.push_back(mn_gw("Transformation wheel (SZ)", "Rueda de transformación (SZ)", &g.trwheel, OFF()));
-        r.push_back(mn_head("Camera", "Cámara"));
-        r.push_back(mn_gw("BT3 camera", "Cámara BT3", &g.bt3cam, OFF()));
-        r.push_back(mn_gw("Original close-cam silhouette", "Silueta original en cámara cercana", &g.camsil, OFF()));
-        r.push_back(mn_head("Gameplay", "Jugabilidad"));
-        r.push_back(mn_gw("Mid-air floating", "Flotar en el aire", &g.floating, OFF()));
-        r.push_back(mn_gw("Transform wait", "Espera de transformación", &g.trwait, lv({{"Off", "No"}, {"Until loaded", "Hasta cargar"}, {"Loaded + 1 s", "Cargado + 1 s"}, {"Loaded + 2 s", "Cargado + 2 s"}, {"Loaded + 3 s", "Cargado + 3 s"}})));
-        r.push_back(mn_gw("Quick blast recovery (fix)", "Recuperación rápida de ráfaga (fix)", &g.blastend, OFF()));
-        r.push_back(mn_gw("Two-phase charge (SZ)", "Carga en dos fases (SZ)", &g.chg2, OFF()));
-    } else if (mn_sub == 4) {
         r.push_back(mn_head("Generated renders", "Renders generados"));
         r.push_back(mn_gw("Renders from 3D", "Renders desde el 3D", &g.genr, OFF()));
         r.push_back(mn_gw("Quality", "Calidad", &g.genq, lv({{"Original", "Original"}, {"x2", "x2"}, {"x4", "x4"}}), false, g.genr != 0 || g.genm != 0));
         r.push_back(mn_gw("Map renders from 3D", "Renders de mapas desde el 3D", &g.genm, OFF()));
-        r.push_back(mn_head("Select screens", "Pantallas de selección"));
-        r.push_back(mn_gw("3D model in select", "Modelo 3D en la selección", &g.sel3d, OFF(), true));
-        r.push_back(mn_gw("3D map in select", "Mapa 3D en la selección", &g.map3d, OFF()));
-        r.push_back(mn_gw("Names as text", "Nombres como texto", &g.textn, OFF()));
     } else {
         r.push_back(mn_head("Performance", "Rendimiento"));
         r.push_back(mn_gw("GPU rendering", "Dibujo por GPU", &g.gpu, OFF(), true));
@@ -473,6 +488,14 @@ static const MnDesc MN_DESC[] = {
     {"Transform wait", "Wait time of the transformation loop.", "Tiempo de espera del loop de transformación."},
     {"Quick blast recovery (fix)", "Recover quickly after a blast attack. Fixes an error of the original game.", "Recuperarse rápido tras un ataque blast. Corrige un error del juego original."},
     {"Two-phase charge (SZ)", "Ki charge in two phases with its own effects, based on Sparking Zero. Experimental.", "Carga de ki en dos fases con sus propios efectos, basada en Sparking Zero. Experimental."},
+    {"Voice on character select", "The character says one of its lines when you choose it (Character Reference mod).", "El personaje dice una de sus frases al elegirlo (mod Character Reference)."},
+    {"Aerial clash", "Two fighters in Sparking mode colliding in a dash start BT3's aerial clash.", "Dos luchadores en modo Sparking que chocan en acometida inician el choque aéreo de BT3."},
+    {"Impact frame", "Animations can turn the screen into a manga style frame or leave only the effects on black.", "Las animaciones pueden volver la pantalla un cuadro estilo manga o dejar solo los efectos sobre negro."},
+    {"Aura outline", "Animations can surround the fighter with a soft colored outline.", "Las animaciones pueden rodear al luchador con un contorno suave de color."},
+    {"Afterimage trail", "Animations can leave translucent copies of the fighter while moving.", "Las animaciones pueden dejar copias translúcidas del luchador al moverse."},
+    {"Metallic body", "Animations can give the fighter a shiny metallic look.", "Las animaciones pueden dar al luchador un aspecto metálico brillante."},
+    {"Character select style", "Layout of the select. BT3: both sides on one screen. Sparking: map first.", "Diseño de la selección. BT3: ambos lados en una sola pantalla. Sparking: primero el mapa."},
+    {"3D view entrance", "How the fighter enters the 3D view of the select: falling from above or by teleport.", "Cómo entra el luchador en la vista 3D de la selección: cayendo desde arriba o por teletransporte."},
     {"Renders from 3D", "Creates the character pictures of the menus from their 3D models.", "Crea las imágenes de los personajes en los menús a partir de sus modelos 3D."},
     {"Quality", "Size of the generated pictures.", "Tamaño de las imágenes generadas."},
     {"Map renders from 3D", "Creates the map pictures of the menus from the 3D maps.", "Crea las imágenes de los mapas en los menús a partir de los mapas 3D."},
@@ -875,7 +898,7 @@ static void mn_draw_panel() {
         for (int i = 0; i < mn_nsubs(); i++) {
             float x, w; mn_sub_rect(L, i, &x, &w);
             bool on = i == mn_sub;
-            const char* t = mn_s(MN_SUBS[i].en, MN_SUBS[i].es);
+            const char* t = mn_s(mn_subname(i).en, mn_subname(i).es);
             mn_txt(0, ss, t, x, L.sy, w, L.sh - 1, 1, on ? 0xFFF379 : 0x9DB4D6);
             if (on) { float uw = std::min(w - 4, psp_ui_text_w(0, ss, t) + 8); mn_rect(x + (w - uw) * 0.5f, L.sy + L.sh - 1, uw, 2, 0xFFA300, 1.0f); }
         }
@@ -981,6 +1004,33 @@ static void fps_draw() {
     mn_txt(0, 0.52f, std::to_string(shown) + " FPS", x, y, W, H, 1, 0xFFFFFF);
 }
 
+// GTA style code (PC: ui/overlay.h ck_key): losijue30s typed on a keyboard (Bluetooth, USB, Termux:X11) on the main menu with
+// a game loaded unlocks every character and map of that game; the main menu hook (hooks/char_ref.inc) applies it
+static std::atomic<unsigned> ck_menu_t{0}, ck_shown{0};
+static std::atomic<int> ck_pend{0};
+void psp_cheat_menu() { ck_menu_t = SDL_GetTicks() | 1; }
+int psp_cheat_take() { return ck_pend.exchange(0); }
+void psp_cheat_done() { ck_shown = SDL_GetTicks() | 1; }
+static void ck_key(SDL_Keycode k) {
+    static std::string b;
+    char ch = k >= SDLK_a && k <= SDLK_z ? (char)('a' + (k - SDLK_a)) : k >= SDLK_0 && k <= SDLK_9 ? (char)('0' + (k - SDLK_0))
+            : k >= SDLK_KP_1 && k <= SDLK_KP_9 ? (char)('1' + (k - SDLK_KP_1)) : k == SDLK_KP_0 ? '0' : 0;
+    if (!ch) return;
+    b += ch;
+    if (b.size() > 10) b.erase(0, b.size() - 10);
+    if (b != "losijue30s") return;
+    b.clear();
+    if (mn_open || SDL_GetTicks() - ck_menu_t > 500) return;
+    ck_pend = 1;
+}
+static void ck_draw() {
+    unsigned t = ck_shown;
+    if (!t || SDL_GetTicks() - t > 3000) return;
+    float w = 240, x = (mn_vw - w) * 0.5f;
+    mn_rect(x, 8, w, 18, 0x000000, 0.6f);
+    mn_txt(0, 0.6f, mn_s("Code activated: everything unlocked", "Clave activada: todo desbloqueado"), x, 8, w, 18, 1, 0xFFD040);
+}
+
 #ifdef TTT_CURL
 #include "ui/library_menu_sdl.inc"
 #endif
@@ -989,7 +1039,7 @@ static void fps_draw() {
 static void mn_draw_all(int cw, int ch) {
     if (!mn_open && !osk_on) touch_draw_all(cw, ch, false, false);
     if (!mn_gl_begin(cw, ch)) return;
-    if (!mn_open) fps_draw();
+    if (!mn_open) { fps_draw(); ck_draw(); }
     if (mn_open && mn_mode == 1) mn_draw_editor();
 #ifdef TTT_CURL
     else if (mn_open && mn_mode == 2) lib_draw(cw, ch);

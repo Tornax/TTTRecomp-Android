@@ -1122,13 +1122,15 @@ static void mpn_build(uint32_t lang) {
     const char* const* t = T[mpm_li(lang)];
     static const char* R[2][2] = {{"Ranked allows cosmetic mods only.", "Turn the others off (F1 > Mods)."},
                                   {"En clasificatoria solo se permiten mods est\u00E9ticos.", "Desactiva los dem\u00E1s (F1 > Mods)."}};
-    std::string m = mpn_kind == 3 ? R[mpm_li(lang)][0] : t[0];
-    if (mpn_kind == 3) {}
+    static const char* V[2][2] = {{"Your port version differs from the host's.", "Update the port to the latest version."},
+                                  {"Tu versi\u00F3n del port no coincide con la del anfitri\u00F3n.", "Actualiza el port a la \u00FAltima versi\u00F3n."}};
+    std::string m = mpn_kind == 4 ? V[mpm_li(lang)][0] : mpn_kind == 3 ? R[mpm_li(lang)][0] : t[0];
+    if (mpn_kind == 3 || mpn_kind == 4) {}
     else if (mpn_kind == 1) m += std::string(" ") + t[4];
     else if (mpn_kind == 2) m += std::string(" ") + t[5];
     else for (int k = 0; k < 3; k++) if (!mpn_det[k].empty()) m += std::string(" ") + t[1 + k] + mpn_det[k];
     if (m.size() > 70) { size_t k = 67; while (k && ((unsigned char)m[k] & 0xC0) == 0x80) k--; m = m.substr(0, k) + "..."; }
-    m += "\n" + std::string(mpn_kind == 3 ? R[mpm_li(lang)][1] : t[6]);
+    m += "\n" + std::string(mpn_kind == 4 ? V[mpm_li(lang)][1] : mpn_kind == 3 ? R[mpm_li(lang)][1] : t[6]);
     if (!mpn_buf) mpn_buf = psp_reserve(0x200);
     const unsigned char* p = (const unsigned char*)m.c_str();
     int n = 0;

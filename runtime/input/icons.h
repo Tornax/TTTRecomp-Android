@@ -28,6 +28,7 @@ static std::atomic<int> icon_held{-1}, icon_follow{0};
 static std::atomic<int> icon_ctx{0};
 // per local player (item 20): epochs, held special and follow-up latch, and the device they were made for
 static std::atomic<uint32_t> icon_ep_pl[4], icon_ep_dyn_pl[4];
+std::atomic<uint32_t> psp_icon_gen{0};   // +1 when any player's icon state changes (the GPU drops its texture state memos)
 static std::atomic<int> icon_held_pl[4], icon_follow_pl[4], icon_mode_pl[4], icon_fam_pl[4];
 static int ic_mode = 0, ic_fam = 1, ic_held = -1, ic_follow = 0;    // player being composed (under icon_mx)
 int psp_gpu_hud_player();
@@ -189,8 +190,14 @@ uint32_t icons_epoch(int page) {
     }
     bool dyn = page >= 0 && page < (int)icon_pages.size() && icon_pages[page].dyn;
     int k = icons_player();
-    if (k) return (dyn ? icon_ep_dyn_pl[k] : icon_ep_pl[k]).load(std::memory_order_relaxed);
-    return (dyn ? icon_ep_dyn : icon_ep).load(std::memory_order_relaxed);
+    uint32_t r = k ? (dyn ? icon_ep_dyn_pl[k] : icon_ep_pl[k]).load(std::memory_order_relaxed) : (dyn ? icon_ep_dyn : icon_ep).load(std::memory_order_relaxed);
+    if (dyn) {
+        static uint32_t le[4][64];
+        static int n = 0;
+        if (le[k][page & 63] != r && n < 80) { n++; printf("icons: variante pedida de %s jugador %d -> %08X (aviso %d mantenido %d)\n", icon_pages[page].pat.c_str(), k + 1, r, k ? (int)icon_follow_pl[k] : (int)icon_follow, k ? (int)icon_held_pl[k] : (int)icon_held); }
+        le[k][page & 63] = r;
+    }
+    return r;
 }
 
 // title screen: its "press start" page was drawn in the last moments
@@ -233,26 +240,41 @@ static void icons_update(int ctx) {
         int v[3] = {pl_mode[k], pl_family[k], ctx};
         mix(v, sizeof(v)); mix(cfg.pad, sizeof(cfg.pad)); mix(cfg.kb, sizeof(cfg.kb));
         icon_mode_pl[k] = pl_mode[k]; icon_fam_pl[k] = pl_family[k];
-        icon_ep_pl[k].store(h | 1, std::memory_order_relaxed);
+        if (icon_ep_pl[k].exchange(h | 1, std::memory_order_relaxed) != (h | 1)) psp_icon_gen.fetch_add(1, std::memory_order_relaxed);
         if (!k) icon_ep.store(h | 1, std::memory_order_relaxed);
         // held keyboard special and command prompt follow-up only re-key the pages that picture them
         int held = ctx == CTX_BATTLE ? input_held_action(k) : -1, follow = 0;
+        bool other = false;
         if (ctx == CTX_BATTLE) {
             int codes[12]; uint32_t serial = 0;
             int m = psp_input_prompt_of(k, codes, 12, &serial);
             for (int i = 0; i < m; i++) if (codes[i] >= 0x10 && codes[i] <= 0x13) follow = 1;
+            other = m > 0 && !follow;
         }
         // both states outlive their input while the prompt keeps being drawn (release and answer animations)
         static int held_l[4] = {-1, -1, -1, -1}, follow_l[4] = {0, 0, 0, 0};
+        // the game sends a prompt list once and keeps it on screen: the latch stays until another list or a new held special
+        static uint64_t live_ms[4] = {0, 0, 0, 0};
+        static int held_f[4] = {-1, -1, -1, -1};
+        uint64_t now_ms = GetTickCount64();
+        if (follow || held >= 0) live_ms[k] = now_ms;
+        if (follow) held_f[k] = held;
+        else if (held < 0) held_f[k] = -1;
         if (follow) { follow_l[k] = 1; held_l[k] = -1; }
-        else if (held >= 0) { held_l[k] = held; follow_l[k] = 0; }
-        else if (!drawn) { held_l[k] = -1; follow_l[k] = 0; }
+        else if ((held >= 0 && !(follow_l[k] && held == held_f[k])) || other) { held_l[k] = held; follow_l[k] = 0; }
+        else if (!drawn && now_ms - live_ms[k] > 10000) { held_l[k] = -1; follow_l[k] = 0; }
+        static int lf_l[4] = {-1, -1, -1, -1}, lh_l[4] = {-2, -2, -2, -2}, lt_logs = 0;
+        if ((follow_l[k] != lf_l[k] || held_l[k] != lh_l[k]) && ctx == CTX_BATTLE && lt_logs < 80) {
+            lt_logs++;
+            printf("icons: jugador %d aviso %d mantenido %d (aviso fresco %d, mantenido ahora %d, pagina dibujada %d)\n", k + 1, follow_l[k], held_l[k], follow, held, drawn ? 1 : 0);
+        }
+        lf_l[k] = follow_l[k]; lh_l[k] = held_l[k];
         held = held_l[k]; follow = follow_l[k];
         icon_held_pl[k] = held; icon_follow_pl[k] = follow;
         if (!k) { icon_held = held; icon_follow = follow; }
         int d[2] = {held, follow};
         mix(d, sizeof(d));
-        icon_ep_dyn_pl[k].store(h | 1, std::memory_order_relaxed);
+        if (icon_ep_dyn_pl[k].exchange(h | 1, std::memory_order_relaxed) != (h | 1)) psp_icon_gen.fetch_add(1, std::memory_order_relaxed);
         if (!k) icon_ep_dyn.store(h | 1, std::memory_order_relaxed);
     }
     // text glyph metrics (0x08A78B08, 22 bytes each): L and R get the face buttons' 16x16 box on the text line

@@ -711,7 +711,7 @@ static bool cl_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
         }
         static int bg = -1;   // TTT_LIST_BG=1: the game's own row images of AGS 280 stay under the port's pieces
         if (bg < 0) { const char* e = getenv("TTT_LIST_BG"); bg = e && atoi(e) ? 1 : 0; }
-        bool drop = cp_hold && !bg;
+        bool drop = (cp_hold || bh_on) && !bg;   // BT3/SZ bars draw their own rows even without AGS 296
         if (drop) cl_ge(0x00, 0xFB0001u);
         orig(c);
         if (drop) cl_ge(0x00, 0xFB0000u);

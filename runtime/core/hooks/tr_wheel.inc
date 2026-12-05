@@ -222,8 +222,10 @@ static void tw_draw(const Ctx& c, uint32_t ra) {
 // TransformC and Metamoru both open with event camera 036 (+0x908, played at 0x089AAC48): with Metamoru the transformation always takes 039 (+0x914), none when absent
 static uint32_t tf_ent = 0;
 static std::chrono::steady_clock::time_point tf_at;
+static uint32_t tk_cam(uint32_t ent);
 static bool tf_after(uint32_t pc, Ctx& c) {
     if (pc != 0x08983634u && pc != 0x08983A00u && pc != 0x089AAC48u) return false;
+    if (pc == 0x089AAC48u) { uint32_t k = tk_cam(c.r[10]); if (k) { c.r[4] = k; tf_ent = 0; return true; } }   // transformation kit CMAN first
     if (!patch_transform_cam2.val) return true;
     if (pc == 0x08983634u) { if (c.r[4] == 2) c.r[4] = 0x7F; return true; }
     if (pc == 0x08983A00u) {

@@ -1,5 +1,5 @@
 # Builds dist/TTTRecomp-Setup-v<version>-windows-x64.exe (and the same name .zip): the setup with the port files (tracked by git) embedded at the end
-import argparse, io, os, re, shutil, struct, subprocess, sys, zipfile
+import argparse, io, json, os, re, shutil, struct, subprocess, sys, zipfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -11,6 +11,28 @@ def git(*a):
 def version():
     s = open(os.path.join(REPO, 'tools', 'setup', 'setup.cpp'), encoding='utf-8').read()
     return re.search(r'VERSION = "([^"]+)"', s).group(1)
+
+
+# every asset patch entry applied in this tree must come from a patch file in git, or users never get it
+def unpublished_patches():
+    state = os.path.join(REPO, 'games', 'ttt', 'asset_patches', 'applied.json')
+    if not os.path.isfile(state):
+        return []
+    sys.path.insert(0, os.path.join(REPO, 'tools'))
+    import asset_patches as ap, open_paks as op
+    rows = ap.read_manifest(os.path.join(REPO, 'assets'))[1] if os.path.isfile(os.path.join(REPO, 'assets', 'manifiesto.txt')) else None
+    have = set()
+    for pf in git('ls-files', 'games/ttt/asset_patches/*.txt').split():
+        for pak in ap.parse(os.path.join(REPO, pf)):
+            have.update('%s#%d' % (pak['path'], e['num']) for e in pak['entries'])
+    out = []
+    for k in sorted(json.load(open(state))):
+        path = k.split('#')[0]
+        lang = re.search(r'_([a-z]{2})\.pak$', path)
+        if k in have or op.es_frances(path) or (lang and lang.group(1) not in ('en', 'es')) or (rows is not None and path not in rows):
+            continue
+        out.append(k)
+    return out
 
 
 def find_bin(extra):
@@ -51,6 +73,10 @@ def main():
     for need in ('tools/build_from_iso.py', 'games/ttt/fonts/sz_name/font.fnt', 'LICENSE', 'README.md'):
         if need not in files:
             sys.exit('falta en git: ' + need)
+
+    stale = unpublished_patches()
+    if stale:
+        sys.exit('aplicado en tu arbol pero ausente en los parches del repo (los usuarios no lo recibirian):\n  ' + '\n  '.join(stale))
 
     ver = version()
     dist = os.path.join(REPO, 'dist')

@@ -19,6 +19,7 @@
 0x089B1A58                        # animation events
 0x08930378                        # aura bit
 0x0893BD50                        # clash event manager
+0x0891CBE0                        # dash collision check: aerial clash in sparking (clash.inc ac_check)
 0x0898EFB4 0x08972760 0x0891DF68   # costume break: finishing technique test, action 0x113, throw start
 0x088553F0                        # change loader job: transformation waits for the new character
 0x0893A10C                        # clash event states: survival retries a dropped replacement request
@@ -28,14 +29,22 @@
 0x0880740C                        # animated map parts UV phase at 30 Hz (54/86)
 0x0893CECC                        # BtlCharSnd_Request (BT3 stage sounds, item 65)
 0x0888C56C                        # EftWater_AddSplashAt (BT3 stage debris splash, item 65)
+0x08942A48                        # BtlChar_UpdateVibration: BT3 rumble (rumble.inc vib_update)
 0x089C6CA0 0x089C6DB4 0x089C6D60 0x089C6D9C  # model index (damaged variant, colours 5..10), index to character, model index by the loader, extra character (support) entry
 0x089B14C8                        # object animation play: supports at 60 keep the 30 Hz default speed (109)
 0x088F7140 0x088871A4             # transformation effect start, night moon sprite draw: stage sprite loaded in battle (core/hooks/wrappers60.inc moon_*)
 0x088F5600 0x088F70EC 0x088F7080  # transformation kind->set, manager update, manager term: artificial moon set from a mod (wrappers60.inc tfm_*)
+0x0892A9A0                        # transformation effect spawn: a kit aura with effect byte 0 (wrappers60.inc tk_spawn)
 0x0891A464 0x08919EB4             # fighter camera cut request, fighter demo camera update: pre-animation CMAN (wrappers60.inc pc_*)
 0x089A6F28                        # stage collision BVH descent: depth guard (a cycle in the map data overflowed the stack)
 0x089DC2A0                        # HUD clash prompt
 0x0880E0C8                        # bone-matrix block size of objects (bone_room)
+0x08981C7C 0x089A42B0 0x08949B78 0x0894AFE4  # Kaio-ken by levels: skill apply, skill cost, end, fighter tick (kaioken.inc)
+0x0899F598 0x0899F488 0x0899F510 0x08988404  # Kaio-ken: ki regen, ki charge rates, action check (charge input) (kaioken.inc)
+0x089151A8 0x08840BA4 0x089128B4 0x089B3168  # Kaio-ken: speed rate (row 8), AGS animated colour (red portrait, hud_bt3.inc), stat sum over its +-20 cap, red body fade
+0x08863850 0x0887219C 0x08871394 0x089CE9D4  # CPU level Maestro: AI ScaleByLevel, AI side tick, AI SetLevel, level mapper (ai_master.inc)
+0x08A09BF4 0x08871C2C 0x089CEA44  # CPU level Maestro in the original menus: game room overview, AI GetLevel, level index (ai_master.inc)
+0x08A24EDC                        # CPU level Maestro: training pause CPU submenu input (ai_master.inc; 7th row drawn in the 0x08834518 wrapper)
 0x089AE0A4 0x089AE1FC 0x088A0584  # object create / destroy, class 6 owner init (TTT_OBJ_LOG diagnostic)
 0x088FE410 0x088FE4E8 0x088FE3BC  # battle arena alloc / reset / teardown (arena_room)
 0x088B4EF0 0x08902B40             # render slot table
@@ -71,6 +80,7 @@
 0x089C34AC 0x089C4214             # scene change and multiplayer scene: submenu Local / LAN / Online, Local scene
 0x08A0758C 0x08A07AE0 0x08A07D18 0x08A07284  # map select time, senzu and stage rows: fixed in ranked free battle
 0x08A064B0                        # stage select next row: ranked free battle skips time and senzu
+0x08A0777C 0x089F6688             # stage select music row and music bar name: every song of the list (select_menu.inc ms_*)
 0x089D15F0 0x089D161C             # widget open and close: savedata progress boxes never shown
 0x0883EE74                        # text by id: mods refusal in the game's rejection box
 0x0881A140                        # local pad read: host skips the intro in WLAN
@@ -89,7 +99,8 @@
 0x0880BD3C                        # fighters' packet: life bars drawn before it (bars behind fighters)
 0x0898F130                        # fighter camera copy: BT3 camera (item 62)
 0x08A642A8                        # sceGuSetMatrix: BT3 field of view with the BT3 camera
-0x0898F22C                        # fighter special camera priority: 0 while the BT3 camera ignores a combo cut
+0x089ABE54                        # camera CPU projections: BT3 field of view in CMAN cameras (bt3_cam.inc cm_mats)
+0x08919674                        # fighter camera update: BT3 shadow camera (bt3_cam.inc bc_update)
 0x08A06BB8 0x089FC394 0x089FCC08  # character select colours: input, rows by colour, selector draw
 0x08A0A0A0                        # free battle select cursor dispatcher: item 81 select menus
 0x08A05634                        # stage select page draw: the BT3 map phase (item 81)
@@ -149,6 +160,7 @@
 0x08A04170 0x08A05164 0x08A053F4 0x08A05930 0x08A0753C 0x08A07118 0x08A05098 0x08A041BC  # cells, states per map, PACKFILE entries
 0x08A043DC 0x08A05054 0x08A0505C 0x08A042CC 0x08A044E8 0x08A05160 0x089C6E68 0x089C6E7C
 0x08A07124 0x08A0714C 0x08A81B88 0x08A81BAC 0x08A81934 0x08A81954 0x08AB9FA0 0x08AB9FA8 0x08AB9FB8  # battle build Random (overlays)
+0x089AB3E8  # demo camera (CMAN): TTT pulls it 10 units back along its view, BT3 does not (bt3_cam.inc cm_after)
 0x08983634 0x08983A00 0x089AAC48  # transformation type 2 (camera 2, cman): availability and setup refusals, Metamoru characters open with 039 (core/hooks/tr_wheel.inc)
 
 # battle effect classes converted to real 60 (TTT_VFX60=0 puts them back behind the gate)

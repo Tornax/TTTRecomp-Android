@@ -72,14 +72,15 @@ static bool hud_has(uint32_t pak, uint32_t code) {
 }
 // battle_ui pieces with a layout copy per HUD mode (asset patch hud_bt3): BT3 bars, 2 views, 4 views
 static void hud_redirect(Ctx& c) {
-    static const uint32_t RA[6] = {0x089DB198u, 0x089D8484u, 0x089E9F9Cu, 0x089EAB30u, 0x089F1ED0u, 0x089D6844u};
-    static const uint32_t CODE[6] = {14, 146, 40, 140, 129, 90};
-    static const uint32_t BT3[6] = {281, 282, 295, 0, 0, 294};
-    static const uint32_t V2[6] = {281, 285, 283, 284, 286, 287};
-    static const uint32_t V4[6] = {281, 291, 289, 290, 292, 293};
+    // the originals (mode Original) stay untouched: every other mode loads its own copy (target ring 131, defeated counter 153 too)
+    static const uint32_t RA[8] = {0x089DB198u, 0x089D8484u, 0x089E9F9Cu, 0x089EAB30u, 0x089F1ED0u, 0x089D6844u, 0x089F3064u, 0x089F3E28u};
+    static const uint32_t CODE[8] = {14, 146, 40, 140, 129, 90, 131, 153};
+    static const uint32_t BT3[8] = {281, 282, 295, 300, 0, 294, 301, 302};
+    static const uint32_t V2[8] = {281, 285, 283, 284, 286, 287, 301, 302};
+    static const uint32_t V4[8] = {281, 291, 289, 290, 292, 293, 301, 302};
     int i = 0;
-    while (i < 6 && (c.r[31] != RA[i] || c.r[6] != CODE[i])) i++;
-    if (i == 6 || !hud_bt3_want()) return;
+    while (i < 8 && (c.r[31] != RA[i] || c.r[6] != CODE[i])) i++;
+    if (i == 8 || !hud_bt3_want()) return;
     int lay = hud_split_layout();
     uint32_t to = lay == 4 ? V4[i] : lay == 2 ? V2[i] : BT3[i];
     if (!to) return;
@@ -825,6 +826,35 @@ static bool hud_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
         uint32_t o = c.r[4];
         if (hud_cpu_slot(o) < 0) return false;
         if (psp_l32(o + 0x6C)) psp_s8(o + 0x12C, 1);
+        return true;
+    }
+    return false;
+}
+
+// Kaio-ken red over the portrait of the Original bars: the AGS instance of the bar's portrait holder (+0x9C) drawn with less green and blue;
+// an animated instance gets its colour inside the draw (0x08840BA4 into +0x10..+0x1C), so the tint is applied there too
+static uint32_t kai_hin = 0;
+static float kai_hk = 0;
+static void kai_hud_col(Ctx& c, void (*orig)(Ctx&)) {
+    uint32_t pg = c.r[6], pb = c.r[7];
+    orig(c);
+    if (!kai_hin || pg != kai_hin + 0x14 || pb != kai_hin + 0x18) return;
+    FReg x; x.u = psp_l32(pg); x.f *= 1.0f - 0.8f * kai_hk; psp_s32(pg, x.u); x.u = psp_l32(pb); x.f *= 1.0f - 0.8f * kai_hk; psp_s32(pb, x.u);
+}
+static bool kai_hud_orig(Ctx& c, void (*orig)(Ctx&)) {
+    if (bh_on || !guest_ptr(hud_mgr) || !kai_any()) return false;
+    uint32_t in = c.r[4];
+    for (int k = 0; k < 4; k++) {
+        uint32_t bar = psp_l32(hud_mgr + 0x74 + 4 * k), h = guest_ptr(bar) ? psp_l32(bar + 0x9C) : 0;
+        if (!guest_ptr(h) || psp_l32(h) != in) continue;
+        float kt = kai_tint(psp_l32(bar + 0x6C));
+        if (kt <= 0) return false;
+        uint32_t g = psp_l32(in + 0x14), b = psp_l32(in + 0x18);
+        FReg x; x.u = g; x.f *= 1.0f - 0.8f * kt; psp_s32(in + 0x14, x.u); x.u = b; x.f *= 1.0f - 0.8f * kt; psp_s32(in + 0x18, x.u);
+        kai_hin = in; kai_hk = kt;
+        orig(c);
+        kai_hin = 0;
+        psp_s32(in + 0x14, g); psp_s32(in + 0x18, b);
         return true;
     }
     return false;

@@ -170,9 +170,9 @@ static bool zip_extract(const std::vector<uint8_t>& z, const ZipEntry& e, std::v
 }
 
 // a mkpak may wrap everything in a root folder: removed when every entry shares it
-// content folders a mod can carry at its top: Packfile, Shared, Roster, Lang and any HUD mod folder (BT3Hud, SZHud...)
+// content folders a mod can carry at its top: Packfile, Shared, Roster, Lang, Music and any HUD mod folder (BT3Hud, SZHud...)
 static bool mod_top_dir(const std::string& d) {
-    return d == "Packfile/" || d == "Shared/" || d == "Roster/" || d == "Lang/" || (d.size() > 4 && d.compare(d.size() - 4, 4, "Hud/") == 0);
+    return d == "Packfile/" || d == "Shared/" || d == "Roster/" || d == "Lang/" || d == "Music/" || (d.size() > 4 && d.compare(d.size() - 4, 4, "Hud/") == 0);
 }
 
 static std::string zip_common_root(const std::vector<ZipEntry>& list) {

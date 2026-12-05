@@ -112,7 +112,7 @@ static bool ignore_file(const std::string& name) {
     std::string n = name;
     for (auto& c : n) c = (char)tolower((unsigned char)c);
     return n.empty() || n[0] == '.' || n == "thumbs.db" || n == "desktop.ini" || n == "_pak.txt" || n == "_cola.bin" || n == "_txt1.bin" || n == "texto.txt" || n == "_vagp.txt" || n == "_tex.txt" || n == "config.set" || n == "preview_txts.txt" ||
-           n == "043_move_list_en.txt" || n == "color_name.txt" || n == "1_p_dmg" || n == "pre_cman" || n.compare(0, 17, "011_textures_dmg.") == 0 || n == "043_move_list_es.txt" || (n.size() > 4 && n.compare(n.size() - 4, 4, ".vfx") == 0);
+           n == "043_move_list_en.txt" || n == "color_name.txt" || n == "1_p_dmg" || n == "pre_cman" || n == "transform" || n.compare(0, 17, "011_textures_dmg.") == 0 || n == "043_move_list_es.txt" || (n.size() > 4 && n.compare(n.size() - 4, 4, ".vfx") == 0);
 }
 
 static bool ends_with(const std::string& s, const char* suffix) {
@@ -140,9 +140,13 @@ static std::vector<std::pair<std::string, std::string>> mod_active;   // enabled
 static std::string lower(std::string s) { for (auto& c : s) { c = (char)tolower((unsigned char)c); if (c == '\\') c = '/'; } return s; }
 
 static bool mod_rel(const std::string& fpath, std::string& rel) {
-    if (!mod_enabled || fpath.size() < mod_pk.size() || lower(fpath.substr(0, mod_pk.size())) != mod_pk) return false;
-    rel = lower(fpath.substr(mod_pk.size()));
-    while (!rel.empty() && rel.back() == '/') rel.pop_back();
+    size_t n = mod_pk.size();
+    if (!mod_enabled || fpath.size() < n) return false;
+    for (size_t i = 0; i < n; i++) { char c = (char)tolower((unsigned char)fpath[i]); if (c == '\\') c = '/'; if (c != mod_pk[i]) return false; }
+    size_t e = fpath.size();
+    while (e > n && (fpath[e - 1] == '/' || fpath[e - 1] == '\\')) e--;
+    rel.resize(e - n);
+    for (size_t i = n; i < e; i++) { char c = (char)tolower((unsigned char)fpath[i]); rel[i - n] = c == '\\' ? '/' : c; }
     return true;
 }
 
@@ -158,14 +162,16 @@ static std::string link_real(const std::string& p);
 static std::atomic<uint64_t> open_n(0), open_us(0);
 // startup profile (TTT boot): time and calls per disc function, printed once after the scan
 struct DProf { std::atomic<uint64_t> us{0}, n{0}; };
-static DProf dprof[48];
-static const char* const DPROF_N[48] = {"tex_base_size", "list_tex: cabeceras PNG", "fecha (last_write_time)", "listado de carpeta", "fechas de enlaces", "list_tree (recorrido)", "at3_register (wav)", "png_cabecera", "list_tex", "list_vagp", "list_txt1", "bt3_scan", "bt3_anm_scan", "bt3_eff_scan", "bt3_file_scan", "list_pak (con hijos)", "pak_folder (con hijos)", "at3_entry",
-                                        "list_tex: bloque BT3", "bt3_data: carga de P", "mod_type: listado", "list_pak: list_tree sin cache", "dmg: is_dir", "dmg: list_container", "dmg: pak cerrado", "list_pak: contenedor tocado por mod", "list_tex: cabecera sin cache", "list_tex: claves BT3 en cache",
+static DProf dprof[60];
+static const char* const DPROF_N[60] = {"tex_base_size", "list_tex: cabeceras PNG", "fecha (last_write_time)", "listado de carpeta", "fechas de enlaces", "list_tree (recorrido)", "at3_register (wav)", "png_cabecera", "list_tex", "list_vagp", "list_txt1", "bt3_scan", "bt3_anm_scan", "bt3_eff_scan", "bt3_file_scan", "list_pak (con hijos)", "pak_folder (con hijos)", "at3_entry",
+                                        "list_tex: bloque BT3", "bt3_data: carga de P", "mod_type: listado", "list_pak: list_tree sin cache", "dmg: is_dir", "dmg: list_container", "dmg: pak cerrado", "list_pak: tocado por mod desde cache", "list_tex: cabecera sin cache", "list_tex: claves BT3 en cache",
                                         "mods: lista de mods", "mods: recorrido Packfile", "mods: recorrido Shared", "mods: revision de archivos", "mods: voces", "dir_sig (firma de carpeta)", "listado desde memo", "listado adelantado (hilos)",
-                                        "seleccion: sel_layout", "seleccion: ro_labels", "seleccion: atlas de etiquetas", "seleccion: ags::remap", "seleccion: ro_force", "mapas: stage_assets", "roster::load", "stages::load", "mods_list", "roster_png", "links_load", "roster_links"};
+                                        "seleccion: sel_layout", "seleccion: ro_labels", "seleccion: atlas de etiquetas", "seleccion: ags::remap", "seleccion: ro_force", "mapas: stage_assets", "roster::load", "stages::load", "mods_list", "roster_png", "links_load", "roster_links",
+                                        "bt3_file_scan: desde cache", "bt3_file_scan: tipo", "bt3_file_scan: tamano en cache", "list_dir: mezcla de mods", "list_dir: enlaces de Shared", "list_tree: list_dir",
+                                        "caches: paks.cache", "caches: tex_hdr_read", "caches: txt1_info_load", "caches: tex_orig_read", "bt3_file_scan: contenedores sin archivos BT3", "list_tree: entradas"};
 struct DScope { int k; std::chrono::steady_clock::time_point t; DScope(int k_) : k(k_), t(std::chrono::steady_clock::now()) {} ~DScope() { dprof[k].us += (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t).count(); dprof[k].n++; } };
 static void dprof_print(const char* phase) {
-    for (int k = 0; k < 48; k++) if (dprof[k].n) printf("arranque: perfil %s: %s %llu veces, %llu ms\n", phase, DPROF_N[k], (unsigned long long)dprof[k].n, (unsigned long long)(dprof[k].us / 1000));
+    for (int k = 0; k < 60; k++) if (dprof[k].n) printf("arranque: perfil %s: %s %llu veces, %llu ms\n", phase, DPROF_N[k], (unsigned long long)dprof[k].n, (unsigned long long)(dprof[k].us / 1000));
     printf("arranque: perfil %s: aperturas de archivo %llu, %llu ms\n", phase, (unsigned long long)open_n, (unsigned long long)(open_us / 1000));
     for (auto& d : dprof) { d.us = 0; d.n = 0; }
 }
@@ -200,7 +206,36 @@ static int64_t date_of(const std::filesystem::path& p) {
     return ec ? 0 : (int64_t)t.time_since_epoch().count();
 }
 
+// binary form (magic TTPK): one read; the old text form is still read once and replaced on the next write
+static bool disc_cache_read_bin() {
+    std::vector<uint8_t> d;
+    FILE* f = fopen((disc_dir + "/paks.cache").c_str(), "rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    if (n < 12) { fclose(f); return false; }
+    d.resize((size_t)n);
+    bool rd = fread(d.data(), 1, d.size(), f) == d.size();
+    fclose(f);
+    if (!rd || memcmp(d.data(), "TTPK", 4)) return false;
+    size_t p = 4, e = d.size();
+    auto u32 = [&](uint32_t& v) { if (p + 4 > e) return false; memcpy(&v, &d[p], 4); p += 4; return true; };
+    auto str = [&](std::string& s) { uint32_t l; if (!u32(l) || p + l > e) return false; s.assign((const char*)&d[p], l); p += l; return true; };
+    uint32_t ver = 0, cnt = 0;
+    if (!u32(ver) || ver != 1 || !u32(cnt)) return false;
+    for (uint32_t i = 0; i < cnt; i++) {
+        std::string k; int64_t date; uint32_t type, np;
+        if (!str(k) || p + 8 > e) { disc_cache_dir.clear(); return false; }
+        memcpy(&date, &d[p], 8); p += 8;
+        if (!u32(type) || !u32(np)) { disc_cache_dir.clear(); return false; }
+        Container& c = disc_cache_dir[k];
+        c.date = date; c.type = (int)type; c.parts.clear(); c.parts.resize(np);
+        for (auto& q : c.parts) { uint32_t t; if (!str(q.fpath) || !u32(q.sz) || !u32(t)) { disc_cache_dir.clear(); return false; } q.type = (int)t; }
+    }
+    return true;
+}
 static void disc_cache_read() {
+    if (disc_cache_read_bin()) return;
+    disc_cache_dirty = true;
     FILE* f = fopen((disc_dir + "/paks.cache").c_str(), "r");
     if (!f) return;
     char line[1200];
@@ -230,14 +265,23 @@ static void disc_cache_read() {
 
 static void disc_cache_write() {
     if (!disc_cache_dirty) return;
-    FILE* f = fopen((disc_dir + "/paks.cache").c_str(), "w");
-    if (!f) return;
-    fprintf(f, "# v2\n");
+    std::vector<uint8_t> d;
+    d.reserve(16 << 20);
+    auto u32 = [&](uint32_t v) { uint8_t b[4]; memcpy(b, &v, 4); d.insert(d.end(), b, b + 4); };
+    auto str = [&](const std::string& s) { u32((uint32_t)s.size()); d.insert(d.end(), s.begin(), s.end()); };
+    d.insert(d.end(), {'T', 'T', 'P', 'K'});
+    u32(1); u32((uint32_t)disc_cache_dir.size());
     for (auto& kv : disc_cache_dir) {
-        fprintf(f, "# %s\t%lld\t%d\n", kv.first.c_str(), (long long)kv.second.date, kv.second.type);
-        for (auto& q : kv.second.parts) fprintf(f, "%s\t%u\t%d\n", q.fpath.c_str(), q.sz, q.type);
+        str(kv.first);
+        uint8_t b[8]; memcpy(b, &kv.second.date, 8); d.insert(d.end(), b, b + 8);
+        u32((uint32_t)kv.second.type); u32((uint32_t)kv.second.parts.size());
+        for (auto& q : kv.second.parts) { str(q.fpath); u32(q.sz); u32((uint32_t)q.type); }
     }
+    FILE* f = fopen((disc_dir + "/paks.cache").c_str(), "wb");
+    if (!f) return;
+    bool ok = fwrite(d.data(), 1, d.size(), f) == d.size();
     fclose(f);
+    if (!ok) return;
     disc_cache_dirty = false;
 }
 
@@ -344,7 +388,7 @@ static std::string to_utf8(const wchar_t* w) {
     if (n > 1) WideCharToMultiByte(CP_UTF8, 0, w, -1, &s[0], n, nullptr, nullptr);
     return s;
 }
-static void list_dir_raw(const std::string& folder, std::vector<DirEntry>& out) {
+static void list_dir_sys(const std::string& folder, std::vector<DirEntry>& out) {
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileExW((to_utf16(folder) + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
     if (h == INVALID_HANDLE_VALUE) return;
@@ -362,7 +406,7 @@ static void list_dir_raw(const std::string& folder, std::vector<DirEntry>& out) 
 #else
 // readdir + one fstatat per entry: std::filesystem asks size and date with two separate stats by full path, and on
 // Android's shared storage (FUSE) every stat is a round trip to the media daemon. Same values (date in ns since 1970)
-static void list_dir_raw(const std::string& folder, std::vector<DirEntry>& out) {
+static void list_dir_sys(const std::string& folder, std::vector<DirEntry>& out) {
     DIR* d = opendir(folder.c_str());
     if (!d) return;
     int fd = dirfd(d);
@@ -378,6 +422,110 @@ static void list_dir_raw(const std::string& folder, std::vector<DirEntry>& out) 
     closedir(d);
 }
 #endif
+// persistent listing index of assets/ (not cache/, not mods): cache/ls_index.bin, valid while the manifest is the same file; the port's
+// watcher drops it on any change under assets/ while it runs, asset_patches.py when it applies patches. TTT_LS_INDEX=0 turns it off
+static std::unordered_map<std::string, std::vector<DirEntry>> lx_map, lx_rec;
+static std::mutex lx_mx;
+static std::string lx_root, lx_dir;   // lx_dir: the same folder with its own case (Linux and Android folders are case-sensitive)
+static bool lx_on = false;
+static std::atomic<bool> lx_dropped{false};
+static uint64_t lx_stamp = 0;
+static int lx_hit = 0, lx_miss = 0;
+static const uint32_t LX_VER = 1;
+static bool lx_mine(const std::string& k) { return !lx_root.empty() && k.compare(0, lx_root.size(), lx_root) == 0 && (k.size() == lx_root.size() || k[lx_root.size()] == '/') && k.find("/..", lx_root.size()) == std::string::npos && k.find("/cache", lx_root.size()) == std::string::npos; }   // assets/../mods is not assets
+static void list_dir_raw(const std::string& folder, std::vector<DirEntry>& out) {
+    if (!lx_on) { list_dir_sys(folder, out); return; }
+    std::string k = lower(folder);
+    while (!k.empty() && k.back() == '/') k.pop_back();
+    if (!lx_mine(k)) { list_dir_sys(folder, out); return; }
+    {
+        std::lock_guard<std::mutex> g(lx_mx);
+        auto it = lx_map.find(k);
+        if (it != lx_map.end()) { out.insert(out.end(), it->second.begin(), it->second.end()); lx_hit++; return; }
+    }
+    std::vector<DirEntry> v;
+    list_dir_sys(folder, v);
+    out.insert(out.end(), v.begin(), v.end());
+    std::lock_guard<std::mutex> g(lx_mx);
+    lx_miss++;
+    lx_rec[k] = std::move(v);
+}
+static std::string lx_file() { return lx_dir + "/cache/ls_index.bin"; }
+static void lx_drop(const char* why) {
+    if (lx_dropped.exchange(true)) return;
+    std::error_code ec;
+    if (std::filesystem::remove(std::filesystem::u8path(lx_file()), ec)) printf("disc: indice de carpetas descartado (%s)\n", why);
+}
+void psp_disc_index_drop() { if (!lx_root.empty()) lx_drop("pedido desde Desarrollo"); }
+static uint64_t lx_sig(const std::string& p) {
+    std::error_code ec;
+    auto fp = std::filesystem::u8path(p);
+    uint64_t sz = (uint64_t)std::filesystem::file_size(fp, ec);
+    if (ec) return 0;
+    uint64_t t = (uint64_t)std::filesystem::last_write_time(fp, ec).time_since_epoch().count();
+    return (sz * 0x9E3779B97F4A7C15ull) ^ t;
+}
+static void lx_load(const std::string& root) {
+    const char* e = getenv("TTT_LS_INDEX");
+    if (e && *e == '0') return;
+    lx_dir = root;
+    while (!lx_dir.empty() && lx_dir.back() == '/') lx_dir.pop_back();
+    lx_root = lower(lx_dir);
+    lx_stamp = lx_sig(root + "/manifiesto.txt") ^ (lx_sig(root + "/shared.txt") * 31) ^ (lx_sig(root + "/.port_assets_ok") * 131) ^ LX_VER;
+    lx_on = true;
+    FILE* f = fopen(lx_file().c_str(), "rb");
+    if (!f) { printf("disc: indice de carpetas: sin archivo, se arma en este arranque\n"); return; }
+    std::vector<uint8_t> d;
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    if (n > 16) { d.resize((size_t)n); if (fread(d.data(), 1, d.size(), f) != d.size()) d.clear(); }
+    fclose(f);
+    size_t o = 0;
+    auto u32 = [&](uint32_t& v) { if (o + 4 > d.size()) return false; memcpy(&v, &d[o], 4); o += 4; return true; };
+    auto u64 = [&](uint64_t& v) { if (o + 8 > d.size()) return false; memcpy(&v, &d[o], 8); o += 8; return true; };
+    auto str = [&](std::string& v) { uint32_t l; if (!u32(l) || o + l > d.size()) return false; v.assign((const char*)&d[o], l); o += l; return true; };
+    uint32_t mg = 0, nd = 0; uint64_t st = 0;
+    if (!u32(mg) || mg != 0x584C5454u || !u64(st) || st != lx_stamp || !u32(nd)) { printf("disc: indice de carpetas viejo, se rearma\n"); return; }
+    lx_map.reserve(nd);
+    for (uint32_t i = 0; i < nd; i++) {
+        std::string k; uint32_t ne;
+        if (!str(k) || !u32(ne)) { lx_map.clear(); printf("disc: indice de carpetas danado, se rearma\n"); return; }
+        std::vector<DirEntry>& v = lx_map[k];
+        v.resize(ne);
+        for (auto& x : v) {
+            uint64_t dt; uint32_t fl;
+            if (!str(x.name) || !u64(x.sz) || !u64(dt) || !u32(fl)) { lx_map.clear(); printf("disc: indice de carpetas danado, se rearma\n"); return; }
+            x.date = (int64_t)dt; x.dir = fl & 1;
+        }
+    }
+    printf("disc: indice de carpetas: %u carpetas\n", nd);
+}
+static void lx_save() {
+    if (!lx_on) return;
+    lx_on = false;   // the index serves the startup scan only: later listings (reload, tools) read the disk
+    printf("disc: indice de carpetas: %d carpetas servidas, %d leidas del disco\n", lx_hit, lx_miss);
+    if (!lx_miss || lx_dropped) return;
+    std::lock_guard<std::mutex> g(lx_mx);
+    for (auto& kv : lx_rec) lx_map[kv.first] = std::move(kv.second);
+    lx_rec.clear();
+    std::vector<uint8_t> d;
+    auto u32 = [&](uint32_t v) { size_t o = d.size(); d.resize(o + 4); memcpy(&d[o], &v, 4); };
+    auto u64 = [&](uint64_t v) { size_t o = d.size(); d.resize(o + 8); memcpy(&d[o], &v, 8); };
+    auto str = [&](const std::string& v) { u32((uint32_t)v.size()); d.insert(d.end(), v.begin(), v.end()); };
+    u32(0x584C5454u); u64(lx_stamp); u32((uint32_t)lx_map.size());
+    for (auto& kv : lx_map) {
+        str(kv.first); u32((uint32_t)kv.second.size());
+        for (auto& x : kv.second) { str(x.name); u64(x.sz); u64((uint64_t)x.date); u32(x.dir ? 1u : 0u); }
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::u8path(lx_dir + "/cache"), ec);
+    std::string tmp = lx_file() + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (!f) return;
+    bool ok = fwrite(d.data(), 1, d.size(), f) == d.size();
+    fclose(f);
+    if (ok) { std::filesystem::rename(std::filesystem::u8path(tmp), std::filesystem::u8path(lx_file()), ec); printf("disc: indice de carpetas guardado: %u carpetas, %u KB\n", (unsigned)lx_map.size(), (unsigned)(d.size() >> 10)); }
+}
+
 // startup scan: folder listings kept by lower-case path, the folders mods touch listed ahead on worker threads
 static std::atomic<bool> ls_memo_on{false}, ls_stop{false};
 static std::mutex ls_mx;
@@ -487,6 +635,7 @@ static void list_dir_fs(const std::string& folder, std::vector<DirEntry>& out) {
     std::string real = link_real(folder);
     list_dir_os(real, out);
     if (link_dirs.empty()) return;
+    DScope ds_(52);
     std::string k = link_key(folder), kr = link_key(real);
     link_add(out, k);
     if (kr != k) link_add(out, kr);
@@ -695,6 +844,7 @@ static void list_dir(const std::string& folder, std::vector<DirEntry>& out) {
     if (!mod_rel(folder, rel)) return;
     auto it = mod_dirs.find(rel);
     if (it == mod_dirs.end() || it->second.empty()) return;
+    DScope ds_(51);
     bool num = mod_numbered(rel), t1 = ends_with(rel, ".txt1");
     std::set<std::string> covering;
     for (auto& e : it->second) covering.insert(mod_key(e.name, e.dir, num, t1));
@@ -1322,7 +1472,10 @@ static void roster_assets(const std::string& root_d) {
         char n1[64], n2[64], n3[64];
         snprintf(n1, sizeof(n1), "/%03u_new_%d.ags", a, c->sysid);
         snprintf(n2, sizeof(n2), "/%03u_new_%d_room.ags", a + 1, c->sysid);
-        snprintf(n3, sizeof(n3), "/%03u_render_new_%d.rhg.png", a + 2, c->sysid);
+        int w = 0, h = 0, cols = 0, x = 1;   // a big.png at a multiple of 264x172 is that render at higher resolution (@Nx), like mid and small
+        if (png_cabecera(f, &w, &h, &cols) && w % 264 == 0 && h % 172 == 0 && w / 264 == h / 172 && w / 264 > 1) x = w / 264;
+        if (x > 1) snprintf(n3, sizeof(n3), "/%03u_render_new_%d.rhg@%dx.png", a + 2, c->sysid, x);
+        else snprintf(n3, sizeof(n3), "/%03u_render_new_%d.rhg.png", a + 2, c->sysid);
         ro_force(rr + n1, sel0, files);
         ro_force(rr + n2, room0, files);
         ro_force(rr + n3, f, files);
@@ -1344,6 +1497,7 @@ int psp_cr_big(int sysid) {
 // 16 + j, thumbnail 18 + j, name 12 + j; one new texture per map (names: one atlas per 11 maps, same number in every language)
 int st_small_base = -1;   // first texture of the new maps' thumbnails in map_selector_bg.rhg (generated map renders)
 int st_names_base = -1;   // first texture of the new maps' name atlases in 08_map_names_bg.rhg
+static bool fs_sig(const std::string& path, uint64_t* sz, int64_t* date);
 static void stage_assets(const std::string& root_d) {
     auto& sd = stages::defs();
     if (sd.maps.empty()) return;
@@ -1397,6 +1551,33 @@ static void stage_assets(const std::string& root_d) {
             for (size_t r = 0; r < rhgs.size(); r++) {
                 std::string lang = PAKS[r][1];
                 for (int a = 0; a * 11 < nm; a++) {
+                    std::string out = cache + "/" + lang + "_names_" + std::to_string(a) + ".png", sig = "v1|" + lang;
+                    {   // inputs of this atlas (name images by size and date, or the written name): an unchanged atlas is not drawn again
+                        uint64_t fz = 0; int64_t fd = 0;
+                        fs_sig("../../games/ttt/fonts/map_name/font.fnt", &fz, &fd);
+                        sig += "|" + std::to_string(fz) + ":" + std::to_string(fd);
+                        for (int j = a * 11; j < std::min(nm, a * 11 + 11); j++) {
+                            std::string f;
+                            for (const std::string& c : {"name_" + lang + ".png", std::string("name.png"), std::string("name_en.png")}) if (f.empty()) f = img(sd.maps[j], c);
+                            if (f.empty()) { sig += "|t:" + stages::name_of(stages::OLD + j, lang == "es"); continue; }
+                            fz = 0; fd = 0; fs_sig(f, &fz, &fd);
+                            sig += "|" + f + ":" + std::to_string(fz) + ":" + std::to_string(fd);
+                        }
+                    }
+                    {
+                        std::vector<uint8_t> old;
+                        if (read_file(out + ".sig", old, true) && old.size() > 2 && is_file(out)) {
+                            std::string o((const char*)old.data(), old.size());
+                            size_t nl = o.find('\n');
+                            if (nl != std::string::npos && o.substr(nl + 1) == sig) {
+                                int S0 = atoi(o.c_str());
+                                char n[32];
+                                if (S0 > 1) snprintf(n, sizeof(n), "/%02d@%dx.png", base + a + 1, S0); else snprintf(n, sizeof(n), "/%02d.png", base + a + 1);
+                                ro_force(rhgs[r] + n, out, files);
+                                continue;
+                            }
+                        }
+                    }
                     std::vector<std::vector<uint32_t>> ims; std::vector<std::array<int, 2>> sz;
                     int S = 1;
                     for (int j = a * 11; j < std::min(nm, a * 11 + 11); j++) {
@@ -1429,8 +1610,8 @@ static void stage_assets(const std::string& root_d) {
                             at[(size_t)(dy + y) * W + dx + x] = ims[q][(size_t)sy * w + sx];
                         }
                     }
-                    std::string out = cache + "/" + lang + "_names_" + std::to_string(a) + ".png";
                     roster_png(out, W, W, at);
+                    if (FILE* sf = fopen((out + ".sig").c_str(), "wb")) { std::string o = std::to_string(S) + "\n" + sig; fwrite(o.data(), 1, o.size(), sf); fclose(sf); }
                     char n[32];
                     if (S > 1) snprintf(n, sizeof(n), "/%02d@%dx.png", base + a + 1, S); else snprintf(n, sizeof(n), "/%02d.png", base + a + 1);
                     ro_force(rhgs[r] + n, out, files);
@@ -1578,7 +1759,16 @@ static void mods_init() {
             for (int l = 0; l < 3; l++) { size_t b = t.find('|'); v.name[l] = t.substr(0, b); t = b == std::string::npos ? v.name[l] : t.substr(b + 1); }
             for (int l = 1; l < 3; l++) if (v.name[l].empty()) v.name[l] = v.name[0];
             int other = 0;
-            { DScope ds_(32); voice_walk(root_d + "/" + m.id + "/Lang/" + m.id + "/Packfile", "", v, other); }
+            std::string lr = root_d + "/" + m.id + "/Lang/", ld = lr + m.id;
+            if (!is_dir(ld)) {   // the pack's own folder named differently from the mod (renamed mod): its only Lang folder
+                std::vector<DirEntry> ls;
+                list_dir_fs(lr, ls);
+                std::string one;
+                int nd = 0;
+                for (auto& x : ls) if (x.dir) { one = x.name; nd++; }
+                if (nd == 1) { ld = lr + one; printf("mods: %s: voces en Lang/%s\n", m.id.c_str(), one.c_str()); }
+            }
+            { DScope ds_(32); voice_walk(ld + "/Packfile", "", v, other); }
             printf("mods: %s: voces %s, %u audios, %u paks%s\n", m.id.c_str(), v.name[0].c_str(), (unsigned)v.wav.size(), (unsigned)v.raw.size(), other ? (", " + std::to_string(other) + " archivos ignorados").c_str() : "");
             voice_packs.push_back(v);
             if (patch_mod_on("voice_lang") > 0 && voice_packs.size() == 1) printf("mods: %s: fila de idioma de voces activada\n", m.id.c_str());
@@ -1637,7 +1827,8 @@ static void mods_init() {
 static void list_tree(const std::string& base, const std::string& rel, std::vector<Part>& parts) {
     DScope ds_(5);
     std::vector<DirEntry> inp;
-    list_dir(rel.empty() ? base : base + "/" + rel, inp);
+    { DScope ds_l(53); list_dir(rel.empty() ? base : base + "/" + rel, inp); }
+    dprof[59].n += inp.size();
     for (auto& e : inp) {
         std::string r = rel.empty() ? e.name : rel + "/" + e.name;
         if (ignore_file(e.name)) continue;
@@ -2021,12 +2212,14 @@ static std::string at3_key_of(uint32_t id) { return id && id <= at3_reg.size() ?
 // ---------------- lip sync from the voice audio (item 29.2) ----------------
 // each character voice gets a mouth level per 1/60 s (0 closed, 1 slightly open, 2 half, 3 open) from its wav the first time it plays;
 // a voice that starts playing belongs to the character folder of its key (Characters/<x>/Voices/...)
-struct LipTalk { uint32_t id; std::string dir; uint64_t t0, last; int64_t frames; };
+struct LipTalk { uint32_t id; std::string dir; uint64_t t0, last; int64_t frames; int slot; };   // slot: fighter table slot that started the voice (-1 unknown)
+struct LipStart { int slot; std::string dir; uint64_t t; };
 struct LipShout { uint32_t id; int slot; uint64_t t0; int64_t lp0, lp1; std::vector<uint8_t> lv; };   // a fighter shout (ki charge, transformation) by its slot of the fighter table; lp0..lp1 = loop in steps
 static std::vector<LipShout> lip_shouts;
 std::atomic<int> lip_shout_n{0};
 static std::map<uint32_t, std::vector<uint8_t>> lip_env;
 static std::vector<LipTalk> lip_talk;
+static std::vector<LipStart> lip_starts;   // voice starts of the fighters (stream channel = slot + 1), taken by the voice that then begins to play
 static std::mutex lip_mx;
 static std::map<uint32_t, int> lip_paks;   // guest address where a Characters/ entry was read -> PACKFILE entry
 
@@ -2100,14 +2293,29 @@ static void lip_fill(uint32_t id, At3Wav& w, int64_t frame) {   // at3_mutex hel
             if (logs++ < 20) printf("lip: %s, %u pasos en %llu ms (en el hilo del juego)\n", w.key.c_str(), (unsigned)lip_env[id].size(), (unsigned long long)((disc_us() - t0) / 1000));
         }
         lip_talk.erase(std::remove_if(lip_talk.begin(), lip_talk.end(), [&](const LipTalk& t) { return t.id == id; }), lip_talk.end());
-        lip_talk.push_back({id, lower(w.key.substr(0, v)), now, now, 1});
+        std::string dir = lower(w.key.substr(0, v));
+        int slot = -1;
+        lip_starts.erase(std::remove_if(lip_starts.begin(), lip_starts.end(), [&](const LipStart& t) { return now - t.t > 3000000; }), lip_starts.end());
+        for (size_t i = 0; i < lip_starts.size(); i++) if (lip_starts[i].dir == dir) { slot = lip_starts[i].slot; lip_starts.erase(lip_starts.begin() + (long)i); break; }
+        lip_talk.push_back({id, dir, now, now, 1, slot});
         return;
     }
     for (auto& t : lip_talk) if (t.id == id) { t.last = now; t.frames = std::max(t.frames, frame + 1); }
 }
 
-// mouth level of the character whose PACKFILE entry was read at guest address pak (-1 = not speaking or unknown)
-int psp_lip_level(uint32_t pak, int* known) {
+// a fighter's voice starts on stream channel slot + 1 (0x08852F64, 0x08907CDC): its PACKFILE entry gives the voice folder
+void psp_lip_voice_start(int slot, uint32_t idx) {
+    if (!disc_ready || idx >= disc_pk.size()) return;
+    std::string f = lower(disc_pk[idx].fpath);
+    size_t v = f.find("/voices/");
+    if (v == std::string::npos) return;
+    std::lock_guard<std::mutex> g(lip_mx);
+    lip_starts.push_back({slot, f.substr(0, v), disc_us()});
+    if (lip_starts.size() > 16) lip_starts.erase(lip_starts.begin());
+}
+// mouth level of the fighter in slot (voices it started), else of the character whose PACKFILE entry was read at guest address pak
+// (-1 = not speaking or unknown)
+int psp_lip_level(uint32_t pak, int* known, int slot) {
     std::lock_guard<std::mutex> g(lip_mx);
     auto it = lip_paks.find(pak);
     *known = it != lip_paks.end();
@@ -2122,7 +2330,7 @@ int psp_lip_level(uint32_t pak, int* known) {
         size_t n = env == lip_env.end() ? 0 : env->second.size();
         size_t k = dt < delay ? 0 : (size_t)((dt - delay) * 60 / 1000000);
         if (k >= n || dt > (uint64_t)t.frames * 46440 + 150000) { lip_talk.erase(lip_talk.begin() + (long)i); continue; }
-        if (t.dir != dir) continue;
+        if (t.slot >= 0 && slot >= 0 ? t.slot != slot : t.dir != dir) continue;   // two fighters of the same character: only the one that speaks
         return dt < delay ? 0 : env->second[k];
     }
     return -1;
@@ -2820,9 +3028,11 @@ static bool bt3_bytes(const std::string& real, int num, std::vector<uint8_t>** o
 // sizes of the BT3 conversions (assets/cache/bt3_sizes.txt): the startup scan needs only the sizes; the bytes are converted
 // when the game reads them or by the warm-up thread once the window is open (psp_disc_warm)
 struct Bt3Size { uint64_t sz = 0; int64_t date = 0; int hud = 0; std::map<int, uint32_t> num; std::string path; std::vector<std::array<int, 7>> tex; std::map<int, std::string> tdir; };   // H: hud = w << 16 | h, path = PNG of an opened P
-static std::map<std::string, Bt3Size> bt3_sizes;   // "P|real" (entries of a P file) or "C<kind>|real" (one converted file)
+static std::unordered_map<std::string, Bt3Size> bt3_sizes;   // "P|real" (entries of a P file) or "C<kind>|real" (one converted file)
 static bool bt3_sizes_dirty = false, bt3_sizes_read_done = false;
 static std::vector<std::pair<std::string, int>> bt3_warm_p, bt3_warm_c;
+struct Bt3WarmLazy { std::string folder; std::vector<std::pair<std::string, int>> files; };   // real paths found by the warm thread
+static std::vector<Bt3WarmLazy> bt3_warm_l;
 static std::unordered_map<std::string, std::unordered_map<std::string, DirEntry>> sig_memo;   // startup only
 static void dir_sig(const std::string& d, uint64_t* sz, int64_t* date) {
     std::vector<DirEntry> v;
@@ -2878,6 +3088,33 @@ static bool fs_sig(const std::string& path, uint64_t* sz, int64_t* date) {   // 
         *sz = m->second.first; *date = m->second.second;
     } else { *sz = e->second.sz; *date = e->second.date; }
     return true;
+}
+// a folder's own date (FILETIME) from its parent's listing during the startup scan (index or memo), else from the folder itself
+static int64_t scan_date(const std::string& path) {
+    static int use = -1;
+    if (use < 0) { const char* e = getenv("TTT_SCAN_DATE"); use = e && *e == '0' ? 0 : 1; }
+    if (!use) return date_of(std::filesystem::u8path(path));
+    std::string q = path;
+    for (auto& ch : q) if (ch == '\\') ch = '/';
+    while (q.size() > 1 && q.back() == '/') q.pop_back();
+    size_t c = q.find_last_of('/');
+    if (scan_memo && c != std::string::npos) {
+        std::lock_guard<std::mutex> g(sig_mx);
+        std::string dir = q.substr(0, c);
+        auto it = sig_memo.find(dir);
+        if (it == sig_memo.end()) {
+            std::vector<DirEntry> v;
+            list_dir_os(dir, v);
+            auto& m = sig_memo[dir];
+            for (auto& e : v) m[lower(e.name)] = e;
+            it = sig_memo.find(dir);
+        }
+        auto e = it->second.find(lower(q.substr(c + 1)));
+        return e == it->second.end() ? 0 : e->second.date;
+    }
+    DScope ds_(2);
+    DirEntry e;
+    return stat_one(q, e) ? e.date : 0;
 }
 // small headers read at startup (wav format, PNG size, first bytes of BT3 files) kept in assets/cache/headers.txt by file
 // size and date: a cold start opens none of those files again
@@ -3134,8 +3371,39 @@ static bool bt3_stage_entry(PkEntry& x, const std::string& fpath, uint64_t fsz) 
     MapFx mf = map_fx(fpath);
     if (mf.any) { s.fxbin = mf.bin; s.fx[0] = mf.haze; s.fx[1] = mf.bub; s.fx[2] = mf.storm; }
     bt3::StageInfo si;
-    auto r = bt3_stage_make(s, &si, false);
-    if (r->empty()) { printf("mapas: %s: el escenario BT3 no se pudo leer\n", x.fpath.c_str()); return false; }
+    // sizes and texture counts from the BT3 size cache (kind S + effects key): the stage is built only when the game reads it
+    static int sc_on = -1;
+    if (sc_on < 0) { const char* e = getenv("TTT_STAGE_CACHE"); sc_on = e && *e == '0' ? 0 : 1; }
+    std::string kind = "S";
+    {
+        uint64_t h = 1469598103934665603ull, fz = 0; int64_t fd = 0;
+        std::string k = mf.any ? s.fxbin + "|" + std::to_string(s.fx[0]) + "|" + std::to_string(s.fx[1]) + "|" + std::to_string(s.fx[2]) : std::string();
+        if (!s.fxbin.empty()) fs_sig(s.fxbin, &fz, &fd);
+        k += "|" + std::to_string(fz) + "|" + std::to_string(fd);
+        for (char ch : k) { h ^= (uint8_t)ch; h *= 1099511628211ull; }
+        char b[24]; snprintf(b, sizeof b, "S%016llx", (unsigned long long)h); kind = b;
+    }
+    Bt3Size* z = sc_on ? bt3_size_of(kind, real, false) : nullptr;
+    std::vector<uint32_t> sizes;
+    bool hit = z && z->num.count(100) && z->num.count(bt3::STAGE_ENTRIES - 1);
+    if (hit) {
+        auto g = [&](int k) { auto it = z->num.find(k); return it == z->num.end() ? 0 : (int)it->second; };
+        si.ntex = g(100); si.scroll_tex = g(101); si.surf_tex = g(102); si.obj_tex = g(103); si.ptcl_wtex = g(104); si.ptcl_etex = g(105); si.ptcl_stex = g(106);
+        for (int k = 0, n = g(199); k < n; k++) si.banks.push_back(g(200 + k));
+        for (int k = 0, n = g(299); k < n; k++) si.ptcl_src.push_back((uint8_t)g(300 + k));
+        for (int i = 0; i < bt3::STAGE_ENTRIES; i++) sizes.push_back((uint32_t)g(i));
+    } else {
+        auto r = bt3_stage_make(s, &si, false);
+        if (r->empty()) { printf("mapas: %s: el escenario BT3 no se pudo leer\n", x.fpath.c_str()); return false; }
+        for (int i = 0; i < bt3::STAGE_ENTRIES; i++) sizes.push_back((uint32_t)(*r)[i].size());
+        if (sc_on) if (Bt3Size* w = bt3_size_of(kind, real, true)) {
+            for (int i = 0; i < bt3::STAGE_ENTRIES; i++) w->num[i] = sizes[i];
+            w->num[100] = si.ntex; w->num[101] = si.scroll_tex; w->num[102] = si.surf_tex; w->num[103] = si.obj_tex; w->num[104] = si.ptcl_wtex; w->num[105] = si.ptcl_etex; w->num[106] = si.ptcl_stex;
+            w->num[199] = (uint32_t)si.banks.size(); for (size_t k = 0; k < si.banks.size(); k++) w->num[200 + (int)k] = (uint32_t)si.banks[k];
+            w->num[299] = (uint32_t)si.ptcl_src.size(); for (size_t k = 0; k < si.ptcl_src.size(); k++) w->num[300 + (int)k] = si.ptcl_src[k];
+            w->hud = 0; bt3_sizes_dirty = true;
+        }
+    }
     s.ntex = si.ntex; s.banks = si.banks; s.nscroll = si.scroll_tex; s.nsurf = si.surf_tex; s.nobj = si.obj_tex; s.nwt = si.ptcl_wtex; s.net = si.ptcl_etex; s.nst = si.ptcl_stex;
     s.id0 = (uint32_t)tex_reg.size() + 1;
     int nb = (int)si.banks.size();
@@ -3150,11 +3418,12 @@ static bool bt3_stage_entry(PkEntry& x, const std::string& fpath, uint64_t fsz) 
         tex_reg_push(t);
     }
     Container c; c.type = 1;
-    for (int i = 0; i < bt3::STAGE_ENTRIES; i++) { Part q; q.type = 11; q.id = i; q.sz = (uint32_t)(*r)[i].size(); q.fpath = std::to_string(i); c.parts.push_back(q); s.sizes.push_back(q.sz); }
+    for (int i = 0; i < bt3::STAGE_ENTRIES; i++) { Part q; q.type = 11; q.id = i; q.sz = sizes[i]; q.fpath = std::to_string(i); c.parts.push_back(q); s.sizes.push_back(q.sz); }
     { std::lock_guard<std::mutex> g(bt3_stage_mx); bt3_stage_of[x.fpath] = s; bt3_stage_built.erase(x.fpath); }
     disc_containers[x.fpath] = c;
     x.key = x.fpath; x.folder = true;
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (hit) { static int hl = 0; if (hl++ < 3) printf("mapas: %s: escenario BT3 desde la cache de tamanos en %.1f ms, %d texturas\n", x.fpath.c_str(), ms, si.ntex); return true; }
     printf("mapas: %s: escenario BT3 leido en %.0f ms: %d texturas, %d grupos, %d partes, %d tiras, %d vertices, %d nodos, octree %d, %d zonas, %d mallas de colision, %d REL, %d EX, bancos %d\n",
            x.fpath.c_str(), ms, si.ntex, si.groups, si.parts, si.strips, si.verts, si.nodes, si.octree, si.zones, si.meshes, si.rel, si.ex, (int)si.banks.size());
     if (si.scroll_tex) printf("mapas: %s: lamina de nubes BT3: %d triangulos, %.0f vertices, %d texturas, tamano %.0f, velocidad %.5f, angulo %.1f\n", x.fpath.c_str(), si.scroll_tris, si.scroll[3], si.scroll_tex, si.scroll[0], si.scroll[1], si.scroll[2]);
@@ -3360,6 +3629,8 @@ static uint32_t mq_variant(uint32_t id);
 static bool mq_serve(uint32_t id, int* w, int* h, const uint32_t** px);
 static uint32_t tn_variant(uint32_t id);
 static bool tn_serve(uint32_t id, int* w, int* h, const uint32_t** px);
+static uint32_t mi_variant(uint32_t id);
+static bool mi_serve(uint32_t id, int* w, int* h, const uint32_t** px);
 static uint32_t tex_variant(const uint8_t* d) {
     uint32_t id, chk;
     if (memcmp(d, TEX_MARKER, 8)) return 0;
@@ -3368,7 +3639,7 @@ static uint32_t tex_variant(const uint8_t* d) {
     if (psp_windows_on > 0) tex_window(id);
     int pg = tex_icon_page(tex_reg[id - 1]);
     if (pg >= 0) icons_bound(pg);
-    return (pg >= 0 ? icons_epoch(pg) : 0) ^ rov_variant(id) ^ tw_variant(id) ^ rq_variant(id) ^ mq_variant(id) ^ tn_variant(id) ^ (patch_tex_idkey ? id * 0x9E3779B1u : 0);
+    return (pg >= 0 ? icons_epoch(pg) : 0) ^ rov_variant(id) ^ tw_variant(id) ^ rq_variant(id) ^ mq_variant(id) ^ tn_variant(id) ^ mi_variant(id) ^ (patch_tex_idkey ? id * 0x9E3779B1u : 0);
 }
 
 extern uint32_t psp_tex_force;
@@ -3435,6 +3706,7 @@ static bool tex_png_buscar(const uint8_t* d, uint32_t dir, uint32_t cdir, int gw
     { int sw = 0, sh = 0; const uint32_t* spx = nullptr; if (!psp_tex_force && rq_serve(id, &sw, &sh, &spx)) { tw = sw; th = sh; tpx = spx; } }   // map select 3D: Random's mark
     { int sw = 0, sh = 0; const uint32_t* spx = nullptr; if (!psp_tex_force && mq_serve(id, &sw, &sh, &spx)) { tw = sw; th = sh; tpx = spx; } }   // generated map renders
     { int sw = 0, sh = 0; const uint32_t* spx = nullptr; if (!psp_tex_force && tn_serve(id, &sw, &sh, &spx)) { tw = sw; th = sh; tpx = spx; } }   // names as text
+    { int sw = 0, sh = 0; const uint32_t* spx = nullptr; if (!psp_tex_force && mi_serve(id, &sw, &sh, &spx)) { tw = sw; th = sh; tpx = spx; } }   // BT3 main menu icons
     int page = tex_icon_page(*t);
     if (page >= 0) icons_compose(page, id, t->width0, t->height0, t->w, t->h, t->px.data(), t->psp, &tw, &th, &tpx);
     // the texel space the GE declares can be larger than the game image (non power of two sizes):
@@ -4265,10 +4537,17 @@ static void bt3_conv_make(const std::string& real, int kind, Bt3Conv& b) {
     if (b.st.models && logs++ < 40) printf("disc: %s: %d modelos de VFX traducidos%s\n", real.c_str(), b.st.models, b.st.bad ? ", con errores" : "");
 }
 
+static bool iends(const std::string& s, const char* t) {   // ends with t (lower-case), any case, no copy
+    size_t n = strlen(t);
+    if (s.size() < n) return false;
+    for (size_t i = 0; i < n; i++) if (tolower((unsigned char)s[s.size() - n + i]) != t[i]) return false;
+    return true;
+}
 static int bt3_file_kind(const std::string& key, const Part& q, const std::string& real) {
+    if (iends(q.fpath, ".canm")) return 1;
+    if (!iends(q.fpath, ".pak")) return 0;
     std::string l = lower(q.fpath), k = lower(key) + "/" + l;
-    if (ends_with(l, ".canm")) return 1;
-    if (!ends_with(l, ".pak") || k.find("/3_effects/") == std::string::npos) return 0;
+    if (k.find("/3_effects/") == std::string::npos) return 0;
     uint8_t h[8];
     if (!q.sz) return 2;
     if (q.sz < 8) return 0;
@@ -4287,33 +4566,42 @@ static bool bt3_linked(const std::string& key) {
     }
     return false;
 }
-static void bt3_file_scan(Container& c, const std::string& key, const std::string& folder) {
+// rec (index, kind, size per BT3 file) is filled only when every size came from the cache
+static void bt3_file_scan(Container& c, const std::string& key, const std::string& folder, std::vector<Part>* rec = nullptr) {
     DScope ds_(14);
     if (!patch_bt3_chars.val || (!mod_touches(key) && !bt3_linked(key))) return;
     std::vector<size_t> idx; std::vector<std::string> reals; std::vector<int> kinds;
     for (size_t i = 0; i < c.parts.size(); i++) {
         const Part& q = c.parts[i];
-        if (q.type) continue;
-        std::string l = lower(q.fpath);
-        if (!ends_with(l, ".canm") && !ends_with(l, ".pak")) continue;
+        if (q.type || (!iends(q.fpath, ".canm") && !iends(q.fpath, ".pak"))) continue;
         std::string r = bt3_real(folder, q.fpath);
         int kd = bt3_file_kind(key, q, r);
-        if (kd) { idx.push_back(i); reals.push_back(r); kinds.push_back(kd); }
+        if (kd) { idx.push_back(i); reals.push_back(std::move(r)); kinds.push_back(kd); }
     }
-    if (idx.empty()) return;
+    if (idx.empty()) { if (rec) rec->push_back(Part()); return; }
     auto t0 = std::chrono::steady_clock::now();
-    std::vector<Bt3Conv> made(idx.size());
     std::vector<char> have(idx.size(), 0);
     int cached = 0;
+    static const std::string ck[4] = {"C0", "C1", "C2", "C3"};
     for (size_t j = 0; j < idx.size(); j++) {   // sizes already known: converted later, when read
         bt3_warm_c.push_back({reals[j], kinds[j]});
-        Bt3Size* z = bt3_size_of("C" + std::to_string(kinds[j]), reals[j], false);
-        if (!z || !z->num.count(0)) continue;
-        made[j].ok = true; made[j].kind = kinds[j]; made[j].out.clear(); have[j] = 2; cached++;
+        Bt3Size* z = bt3_size_of(ck[kinds[j] & 3], reals[j], false);
+        if (!z) continue;
+        auto n0 = z->num.find(0);
+        if (n0 == z->num.end()) continue;
+        have[j] = 2; cached++;
         Part& q = c.parts[idx[j]];
-        q.type = 9; q.id = kinds[j]; q.sz = z->num[0];
+        q.type = 9; q.id = kinds[j]; q.sz = n0->second;
     }
-    if (cached == (int)idx.size()) return;
+    if (cached == (int)idx.size()) {
+        if (rec) {
+            rec->push_back(Part());
+            for (size_t j = 0; j < idx.size(); j++) { Part r; r.fpath = std::to_string(idx[j]); r.type = kinds[j]; r.sz = c.parts[idx[j]].sz; rec->push_back(std::move(r)); }
+        }
+        return;
+    }
+    std::vector<Bt3Conv> made(idx.size());
+    for (size_t j = 0; j < idx.size(); j++) if (have[j] == 2) { made[j].ok = true; made[j].kind = kinds[j]; }
     {
         Bt3Lock g;
         for (size_t j = 0; j < idx.size(); j++) { if (have[j]) continue; Bt3Conv* b = bt3_conv(reals[j], kinds[j]); if (b) { made[j] = *b; have[j] = 1; } }
@@ -4397,27 +4685,74 @@ static void dmg_scan(Container& c, const std::string& key, const std::string& fo
     if (!n) printf("disc: %s: 1_p_dmg sin entradas utiles\n", key.c_str());
 }
 
+// signature of every mod folder and file under a container (names, sizes, dates): its listing can be cached like the others
+static uint64_t mod_sig(const std::string& key) {
+    std::string k = lower(dmg_strip(key));
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](const void* p, size_t n) { const uint8_t* b = (const uint8_t*)p; for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; } };
+    for (auto it = mod_dirs.lower_bound(k); it != mod_dirs.end(); ++it) {
+        const std::string& r = it->first;
+        if (r.compare(0, k.size(), k) != 0) break;
+        if (r.size() > k.size() && r[k.size()] != '/') continue;
+        mix(r.data(), r.size());
+        for (auto& e : it->second) { mix(e.name.data(), e.name.size()); mix(&e.sz, 8); mix(&e.date, 8); h ^= e.dir; h *= 1099511628211ull; }
+    }
+    return h;
+}
+// BT3 files of a mod-touched container from its last scan (key|mf, same mod signature, same converter): no path or size lookups
+static int64_t fscan_date(int64_t mdate) { return mdate ^ ((int64_t)bt3::VERSION << 40) ^ ((int64_t)patch_bt3_chars.val << 56); }
+static bool bt3_file_cached(Container& c, const std::string& mkey, int64_t mdate, const std::string& folder) {
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("TTT_BT3_FILECACHE"); on = e && *e == '0' ? 0 : 1; }
+    if (!on || mkey.empty() || !patch_bt3_chars.val) return false;
+    DScope ds_(48);
+    auto it = disc_cache_dir.find(mkey + "f");
+    if (disc_rescan || it == disc_cache_dir.end() || it->second.type != 9 || it->second.date != fscan_date(mdate)) return false;
+    const auto& r = it->second.parts;
+    for (auto& x : r) {
+        size_t i = (size_t)strtoul(x.fpath.c_str(), nullptr, 10);
+        if (i >= c.parts.size() || c.parts[i].type || (!iends(c.parts[i].fpath, ".canm") && !iends(c.parts[i].fpath, ".pak"))) return false;
+    }
+    if (r.empty()) return true;
+    Bt3WarmLazy w; w.folder = folder; w.files.reserve(r.size());
+    for (auto& x : r) {
+        Part& q = c.parts[(size_t)strtoul(x.fpath.c_str(), nullptr, 10)];
+        q.type = 9; q.id = x.type; q.sz = x.sz;
+        w.files.push_back({q.fpath, x.type});
+    }
+    bt3_warm_l.push_back(std::move(w));
+    return true;
+}
 static bool list_pak(Container& c, const std::string& key, const std::string& folder) {
     DScope ds_(15);
     std::error_code ec;
-    std::filesystem::path base = std::filesystem::u8path(link_real(folder));
-    int64_t date = date_of(base) + link_dates(folder);
+    int64_t date = scan_date(link_real(folder)) + link_dates(folder);
     c.type = 1; c.date = date; c.sz = 0; c.parts.clear();
     auto it = disc_cache_dir.find(key);
     bool touches = mod_touches(key);
-    if (!disc_rescan && !touches && it != disc_cache_dir.end() && it->second.type == 1 && it->second.date == date && date) {
+    static int mcache = -1;
+    if (mcache < 0) { const char* e = getenv("TTT_MOD_LISTCACHE"); mcache = e && *e == '0' ? 0 : 1; }
+    std::string mkey;
+    int64_t mdate = 0;
+    if (touches && mcache) { mkey = key + "|m"; mdate = date + (int64_t)mod_sig(key); it = disc_cache_dir.find(mkey); }
+    if (!disc_rescan && (!touches || !mkey.empty()) && it != disc_cache_dir.end() && it->second.type == 1 && it->second.date == (mkey.empty() ? date : mdate) && (date || !mkey.empty())) {
         c.parts = it->second.parts;
+        if (touches) dprof[25].n++;
     } else {
         DScope ds_t(21);
-        if (touches) dprof[25].n++;
         list_tree(folder, "", c.parts);
         sort_parts(c.parts);
         if (!touches) { disc_cache_dir[key] = c; disc_cache_dirty = true; }
+        else if (!mkey.empty()) { Container& m = disc_cache_dir[mkey]; m = c; m.date = mdate; disc_cache_dirty = true; }
     }
     bt3_scan(c, key, folder);
     bt3_anm_scan(c, key, folder);
     bt3_eff_scan(c, key, folder);
-    bt3_file_scan(c, key, folder);
+    if (!bt3_file_cached(c, mkey, mdate, folder)) {
+        std::vector<Part> rec;
+        bt3_file_scan(c, key, folder, mkey.empty() ? nullptr : &rec);
+        if (!rec.empty()) { Container& f = disc_cache_dir[mkey + "f"]; f.type = 9; f.date = fscan_date(mdate); rec.erase(rec.begin()); f.parts = std::move(rec); disc_cache_dirty = true; }
+    }
     if (dmg_key(key)) dmg_scan(c, key, folder);
     for (auto& q : c.parts) {
         if (!q.type || q.type >= 6) continue;
@@ -6313,15 +6648,25 @@ void psp_disc_warm() {
     static int wm = -1;
     if (wm < 0) { const char* e = getenv("TTT_BT3_WARM"); wm = e && *e ? atoi(e) : 2; }
     if (!wm) return;
-    std::vector<std::pair<std::string, int>> p, c;
-    { std::set<std::pair<std::string, int>> seen; for (auto& x : bt3_warm_p) if (seen.insert(x).second) p.push_back(x); }
-    { std::set<std::pair<std::string, int>> seen; for (auto& x : bt3_warm_c) if (seen.insert(x).second) c.push_back(x); }
-    bt3_warm_p.clear(); bt3_warm_c.clear();
-    if (p.empty() && c.empty()) return;
-    std::thread([p, c] {
+    if (bt3_warm_p.empty() && bt3_warm_c.empty() && bt3_warm_l.empty()) return;
+    auto wp = std::make_shared<std::vector<std::pair<std::string, int>>>(std::move(bt3_warm_p));
+    auto wc = std::make_shared<std::vector<std::pair<std::string, int>>>(std::move(bt3_warm_c));
+    auto wl = std::make_shared<std::vector<Bt3WarmLazy>>(std::move(bt3_warm_l));
+    bt3_warm_p.clear(); bt3_warm_c.clear(); bt3_warm_l.clear();
+    std::thread([wp, wc, wl] {
 #ifdef _WIN32
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 #endif
+        {
+            std::lock_guard<std::mutex> g(mod_mutex);
+            for (auto& w : *wl) for (auto& f : w.files) wc->push_back({bt3_real(w.folder, f.first), f.second});
+        }
+        wl->clear();
+        std::vector<std::pair<std::string, int>> p, c;
+        { std::unordered_set<std::string> seen; for (auto& x : *wp) if (seen.insert(x.first + "|" + std::to_string(x.second)).second) p.push_back(x); }
+        { std::unordered_set<std::string> seen; for (auto& x : *wc) if (seen.insert(x.first + "|" + std::to_string(x.second)).second) c.push_back(x); }
+        wp->clear(); wc->clear();
+        printf("disc: conversion BT3 en segundo plano: inicio con %u entradas y %u archivos\n", (unsigned)p.size(), (unsigned)c.size());
         bt3_bg = true;
         auto t0 = std::chrono::steady_clock::now();
         int yields = 0;
@@ -6520,6 +6865,37 @@ static void closed_hud_mark(int idx, uint32_t from, uint8_t* d, uint32_t amount)
 
 // damaged colours (item 30): one entry per colour folder with 1_p_dmg, after every other entry
 static std::map<uint32_t, uint32_t> dmg_of, dmg_base;   // 0-based colour entry -> damaged entry, and back
+static int dmg_reused = 0, dmg_listed = 0;
+static void bt3_regs_copy(const std::string& from, const std::string& to) {
+    Bt3Lock g;
+    { std::lock_guard<std::mutex> g2(bt3_of_mx); auto it = bt3_of.find(from); if (it != bt3_of.end()) bt3_of[to] = it->second; }
+    { auto it = bt3_anm_of.find(from); if (it != bt3_anm_of.end()) bt3_anm_of[to] = it->second; }
+    { auto it = bt3_eff_of.find(from); if (it != bt3_eff_of.end()) bt3_eff_of[to] = it->second; }
+    std::string fp = from + "/";
+    for (auto* m : {&bt3_tex_of, &bt3_hud_of}) {
+        std::vector<std::pair<std::string, Bt3Src>> add;
+        for (auto it = m->lower_bound(fp); it != m->end() && it->first.compare(0, fp.size(), fp) == 0; ++it) add.push_back({to + "/" + it->first.substr(fp.size()), it->second});
+        for (auto& a : add) (*m)[a.first] = a.second;
+    }
+}
+// the colour's pak already listed and scanned: same parts and BT3 sources under the #dmg key, textures and sounds listed again
+static bool dmg_clone(const std::string& to, const std::string& from, const std::string& folder) {
+    const Container* s = container_of(from);
+    if (!s || s->type != 1) return false;
+    Container c = *s;
+    c.sz = 0;
+    bt3_regs_copy(from, to);
+    if (dmg_key(to)) dmg_scan(c, to, folder);
+    for (auto& q : c.parts) {
+        if (!q.type || q.type >= 6) continue;
+        if (q.type == 1 && dmg_clone(to + "/" + q.fpath, from + "/" + q.fpath, folder + "/" + q.fpath)) continue;
+        Container child;
+        if (!list_container(child, to + "/" + q.fpath, folder + "/" + q.fpath, q.type)) return false;
+    }
+    disc_containers[to] = std::move(c);
+    dmg_reused++;
+    return true;
+}
 static void dmg_entries(uint8_t* header, uint32_t* distinct) {
     size_t n0 = disc_pk.size();
     for (size_t k = 0; k < n0; k++) {
@@ -6558,7 +6934,12 @@ static void dmg_entries(uint8_t* header, uint32_t* distinct) {
         } else {
             Container c;
             DScope ds_c(23);
-            if (!list_container(c, y.key, folder, 1)) { printf("disc: %s: no se pudo abrir 1_p_dmg\n", x.key.c_str()); continue; }
+            static int reuse = -1;
+            if (reuse < 0) { const char* e = getenv("TTT_DMG_REUSE"); reuse = e && *e == '0' ? 0 : 1; }
+            if (!(reuse && dmg_clone(y.key, x.key, folder))) {
+                dmg_listed++;
+                if (!list_container(c, y.key, folder, 1)) { printf("disc: %s: no se pudo abrir 1_p_dmg\n", x.key.c_str()); continue; }
+            }
         }
         if (disc_pk.size() >= 32767) break;
         dmg_of[(uint32_t)k] = (uint32_t)disc_pk.size();
@@ -6571,7 +6952,7 @@ static void dmg_entries(uint8_t* header, uint32_t* distinct) {
     memcpy(header + 4, &n, 4);
     disc_pk_data = std::max(disc_pk_data, sectors_of((n + 1) * 16));
     ro_appended = true;
-    printf("disc: %u colores con traje danado, PACKFILE con %u entradas\n", (unsigned)dmg_of.size(), n);
+    printf("disc: %u colores con traje danado, PACKFILE con %u entradas (%d contenedores reutilizados del color, %d listados)\n", (unsigned)dmg_of.size(), n, dmg_reused, dmg_listed);
 }
 
 // Character Reference (G 63): menu pak of a mod (Packfile/Menus/menu_chara_reference, pak or folder), appended as one entry
@@ -6635,6 +7016,106 @@ static void cr_voice_entries(uint8_t* header, uint32_t* distinct) {
     disc_pk_data = std::max(disc_pk_data, sectors_of((cnt + 1) * 16));
     (*distinct)++;
     printf("disc: referencia de personajes: %d voces en las entradas %d..%d\n", n, first, (int)cnt - 1);
+}
+// stage select songs: the 9 originals (games/ttt/names/songs.txt, renamed by mods) and the new ones of the mods' Music/songs.txt
+// ("slot|file|English|Spanish": slot 1..9 an original, + a new song; first mod wins), each new song on a virtual AT3 entry.
+// Stage block +4 holds 0..8 or 0x40 + n for the n-th new one; the battle plays 0x1126 + 8 + that (entry.inc maps it back)
+struct SongDef { std::string name[2], mod; int entry = -1; };
+static std::vector<SongDef> song_defs;
+static bool song_named = false;
+static const int SONG_BASE = 0x112E, SONG_OLD = 9, SONG_CODE = 0x40, SONG_MAX = 64;
+static std::vector<std::string> song_split(std::string l) {
+    while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+    if (l.size() >= 3 && (uint8_t)l[0] == 0xEF && (uint8_t)l[1] == 0xBB && (uint8_t)l[2] == 0xBF) l.erase(0, 3);
+    std::vector<std::string> v;
+    size_t a = 0;
+    for (;;) {
+        size_t b = l.find('|', a);
+        std::string t = l.substr(a, b == std::string::npos ? std::string::npos : b - a);
+        while (!t.empty() && t.back() == ' ') t.pop_back();
+        while (!t.empty() && t[0] == ' ') t.erase(0, 1);
+        v.push_back(t);
+        if (b == std::string::npos) break;
+        a = b + 1;
+    }
+    return v;
+}
+static void song_entries(uint8_t* header, uint32_t* distinct) {
+    song_defs.assign(SONG_OLD, SongDef());
+    for (int i = 0; i < SONG_OLD; i++) song_defs[i].entry = SONG_BASE + i;
+    if (FILE* f = fopen("../../games/ttt/names/songs.txt", "rb")) {
+        char ln[512];
+        while (fgets(ln, sizeof ln, f)) {
+            if (ln[0] == '#') continue;
+            std::vector<std::string> v = song_split(ln);
+            int r = atoi(v[0].c_str());
+            if (v.size() >= 3 && r >= 0 && r < SONG_OLD) { song_defs[r].name[0] = v[1]; song_defs[r].name[1] = v[2]; }
+        }
+        fclose(f);
+    }
+    std::set<int> named;
+    int first = -1, n = 0;
+    for (auto& ma : mod_active) {
+        std::string dir = mods_root_global + "/" + ma.first + "/Music";
+        FILE* f = mods_fopen(dir + "/songs.txt", "rb");
+        if (!f) continue;
+        char ln[1024];
+        while (fgets(ln, sizeof ln, f)) {
+            if (ln[0] == '#') continue;
+            std::vector<std::string> v = song_split(ln);
+            if (v.size() < 2 || v[0].empty()) continue;
+            std::string en = v.size() > 2 ? v[2] : "", es = v.size() > 3 && !v[3].empty() ? v[3] : en;
+            if (v[0] != "+") {
+                int r = atoi(v[0].c_str()) - 1;
+                if (r < 0 || r >= SONG_OLD || named.count(r)) continue;
+                named.insert(r);
+                if (!en.empty()) { song_defs[r].name[0] = en; song_defs[r].name[1] = es; song_defs[r].mod = ma.first; }
+                continue;
+            }
+            if ((int)song_defs.size() >= SONG_OLD + SONG_MAX || disc_pk.size() >= 32767 || v[1].empty()) continue;
+            std::string stem = v[1].substr(0, v[1].find_last_of('.'));
+            PkEntry y = disc_pk[SONG_BASE];
+            y.fpath = "Music/" + ma.first + "/" + stem + ".unk"; y.key.clear(); y.folder = false; y.sz = 0;
+            bool empty = false;
+            if (!at3_entry(y, dir + "/" + stem + ".unk", y.fpath, &empty)) { printf("mods: %s: cancion %s sin wav valido\n", ma.first.c_str(), v[1].c_str()); continue; }
+            SongDef d;
+            d.name[0] = en.empty() ? stem : en; d.name[1] = es.empty() ? d.name[0] : es; d.mod = ma.first; d.entry = (int)disc_pk.size();
+            if (first < 0) first = d.entry;
+            disc_pk.push_back(y);
+            song_defs.push_back(d);
+            n++;
+        }
+        fclose(f);
+    }
+    song_named = !named.empty();
+    if (!named.empty()) printf("mods: canciones: %u originales renombradas\n", (unsigned)named.size());
+    if (!n) return;
+    uint32_t cnt = (uint32_t)disc_pk.size();
+    memcpy(header + 4, &cnt, 4);
+    disc_pk_data = std::max(disc_pk_data, sectors_of((cnt + 1) * 16));
+    (*distinct)++;
+    printf("mods: canciones: %d nuevas en las entradas %d..%d\n", n, first, (int)cnt - 1);
+}
+int psp_songs_n() { return song_defs.empty() ? SONG_OLD : (int)song_defs.size(); }
+std::string psp_song_name(int i, int l) {
+    if (i < 0 || i >= (int)song_defs.size()) return std::to_string(i + 1);
+    const SongDef& d = song_defs[(size_t)i];
+    return !d.name[l & 1].empty() ? d.name[l & 1] : !d.name[0].empty() ? d.name[0] : std::to_string(i + 1);
+}
+int psp_song_entry(int i) { return i >= 0 && i < (int)song_defs.size() ? song_defs[(size_t)i].entry : SONG_BASE + (i < 0 ? 0 : i % SONG_OLD); }
+int psp_song_code(int i) { return i < SONG_OLD ? std::max(0, i) : SONG_CODE + i - SONG_OLD; }
+int psp_song_index(uint32_t v) {   // a stage block value back to the song list; an unknown one is the first song
+    int n = psp_songs_n();
+    if ((int)v < SONG_OLD) return (int)v;
+    if (v >= (uint32_t)SONG_CODE && (int)(v - SONG_CODE) + SONG_OLD < n) return (int)(v - SONG_CODE) + SONG_OLD;
+    return 0;
+}
+// battle start plays 0x1126 + 8 + stage block value: a new song's id goes to its entry (missing here: an original)
+int psp_song_play_id(int id) {
+    int k = id - (0x1126 + 8 + SONG_CODE);
+    if (k < 0 || k >= SONG_MAX) return id;
+    int i = SONG_OLD + k;
+    return i < (int)song_defs.size() ? song_defs[(size_t)i].entry : SONG_BASE + k % SONG_OLD;
 }
 int psp_cr_voice(const std::string& name) { auto it = cr_voice_idx.find(lower(name)); return disc_ready && it != cr_voice_idx.end() ? it->second : -1; }
 // which voice language serves a Character Reference voice entry now (diagnostic)
@@ -6871,8 +7352,8 @@ std::string psp_pak_char_dir(uint32_t pak) {
     size_t s = f.find_last_of('/');
     return s == std::string::npos ? "" : f.substr(0, s);
 }
-// pre-animation camera of a character pak: <colour>/1_p/pre_cman/<name> (or <colour>/pre_cman/<name>), a mod first, then the game's tree; colour 1 as fallback; empty files skipped
-std::string psp_pre_cman(uint32_t pak, const std::string& name, std::string* where) {
+// a file of a character pak's colour: <colour>/1_p/<sub>/<name> (or <colour>/<sub>/<name>), a mod first, then the game's tree; colour 1 as fallback; empty files skipped
+std::string psp_char_sub(uint32_t pak, const std::string& sub, const std::string& name, std::string* where) {
     int idx = -1;
     { std::lock_guard<std::mutex> g(lip_mx); auto it = lip_paks.find(pak); if (it != lip_paks.end()) idx = it->second; }
     if (!disc_ready || idx < 0 || (size_t)idx >= disc_pk.size()) return "";
@@ -6886,14 +7367,15 @@ std::string psp_pre_cman(uint32_t pak, const std::string& name, std::string* whe
         if (lower(k1) != lower(k)) ks.push_back(k1);
     }
     for (auto& d : ks)
-        for (const char* sub : {"/1_p/pre_cman/", "/pre_cman/"}) {
-            std::string rel = d + sub + name, m = psp_cr_file("Packfile/" + rel);
+        for (const std::string& sd : {"/1_p/" + sub + "/", "/" + sub + "/"}) {
+            std::string rel = d + sd + name, m = psp_cr_file("Packfile/" + rel);
             uint64_t sz = 0;
             if (!m.empty() && is_file(m, &sz) && sz >= 0x20) return m;
             if (is_file(disc_dir + "/Packfile/" + rel, &sz) && sz >= 0x20) return disc_dir + "/Packfile/" + rel;
         }
     return "";
 }
+std::string psp_pre_cman(uint32_t pak, const std::string& name, std::string* where) { return psp_char_sub(pak, "pre_cman", name, where); }
 // the game has that file of an original character (group k; kinds as psp_original_path)
 bool psp_original_exists(int k, int kind) {
     if (!disc_ready || k < 0 || kind < 0 || kind > 5) return false;
@@ -7001,6 +7483,7 @@ static bool disc_init() {
         int best = 0; for (auto& kv : sizes) if (kv.second > best) { best = kv.second; empty_sz = kv.first; }
     }
     psp_boot_mark("disco: manifiesto");
+    lx_load(disc_dir);
     roster_entries(header, empty_sz, &distinct);
     psp_boot_mark("disco: entradas nuevas");
     double t0 = (double)clock() / CLOCKS_PER_SEC;
@@ -7009,9 +7492,9 @@ static bool disc_init() {
     { DScope d_(46); links_load(); }
     { DScope d_(47); roster_links(); }
     psp_boot_mark("disco: enlaces de Shared");
-    txt1_info_load();
-    if (!disc_rescan) { disc_cache_read(); tex_hdr_read(); }
-    tex_orig_read();
+    { DScope d_(56); txt1_info_load(); }
+    if (!disc_rescan) { { DScope d_(54); disc_cache_read(); } { DScope d_(55); tex_hdr_read(); } }
+    { DScope d_(57); tex_orig_read(); }
     psp_boot_mark("disco: caches leidas");
     dprof_print("antes de mods");
     mods_init();
@@ -7138,6 +7621,7 @@ static bool disc_init() {
     dprof_print("trajes rotos");
     cr_entries(header, &distinct);
     cr_voice_entries(header, &distinct);
+    song_entries(header, &distinct);
     psp_boot_mark("disco: entradas de Character Reference");
     sup_entries(header, &distinct);
     resolve_txt1(disc_dir + "/Packfile/");
@@ -7152,6 +7636,7 @@ static bool disc_init() {
     sig_memo.clear(); dirsig_memo.clear();
     tex_hdr_write();
     disc_iso_mark(&distinct);
+    lx_save();
     psp_boot_mark("disco: caches escritas y marca del ISO");
     if (distinct) {
         uint32_t cur = 0;
@@ -7597,6 +8082,7 @@ static void disc_verify(uint64_t pos, const uint8_t* dst, uint32_t n) {
 #include "disc/reload.h"
 #include "disc/renders.h"
 #include "disc/text_names.h"
+#include "disc/menu_icons.h"
 
 // settings overlay (ui/overlay.h): a texture of a game pak (found by its file name) as RGBA, and text with the app's fonts.
 // Entry numbers come from the menu editor (counted from 1): entry - 1 is tried first, then the number itself and the next one,

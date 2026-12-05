@@ -158,31 +158,55 @@ static std::shared_ptr<gr::Img> forms(uint32_t id, int k, int l) {   // the form
     std::lock_guard<std::mutex> g(m);
     return done.emplace(key, o).first->second;
 }
-static std::shared_ptr<gr::Img> songs(uint32_t id, int l) {   // the song names texture, its rows (songs.txt) written again
+static std::atomic<int> row8{8};   // the song on row 9 (AGS animation 15): 8, or a mods' new song shown by the original menu
+static bool songs_custom() { return song_defs.size() > (size_t)SONG_OLD || song_named; }
+static ft::Font& song_font() { static ft::Font f = ft::load("../../games/ttt/fonts/song_name"); return f; }
+static void song_put(gr::Img& o, const TexPng& t, int r, const std::string& s) {
+    int y0 = 16 * r * Q;
+    if (s.empty() || y0 + 16 * Q > o.h) return;
+    for (int y = y0; y < y0 + 16 * Q; y++) memset(&o.px[(size_t)y * o.w], 0, (size_t)o.w * 4);
+    paste(o, ft::compose(song_font(), s, t.width0, 16, Q, -1, 0), 0, y0);
+}
+static std::shared_ptr<gr::Img> songs(uint32_t id, int l) {   // the song names texture, its rows written again (names as text, or songs renamed by mods)
     static std::mutex m;
     static std::map<uint32_t, std::shared_ptr<gr::Img>> done;
     std::lock_guard<std::mutex> g(m);
     auto it = done.find(id);
     if (it != done.end()) return it->second;
-    static ft::Font fnt = ft::load("../../games/ttt/fonts/song_name");
-    static auto rows = rows_file("songs.txt");
     const TexPng& t = tex_reg[id - 1];
     int W = std::max(1, t.width0) * Q, H = std::max(1, t.height0) * Q, n = 0;
+    bool all = on();
     std::shared_ptr<gr::Img> o;
-    if (fnt.ok && !rows.empty()) {
+    if (song_font().ok) {
         o = base_up(id, W, H);
-        for (size_t r = 0; r < rows.size(); r++) {
-            const std::string& s = rows[r][l];
-            int y0 = 16 * (int)r * Q;
-            if (s.empty() || y0 + 16 * Q > H) continue;
-            for (int y = y0; y < y0 + 16 * Q; y++) memset(&o->px[(size_t)y * W], 0, (size_t)W * 4);
-            paste(*o, ft::compose(fnt, s, t.width0, 16, Q, -1, 0), 0, y0);
+        for (int r = 0; r < SONG_OLD; r++) {
+            if (!all && song_defs.size() > (size_t)r && song_defs[(size_t)r].mod.empty()) continue;
+            std::string s = psp_song_name(r, l);
+            if (l) s = latino(s);
+            song_put(*o, t, r, s);
             n++;
         }
         o->uid = gr::img_uid++;
     }
-    printf("nombres: canciones (%s), %d filas escritas en %s, fuente %s\n", l ? "es" : "en", n, t.fpath.c_str(), fnt.ok ? "si" : "NO"); fflush(stdout);
+    printf("nombres: canciones (%s), %d filas escritas en %s, fuente %s\n", l ? "es" : "en", n, t.fpath.c_str(), song_font().ok ? "si" : "NO"); fflush(stdout);
     done[id] = o;
+    return o;
+}
+static std::shared_ptr<gr::Img> songs_row(uint32_t id, int l, int s, bool psp) {   // row 9 carrying a new song: the last few kept
+    static std::mutex m;
+    static std::deque<std::pair<uint64_t, std::shared_ptr<gr::Img>>> lru;
+    uint64_t key = (uint64_t)id << 24 | (uint64_t)l << 20 | (uint64_t)psp << 19 | (uint32_t)s;
+    { std::lock_guard<std::mutex> g(m); for (auto& e : lru) if (e.first == key) return e.second; }
+    std::shared_ptr<gr::Img> b = songs(id, l);
+    if (!b) return b;
+    auto o = std::make_shared<gr::Img>(*b);
+    std::string nm = psp_song_name(s, l);
+    song_put(*o, tex_reg[id - 1], 8, l ? latino(nm) : nm);
+    if (psp) gr::psp_alpha(*o);
+    o->uid = gr::img_uid++;
+    std::lock_guard<std::mutex> g(m);
+    lru.emplace_back(key, o);
+    if (lru.size() > 8) lru.pop_front();
     return o;
 }
 static std::shared_ptr<gr::Img> chars(uint32_t id, int tx, int l) {   // a character names texture: each original number's row from its state in AGS 025
@@ -243,6 +267,8 @@ static std::shared_ptr<gr::Img> psp_of(const std::shared_ptr<gr::Img>& m) {   //
     return pa.emplace(m->uid, c).first->second;
 }
 }
+extern std::atomic<uint32_t> psp_icon_gen;
+void psp_song_row(int i) { if (tn::row8.exchange(i, std::memory_order_relaxed) != i) psp_icon_gen.fetch_add(1, std::memory_order_relaxed); }   // the GPU drops its texture state memos
 int psp_tn_char_want() { if (!tn::on() || psp_mv_lang < 0) return 0; std::lock_guard<std::mutex> g(tn::nm); return tn::clang != (psp_mv_lang == 1 ? 1 : 0); }
 void psp_tn_char_names(const std::vector<std::string>& v) {
     int l = psp_mv_lang == 1 ? 1 : 0, n = 0;
@@ -252,17 +278,31 @@ void psp_tn_char_names(const std::vector<std::string>& v) {
     printf("nombres: %d nombres de personajes del texto del juego (%s), ej. %s\n", n, l ? "es" : "en", tn::cname[0].c_str()); fflush(stdout);
 }
 static uint32_t tn_variant(uint32_t id) {
-    if (!tn::on()) return 0;
+    bool on = tn::on();
+    if (!on && !tn::songs_custom()) return 0;
     tn::classify(id);
     int k = tex_reg[id - 1].tnk;
+    if (k == 4) return 0x74E0A11Du ^ (uint32_t)tn::row8.load(std::memory_order_relaxed) * 0x9E3779B1u;
+    if (!on) return 0;
     return k < 0 ? 0 : k == 2 ? 0x74E0A11Du ^ tn::cepoch.load() * 0x9E3779B1u : 0x74E0A11Du;
 }
 static bool tn_serve(uint32_t id, int* w, int* h, const uint32_t** px) {
     static thread_local std::shared_ptr<gr::Img> hold;
-    if (!tn::on()) return false;
+    bool on = tn::on();
+    if (!on && !tn::songs_custom()) return false;
     tn::classify(id);
     const TexPng& t = tex_reg[id - 1];
-    if (t.tnk < 1) return false;
+    if (t.tnk < 1 || (!on && t.tnk != 4)) return false;
+    if (t.tnk == 4) {
+        int s = tn::row8.load(std::memory_order_relaxed);
+        bool alt = s >= SONG_OLD && s < psp_songs_n();
+        std::shared_ptr<gr::Img> m = alt ? tn::songs_row(id, t.tnl, s, t.psp) : tn::songs(id, t.tnl);
+        if (!m) return false;
+        if (!alt && t.psp) m = tn::psp_of(m);
+        hold = m;
+        *w = m->w; *h = m->h; *px = m->px.data();
+        return true;
+    }
     std::shared_ptr<gr::Img> m = t.tnk == 1 ? tn::map_atlas(t.tna, t.tnl) : t.tnk == 2 ? tn::chars(id, t.tna, t.tnl) : t.tnk == 3 ? tn::forms(id, t.tna, t.tnl) : tn::songs(id, t.tnl);
     if (!m) return false;
     if (tex_reg[id - 1].psp) m = tn::psp_of(m);

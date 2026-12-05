@@ -326,6 +326,18 @@ static const wchar_t* PE_CARDS[7] = {L"Transformations", L"Fusions", L"Aura", L"
 static const COLORREF PE_AURA[11] = {RGB(241, 239, 232), RGB(127, 119, 221), RGB(239, 159, 39), RGB(226, 75, 74), RGB(99, 153, 34), RGB(55, 138, 221), RGB(212, 83, 126), RGB(43, 79, 176), RGB(245, 208, 74), RGB(232, 183, 48), RGB(192, 57, 43)};
 static const int PE_W = 690;
 
+static void sp_extra_opts(std::vector<std::pair<int, std::wstring>>& out);
+static bool pe_is_sup(const PeField& x) { return x.key == "ap208" || x.key == "apt208" || x.key == "ap20e" || x.key == "apt20e"; }   // attack partner: an extra character id
+static void pe_sup_add(const PeField& x, std::vector<PeOpt>& o) {   // supports with an id the list does not have (new ids, BT3 ids in TTT) from this mod and the installed ones
+    if (!pe_is_sup(x)) return;
+    std::vector<std::pair<int, std::wstring>> ex;
+    sp_extra_opts(ex);
+    for (auto& e : ex) {
+        bool have = false;
+        for (auto& op : o) if (op.v == e.first) have = true;
+        if (!have) o.push_back({e.second, e.first});
+    }
+}
 static std::wstring pe_val_text(const PeField& x, int item, long long v) {
     if (x.type == PT_F32) { wchar_t b[64]; swprintf(b, 64, L"%.6g", pe_tof(v)); return b; }
     if (x.type == PT_HITS) return std::to_wstring(v + 1);
@@ -333,6 +345,9 @@ static std::wstring pe_val_text(const PeField& x, int item, long long v) {
     if (x.type == PT_CHAR) return pe_char_name(v);
     if (x.type == PT_LIST || x.type == PT_LIST16 || x.type == PT_LIST32) {
         for (auto& o : x.opt) { if (o.v == PE_CHARS) { if (v >= 0 && v < roster::SYS) return pe_char_name(v); continue; } if (o.v == v) return o.t; }
+        std::vector<PeOpt> ex;
+        pe_sup_add(x, ex);
+        for (auto& o : ex) if (o.v == v) return o.t;
         return L"Value " + std::to_wstring(v);
     }
     return std::to_wstring(v);
@@ -803,7 +818,7 @@ static void pe_menu_list(int i, POINT p) {
         long long cur = pe_get(x, e.item);
         std::vector<PeOpt> o;
         if (e.kind == EL_COST) for (int k = 0; k <= 7; k++) o.push_back({pe_cost_text(k), k});
-        else for (auto& op : x.opt) { if (op.v != PE_CHARS) o.push_back(op); else for (int k = 0; k < roster::SYS; k++) o.push_back({pe_char_name(k), k}); }
+        else { for (auto& op : x.opt) { if (op.v != PE_CHARS) o.push_back(op); else for (int k = 0; k < roster::SYS; k++) o.push_back({pe_char_name(k), k}); } pe_sup_add(x, o); }
         int col = 0;
         for (auto& op : o) { vals.push_back(op.v); AppendMenuW(m, MF_STRING | (op.v == cur ? MF_CHECKED : 0) | (col && col % 30 == 0 ? MF_MENUBARBREAK : 0), vals.size(), op.t.c_str()); col++; }
     }

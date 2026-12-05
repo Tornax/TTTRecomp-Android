@@ -1,7 +1,35 @@
 # Pendiente (lista para retomar)
 
-Actualizado: 2026-11-30. Rama `android-port`: commits locales hasta ad8fea7 (sin push). Detalle de cada tema en `PLAN_HILO_GE.md`, `NOTAS.md` y
+Actualizado: 2026-12-05. Rama `android-port`: commits locales (sin push desde la fase 6). Detalle de cada tema en `PLAN_HILO_GE.md`, `NOTAS.md` y
 `ROADMAP_ANDROID.md`. Orden sugerido de arriba abajo.
+
+## 0000. Merge con upstream e0ce858 = v1.1.0 (2026-12-05)
+
+34 commits de upstream (Kaio-ken por niveles, nivel de CPU Maestro, cámara BT3 1:1, choque aéreo de Sparking a 60, vibración
+rehecha con la lógica de BT3, efectos por eventos de animación (impact frame, contorno de aura, estela, metálico), reglas de
+red con firma de versión, índice persistente de carpetas, canciones nuevas desde mods, kits de transformación, ISO original
+sin GU y copias limpias en `game/orig`, pestaña Juego en ajustes, clave de desbloqueo). Adaptaciones:
+- Hilo GE partido: `psp_afx`, `psp_afx_t`, `psp_afx_pos` (los escribe `rumble.inc`, los lee `fx_frame`/`afx_pass` en el hilo GL)
+  viajan en la copia por lista (`GeSnap`, `ge.cpp`) con la cámara de la misma lista; los hooks escriben los `_g`.
+  `psp_ge_icon_range` toma el jugador del búfer del HUD en el hilo del juego (upstream lo lee al registrar el rango).
+- Índice de carpetas (`disc.h`): el archivo usa la ruta con sus mayúsculas (`lx_dir`; en Linux/Android la ruta en minúsculas
+  no existe y creaba un árbol basura). Fuera de Windows no hay vigilante de `assets/`: `install_data.sh` no copia el índice y
+  borra el del teléfono (las claves son rutas absolutas). Si se copian archivos a mano en `assets/`, borrar
+  `assets/cache/ls_index.bin`.
+- `extract_assets.py`: el desenvuelto gzip de upstream (tamaño gzip del índice) sustituye al nuestro en la extracción; el
+  nuestro queda en `comparar`/`verificar`. `asset_patches.py`: lectura de la ISO de upstream + nuestra lista de excepciones.
+- `android/asset_patch_skip.txt` vacío: upstream ya deja la entrada 131 (anillo de fijación) como en la ISO y el anillo BT3 va
+  en una entrada nueva (`301_target_bt3.ags`).
+- `build_from_iso.py`: copias limpias de upstream (`game/orig`) con nuestro `--eboot`.
+- SDL: `psp_window_rumble_set` (vibración BT3; `SDL_GameControllerRumble` ya sustituye y vuelve a contar), clave de desbloqueo
+  `losijue30s` con teclado físico en el menú principal (`menu_sdl.inc`, `ck_key`/`ck_draw`), menú táctil con las pestañas de
+  upstream (Sistema, Gráficos con 5 subpestañas, Juego con Jugabilidad/HUD/Menús, Sonido, Controles) y las filas nuevas
+  (choque aéreo, efectos de animación, estilo de selección, entrada 3D, voz al elegir). Biblioteca: `OV_TAB_MODS`.
+- Termux: combate con `TTT_GLGUARD=1`, 0 errores GL; índice armado y servido en el segundo arranque (4144 carpetas).
+  APK 22:38 en `/sdcard` y datos sincronizados.
+- [ ] Teléfono: fps en combate, `gl: error` (0), menú táctil (pestaña Juego), vibración con mando, Kaio-ken / efectos de
+      animación (hacen falta mods que los usen), anillo de fijación con el HUD clásico, arranque con el índice nuevo.
+- [ ] APK instaladora nueva con el merge.
 
 ## 000. Merge con upstream c0b6118 (2026-12-01)
 

@@ -19,8 +19,8 @@ primero dentro de Termux (para iterar rápido) y después como APK.
 | Editores / gestor de mods nativo (`ui/menu.h`, `ui/*_editor.h`) | Ventanas Win32 + GDI | Solo PC: quedan fuera en móvil |
 | Red (`net/`) | Winsock + WinHTTP | Sockets BSD + libcurl (fase posterior) |
 
-Actualizado con upstream (2026-11-23): merge de origin/main 732dd81 en `android-port` (commit 00d908b), probado en
-Termux y APK 14:57. Detalle en `android/PENDIENTE.md` (sección 4).
+Actualizado con upstream (2026-12-05): merge de origin/main e0ce858 (v1.1.0) en `android-port`, probado en Termux;
+APK 22:38 sin probar en el teléfono. Detalle en `android/PENDIENTE.md` (sección 0000).
 
 ## Fases
 

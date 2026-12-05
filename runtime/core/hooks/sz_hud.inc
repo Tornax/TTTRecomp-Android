@@ -606,7 +606,11 @@ static void sz_panel(const Ctx& c, uint32_t f, int side, int slot, float dy) {
         if (it.tex[0] == '@') {
             if (it.tex == "@facew") continue;   // no white flash on hits (SZ has none)
             const BhTex* t = it.tex == "@name" ? (sz_nm[slot].t.a ? &sz_nm[slot].t : nullptr) : sz_face_tex(slot, side, f, it.tex == "@facew");
-            if (t) sz_quad(t, it);
+            float kt = t && it.tex != "@name" ? kai_tint(f) : 0.0f;
+            if (kt > 0) {   // Kaio-ken red over the portrait
+                SzItem m = it; m.g *= 1.0f - 0.8f * kt; m.b *= 1.0f - 0.8f * kt; sz_quad(t, m);
+                m = it; m.r *= std::min(1.0f, 0.55f * kt); m.g = m.b = 0; m.add = true; sz_quad(t, m);
+            } else if (t) sz_quad(t, it);
             continue;
         }
         const BhTex* t = it.value >= 0 ? sz_gauge(it, slot) : bh_gets(it.tex);

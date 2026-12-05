@@ -129,7 +129,6 @@ static void visual_styles(HANDLE* ctx, ULONG_PTR* cookie) {
 }
 
 #include "ui/mods_ui.h"
-#include "ui/tpal_editor.h"
 #include "ui/graphics.h"
 #include "ui/render_editor.h"
 #include "ui/map_chooser.h"

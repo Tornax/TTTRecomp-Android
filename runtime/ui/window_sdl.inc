@@ -748,6 +748,7 @@ static bool eventos() {
         switch (ev.type) {
         case SDL_QUIT: abierta = false; break;
         case SDL_KEYDOWN:
+            if (!ev.key.repeat) ck_key(ev.key.keysym.sym);   // main menu code
             if (ev.key.keysym.scancode == SDL_SCANCODE_F11 || (ev.key.keysym.scancode == SDL_SCANCODE_RETURN && (ev.key.keysym.mod & KMOD_ALT))) alternar_completa();
             if (ev.key.keysym.scancode == SDL_SCANCODE_ESCAPE && (ev.key.keysym.mod & KMOD_SHIFT)) abierta = false;
             // the menu: Android back button or F1 (Esc is Back in the game's menus, controls.cfg, as on PC)
@@ -1161,6 +1162,9 @@ static void rumble_apply() {
     for (auto* p : pads) if (p) SDL_GameControllerRumble(p, d, f, (Uint32)(r >> 32));
 }
 void psp_window_rumble_player(int k, float fuerte, float debil, int ms) { if (k <= 0) psp_window_rumble(fuerte, debil, ms); }
+// BT3 rumble (hooks/rumble.inc): replaces the strength and stops ms after the last call, which is what SDL_GameControllerRumble
+// does with each call (0, 0 stops it); k -1 the single local pad, k >= 0 local player k (players 2-4: not yet on SDL)
+void psp_window_rumble_set(int k, float fuerte, float debil, int ms) { if (k <= 0) psp_window_rumble(fuerte, debil, ms); }
 void psp_window_stick(uint8_t* x, uint8_t* y) { *x = stick_x.load(); *y = stick_y.load(); }
 bool psp_window_report_requested() { return false; }
 bool psp_window_capture_requested() { return false; }

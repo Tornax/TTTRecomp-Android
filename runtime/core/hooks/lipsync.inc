@@ -2,7 +2,8 @@
 // Faces: [ent+0x16A8]+0x1C = shown face + 1 (0 = model face), face models at [ent+0x54 + 4 i] (pak entries 3 + i; 1..3 = talk 1..3);
 // an animation face (value != 0) always wins. Without talk faces the mouth bone 0x31 turns (bone matrices [[ent+0x16B0] + 4 [ent+0x16B4] + 0xC],
 // 128 bytes per bone id, first 4x3 = the bone's own). Both only for this draw: the game state is restored right after.
-int psp_lip_level(uint32_t pak, int* known);
+int psp_lip_level(uint32_t pak, int* known, int slot);
+void psp_lip_voice_start(int slot, uint32_t idx);
 int psp_lip_shout_level(int slot);
 extern std::atomic<int> lip_shout_n;
 static int cv_lip(uint32_t ent);
@@ -32,13 +33,15 @@ static void lip_begin(Ctx& c, LipSave& s) {
     if (!ent || ent >= 0x10000000u) return;
     uint32_t hdr = psp_l32(ent + 0x14);
     if (!hdr || hdr >= 0x10000000u || (psp_l32(hdr) != 0x6C644D70u)) return;
-    int known = 0, lv = psp_lip_level(lip_pak(hdr), &known), ov = cv_lip(ent);
-    if (ov > -2) lv = ov;   // Character Reference viewer: its sample voice
-    if (lip_shout_n) {   // ki charge / transformation shout of this fighter (slot of the fighter table)
+    int slot = -1;   // slot of the fighter table
+    {
         uint32_t t = psp_l32(0x08A7DBC8u); int n = t && t < 0x10000000u ? (int)psp_l32(t) : 0;
         uint32_t base = n >= 1 && n <= 8 ? psp_l32(t + 4) : 0;
-        for (int i = 0; base && i < n; i++) if (entity_of(base + 0x1A90u * i) == ent) { lv = std::max(lv, psp_lip_shout_level(i)); break; }
+        for (int i = 0; base && i < n; i++) if (entity_of(base + 0x1A90u * i) == ent) { slot = i; break; }
     }
+    int known = 0, lv = psp_lip_level(lip_pak(hdr), &known, slot), ov = cv_lip(ent);
+    if (ov > -2) lv = ov;   // Character Reference viewer: its sample voice
+    if (lip_shout_n && slot >= 0) lv = std::max(lv, psp_lip_shout_level(slot));   // ki charge / transformation shout of this fighter
     static int logs = 0; static uint32_t seen[8];
     bool newone = true;
     for (int i = 0; i < 8; i++) if (seen[i] == hdr) newone = false;
@@ -124,6 +127,15 @@ static void lip_begin(Ctx& c, LipSave& s) {
         for (int i = 0; i < 3; i++) lip_w(m + 4 * (4 * i + col), S[i] * (R[i][0] * U[0][col] + R[i][1] * U[1][col] + R[i][2] * U[2][col]));
         lip_w(m + 4 * (12 + col), tr);
     }
+}
+// stream start 0x0883A430: category 1 (character voices) on channel 2..8 = the voice of the fighter in slot channel - 1
+static void lip_voice_start(const Ctx& c) {
+    uint32_t from = c.r[31] - 8;   // only the per-fighter starters (channel = slot + 1), the fixed channel 1 ones are scenes
+    if (c.r[5] != 1 || c.r[6] < 1 || c.r[6] > 8 || lip_on() <= 0 || (from != 0x08852F98u && from != 0x08907D10u && from != 0x089CA18Cu)) return;
+    int slot = (int)c.r[6] - 1, id = (int16_t)c.r[7];
+    static int logs = 0;
+    if (logs++ < 12) printf("lip: voz %d en el canal %u (luchador %d) desde 0x%08X\n", id, c.r[6], slot, from);
+    if (id > 0) psp_lip_voice_start(slot, (uint32_t)id);
 }
 static void lip_end(LipSave& s) {
     if (s.face_set) psp_s32(s.ctrl + 0x1C, s.face);

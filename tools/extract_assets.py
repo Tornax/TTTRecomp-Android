@@ -296,21 +296,28 @@ def main():
         m.write('# packfile entradas %d sector_datos %d tamano %d cabecera %s\n' % (n, sd, pk_tam, CABECERA.hex()))
         m.write('# clave base 0\n')
         m.write('# indice\tsector\ttamano\talterno\tcola\tcrc32\truta\n')
-        total = gzip_n = 0
+        total = comprimidas = 0
         for i in range(1, n + 1):
             s, t, alt, cola = entradas[i]
             crc = 0
+            z = 0 if alt is None else alt ^ CLAVE_ALT ^ CLAVE_SECTOR   # gzip size of a compressed entry (original ISO), 0 = stored
+            cola = 0   # as GU: entries stored uncompressed with an empty tail word
+            if z:
+                alt, comprimidas = CLAVE_ALT ^ CLAVE_SECTOR, comprimidas + 1
             if not a.solo_manifiesto and not op.es_frances(rutas[i]):   # French is not extracted
                 f.seek((pk_lba + sd + s) * SECTOR)
-                datos = f.read(t)
+                datos = f.read(z or t)
+                if z:
+                    try:
+                        datos = zlib.decompressobj(31).decompress(datos)
+                    except zlib.error as ex:
+                        raise SystemExit('entrada %d: gzip danado (%s)' % (i, ex))
+                    if len(datos) != t:
+                        avisos.append('entrada %d: descomprimida mide %d y el indice dice %d' % (i, len(datos), t))
+                        datos = datos[:t] + b'\x00' * (t - len(datos))
                 if len(datos) < t:
                     avisos.append('entrada %d: el ISO se acaba antes, faltan %d bytes rellenados con ceros' % (i, t - len(datos)))
                     datos += b'\x00' * (t - len(datos))
-                d2 = desenvolver_gzip(datos)
-                if d2 is not datos:
-                    gzip_n += 1
-                    datos = d2
-                    alt = CLAVE_SECTOR ^ CLAVE_ALT   # the index then tells the game the entry is stored uncompressed
                 crc = zlib.crc32(datos)
                 destino = os.path.join(dir_pk, rutas[i])
                 os.makedirs(os.path.dirname(destino), exist_ok=True)
@@ -321,6 +328,8 @@ def main():
                     print('  %d/%d entradas, %.1f MB' % (i, n, total / 1048576))
             m.write('%d\t%d\t%d\t%s\t%08X\t%08X\t%s\n' % (i, s, t, '-' if alt is None else str(alt), cola, crc, rutas[i]))
 
+    if comprimidas:
+        print('%d entradas comprimidas con gzip (ISO original): extraidas descomprimidas, como GU' % comprimidas)
     otros = 0
     if not a.solo_manifiesto:
         for ruta, (lba, tam) in sorted(archivos.items()):
@@ -339,8 +348,6 @@ def main():
     with open(os.path.join(a.salida, 'avisos_nombres.txt'), 'w', encoding='utf-8', newline='\n') as w:
         w.write('\n'.join(avisos) + ('\n' if avisos else ''))
     print('extraidas %d entradas y %d archivos del disco; %d avisos de nombres en avisos_nombres.txt' % (0 if a.solo_manifiesto else n, otros, len(avisos)))
-    if gzip_n:
-        print('%d entradas venian envueltas en gzip en este ISO y se guardaron descomprimidas (contenido original)' % gzip_n)
 
     if a.verificar and not a.solo_manifiesto:
         verificar(f, pk_lba, pk_tam, n, sd, entradas, indice, rutas, dir_pk)

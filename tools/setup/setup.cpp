@@ -28,7 +28,7 @@
 #include "update_check.h"
 
 namespace fs = std::filesystem;
-static const char* VERSION = "1.0.0";   // the release tag is "v" + this
+static const char* VERSION = "1.1.0";   // the release tag is "v" + this
 static const wchar_t* TC_URL = L"https://github.com/brechtsanders/winlibs_mingw/releases/download/15.2.0posix-14.0.0-ucrt-r7/winlibs-x86_64-posix-seh-gcc-15.2.0-mingw-w64ucrt-14.0.0-r7.zip";
 static const char* TC_SHA = "cb2fbad6162540cdf5e1facdce08d4dac359e8cf64f7f696a99274291763b815";
 static const wchar_t* PY_URL = L"https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-amd64.zip";
@@ -275,7 +275,7 @@ static void bstep(int k) {
 }
 
 // ---- updates: a newer release replaces this setup (and then the game); setup.cfg in the install folder keeps the options
-static bool upd_mode = false;
+static bool upd_mode = false, upd_need_iso = false;   // update without the ISO it was installed from: ask for it first
 static std::atomic<int> upd_state(0);   // 0 checking, 1 none, 2 available, 3 downloading, 4 failed
 static UpdRelease upd_rel;
 static fs::path self_path() { wchar_t b[MAX_PATH]; GetModuleFileNameW(nullptr, b, MAX_PATH); return b; }
@@ -295,7 +295,7 @@ static void upd_apply() {   // download the new setup, swap it with this one and
     }).detach();
 }
 
-struct Options { std::wstring iso; fs::path root; bool all_colors = true, unlock = true, shortcut = true; int lang = 3; } O;
+struct Options { std::wstring iso, cfg_iso; fs::path root; bool all_colors = true, shortcut = true; int lang = 3; } O;
 
 static bool copy_port(const fs::path& from, const fs::path& to) {
     std::error_code ec;
@@ -355,7 +355,7 @@ static void worker() {
     std::wstring path = (tc / "mingw64" / "bin").wstring() + L";" + (tc / "python").wstring();
     unsigned nc = std::thread::hardware_concurrency();
     std::wstring cmd = L"\"" + (tc / "python" / "python.exe").wstring() + L"\" -u \"" + (root / "tools" / "build_from_iso.py").wstring() + L"\" --iso \"" + O.iso + L"\" --root \"" +
-                       root.wstring() + L"\" --colors " + (O.all_colors ? L"all" : L"original") + L" --jobs " + std::to_wstring(nc > 2 ? nc - 1 : 1) + L" --resume" + (O.unlock ? L"" : L" --no-unlock");
+                       root.wstring() + L"\" --colors " + (O.all_colors ? L"all" : L"original") + L" --jobs " + std::to_wstring(nc > 2 ? nc - 1 : 1) + L" --resume";
     int code = run_proc(cmd, root, path, [](const std::string& l) {
         blog(l);
         int k, n, a, b;
@@ -372,7 +372,8 @@ static void worker() {
         fs::path self = self_path(), dst = root / "TTTRecomp-Setup.exe";
         if (!fs::equivalent(self, dst, ec)) fs::copy_file(self, dst, fs::copy_options::overwrite_existing, ec);
         if (FILE* f = _wfopen((root / "setup.cfg").wstring().c_str(), L"w")) {
-            fprintf(f, "version=%s\ncolors=%s\nunlock=%d\niso=%s\n", VERSION, O.all_colors ? "all" : "original", O.unlock ? 1 : 0, u8(O.iso).c_str());
+            bool old_copy = !_wcsicmp(fs::path(O.iso).lexically_normal().wstring().c_str(), (root / "game" / "game.iso").lexically_normal().wstring().c_str());   // the copy of older versions is deleted by the build
+            fprintf(f, "version=%s\ncolors=%s\niso=%s\n", VERSION, O.all_colors ? "all" : "original", u8(old_copy ? O.cfg_iso : O.iso).c_str());
             fclose(f);
         }
     }
@@ -682,7 +683,8 @@ static void page_welcome(float t) {
     if (button(VW - 190, VH - 52, 160, 36, T("Start", "Empezar"), true) || kenter) page = 1;
 }
 static void page_iso(float t) {
-    text(1, 60, 92, 28, T("Choose your ISO", "Elige tu ISO"), 0xFFFFFF);
+    text(1, 60, 92, 28, upd_need_iso ? T("Open your ISO to update", "Abre tu ISO para actualizar") : T("Choose your ISO", "Elige tu ISO"), 0xFFFFFF);
+    if (upd_need_iso) text(0, 60, 122, 15, T("The ISO you installed from was not found. Choose it again.", "No se encontró la ISO con la que instalaste. Vuelve a elegirla."), 0xFFB54E, 1, 0, false);
     float x = 60, y = 140, w = VW - 120, h = 120;
     bool hv = hover(x, y, w, h);
     rrect(x, y, w, h, 12, hv ? 0x1E2636 : 0x181E2A, 1);
@@ -703,8 +705,8 @@ static void page_iso(float t) {
         if (ok) { std::string pill = T("Compatible", "Compatible"); float pw = text_w(0, 14, pill) + 22; rrect(VW - 80 - pw, 296, pw, 24, 12, 0x1E4A30, 1); text(0, VW - 80 - pw / 2, 300, 14, pill, 0x4CD486, 1, 1, false); }
     }
     footer_line();
-    if (button(30, VH - 52, 120, 36, T("Back", "Atrás"), false) || kesc) page = 0;
-    if (button(VW - 190, VH - 52, 160, 36, T("Continue", "Continuar"), true, ok) || (kenter && ok)) page = 2;
+    if (!upd_need_iso && (button(30, VH - 52, 120, 36, T("Back", "Atrás"), false) || kesc)) page = 0;
+    if (button(VW - 190, VH - 52, 160, 36, upd_need_iso ? T("Update", "Actualizar") : T("Continue", "Continuar"), true, ok) || (kenter && ok)) page = upd_need_iso ? 3 : 2;
 }
 static void page_options(float t) {
     text(1, 60, 92, 28, T("Options", "Opciones"), 0xFFFFFF);
@@ -718,8 +720,7 @@ static void page_options(float t) {
         text(0, x + 16, y + 44, 15, k ? T("The original colours of the game", "Los colores originales del juego") : T("The 4 colours per character on the disc", "Los 4 colores por personaje que trae el disco"), 0x9DB4D6, 1, 0, false);
         if (hv && mclick) O.all_colors = k == 0;
     }
-    checkbox(60, 262, T("Everything unlocked from the start", "Todo desbloqueado desde el inicio"), &O.unlock);
-    checkbox(60, 296, T("Shortcut on the desktop", "Acceso directo en el escritorio"), &O.shortcut);
+    checkbox(60, 262, T("Shortcut on the desktop", "Acceso directo en el escritorio"), &O.shortcut);
     rrect(60, 344, VW - 120, 92, 10, 0x181E2A, 1);
     text(0, 78, 356, 15, T("Install folder", "Carpeta de instalación"), 0x9DB4D6, 1, 0, false);
     std::string root = u8(O.root.wstring());
@@ -870,13 +871,16 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
             while (fgets(l, sizeof(l), f)) {
                 std::string v = l; while (!v.empty() && (v.back() == '\n' || v.back() == '\r')) v.pop_back();
                 if (!v.compare(0, 7, "colors=")) O.all_colors = v.substr(7) != "original";
-                else if (!v.compare(0, 7, "unlock=")) O.unlock = v.substr(7) != "0";
-                else if (!v.compare(0, 4, "iso=")) O.iso = wd(v.substr(4));
+                else if (!v.compare(0, 4, "iso=")) O.iso = O.cfg_iso = wd(v.substr(4));
             }
             fclose(f);
         }
-        if (fs::exists(O.root / "game" / "game.iso")) O.iso = (O.root / "game" / "game.iso").wstring();
-        page = 3;
+        bool copy = !O.iso.empty() && !_wcsicmp(fs::path(O.iso).lexically_normal().wstring().c_str(), (O.root / "game" / "game.iso").lexically_normal().wstring().c_str());
+        if (copy) O.iso = O.cfg_iso = L"";   // only the ISO the user chose counts, never the copy older versions kept
+        if (!O.iso.empty()) set_iso(O.iso);
+        upd_need_iso = O.iso.empty() || !iso.game || !iso.eboot;
+        if (upd_need_iso) O.iso.clear();
+        page = upd_need_iso ? 1 : 3;
     }
     upd_check();
     WNDCLASSW wc; memset(&wc, 0, sizeof(wc));
@@ -924,7 +928,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
         draw_header((float)t);
         if (upd_mode && !build_started) {   // update: first this setup (newer release), then the game
             if (upd_state == 2) upd_apply();
-            else if (upd_state == 1 || upd_state == 4) start_build();
+            else if ((upd_state == 1 || upd_state == 4) && page == 3) start_build();
         }
         if (page == 0) page_welcome((float)t);
         else if (page == 1) page_iso((float)t);

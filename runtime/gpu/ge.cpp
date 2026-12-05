@@ -131,10 +131,17 @@ struct HudNode { uint32_t lo, hi; int code; long at; };
 static HudNode hud_nodes[2][64];
 static int hud_nn[2];
 static bool hud_on = false;
+static int hud_full = 0;   // nodes with code 7 (shared full-screen view): checked outside the HUD passes too
 static uint32_t hud_lo = 0, hud_hi = 0;
+static void icon_drop_slot(int slot);
 static void hud_node_now(int slot, uint32_t lo, uint32_t hi, int code) {
     if (slot < 0 || slot > 1) return;
-    if (code < 0) { hud_nn[slot] = 0; return; }
+    if (code < 0) {   // new HUD list in this buffer: its addresses are reused, the ranges of the frame before go with it
+        hud_nn[slot] = 0; hud_full &= ~(1 << slot);
+        icon_drop_slot(slot);
+        return;
+    }
+    if ((code & 7) == 7 && hi > lo) hud_full |= 1 << slot;
     if (hi > lo && hud_nn[slot] < 64) hud_nodes[slot][hud_nn[slot]++] = {lo & 0x0FFFFFFC, hi & 0x0FFFFFFC, code, (long)lists};
 }
 
@@ -183,23 +190,29 @@ static void hud_scan(uint32_t lo, uint32_t hi, uint32_t base, float* bb) {
 
 // list ranges drawn for another player outside his HUD pass (the clash button of player 2): his button icons
 void psp_gpu_icon_player(int k);
-struct IconRange { uint32_t lo, hi; int k; long at; };
+struct IconRange { uint32_t lo, hi; int k; long at; int slot; };
 static IconRange ic_rng[8];
 static int ic_n = 0;
 static bool ic_on = false;
 static uint32_t ic_lo = 0, ic_hi = 0;
-static void icon_range_now(uint32_t lo, uint32_t hi, int k) {
+static void icon_drop_slot(int slot) {
+    int j = 0;
+    for (int i = 0; i < ic_n; i++) if (ic_rng[i].slot != slot) ic_rng[j++] = ic_rng[i];
+    ic_n = j;
+}
+static void icon_range_now(uint32_t lo, uint32_t hi, int k, int slot) {
     lo &= 0x0FFFFFFC; hi &= 0x0FFFFFFC;
     if (hi <= lo) return;
     int j = 0;
     for (int i = 0; i < ic_n; i++) if (lists - ic_rng[i].at <= 6) ic_rng[j++] = ic_rng[i];
     ic_n = j;
-    if (ic_n < 8) ic_rng[ic_n++] = {lo, hi, k, (long)lists};
+    if (ic_n < 8) ic_rng[ic_n++] = {lo, hi, k, (long)lists, slot};
 }
 // the hooks register these while the game builds its lists: on the GE thread they must land between the same chunks
 void psp_ge_split_range(int slot, int pass, uint32_t lo, uint32_t hi) { gt_do([=] { split_range_now(slot, pass, lo, hi); }); }
 void psp_ge_hud_node(int slot, uint32_t lo, uint32_t hi, int code) { gt_do([=] { hud_node_now(slot, lo, hi, code); }); }
-void psp_ge_icon_range(uint32_t lo, uint32_t hi, int k) { gt_do([=] { icon_range_now(lo, hi, k); }); }
+// (the player whose HUD buffer is being built is read here, on the game thread, when the hook registers the range)
+void psp_ge_icon_range(uint32_t lo, uint32_t hi, int k) { int slot = (int)(psp_l32(0x08AF3214u) & 1); gt_do([=] { icon_range_now(lo, hi, k, slot); }); }
 
 static void icon_check() {
     if (ic_on && (L.pc < ic_lo || L.pc >= ic_hi)) { psp_gpu_icon_player(-1); ic_on = false; }
@@ -266,7 +279,7 @@ static void ge_advance() {
     if (fb_sp) fb_t0 = perf_clock();
     for (long i = 0; i < 2000000; i++) {
         if (L.stop && L.pc == (L.stop & 0x0FFFFFFC)) break;
-        if (split_cur >= 5 || hud_on) hud_check();
+        if (split_cur >= 5 || hud_on || hud_full) hud_check();
         if (ic_n) icon_check();
         uint32_t w = psp_l32(L.pc);
         int c = w >> 24;
@@ -332,18 +345,20 @@ float psp_cam_m_g[20], psp_wat_cam_g[8], psp_fx_ev_g[8];
 uint32_t psp_fig_mdl_g[8][9];
 int psp_charge_dark_g = 0, psp_spark_n_g = 0;
 float psp_spark_g[8][10];
+uint32_t psp_afx_g[4][4], psp_afx[4][4]; uint64_t psp_afx_t_g[4], psp_afx_t[4]; float psp_afx_pos_g[4][3], psp_afx_pos[4][3];   // animation event effects (rumble.inc afx_events)
 extern float psp_cam_m[20], psp_wat_cam[8], psp_fx_ev[8];
 extern uint32_t psp_fig_mdl[8][9];
 extern int psp_charge_dark, psp_spark_n;
 extern float psp_spark[8][10];
 struct GeRam { uint32_t cam_p, cam[16], sun_b, sun[3], b688; };   // game RAM the render reads: camera, sun direction, flag
 GeRam psp_ge_ram;
-struct GeSnap { float cam[17], wat[8], fx[8]; uint32_t fig[8][9]; int dark, spk_n; float spk[8][10]; GeRam ram; };
+struct GeSnap { float cam[17], wat[8], fx[8]; uint32_t fig[8][9]; int dark, spk_n; float spk[8][10]; uint32_t afx[4][4]; uint64_t afx_t[4]; float afx_pos[4][3]; GeRam ram; };
 static GeSnap snap_last;
 static void snap_apply(const GeSnap& s) {
     memcpy(psp_cam_m, s.cam, sizeof s.cam);   // [17] and [18] belong to the render
     memcpy(psp_wat_cam, s.wat, sizeof s.wat); memcpy(psp_fx_ev, s.fx, sizeof s.fx); memcpy(psp_fig_mdl, s.fig, sizeof s.fig);
     psp_charge_dark = s.dark; psp_spark_n = s.spk_n; memcpy(psp_spark, s.spk, sizeof s.spk);
+    memcpy(psp_afx, s.afx, sizeof s.afx); memcpy(psp_afx_t, s.afx_t, sizeof s.afx_t); memcpy(psp_afx_pos, s.afx_pos, sizeof s.afx_pos);
     psp_ge_ram = s.ram;
 }
 static void ge_snap() {
@@ -352,6 +367,7 @@ static void ge_snap() {
     memcpy(s.cam, psp_cam_m_g, sizeof s.cam);
     memcpy(s.wat, psp_wat_cam_g, sizeof s.wat); memcpy(s.fx, psp_fx_ev_g, sizeof s.fx); memcpy(s.fig, psp_fig_mdl_g, sizeof s.fig);
     s.dark = psp_charge_dark_g; s.spk_n = psp_spark_n_g; memcpy(s.spk, psp_spark_g, sizeof s.spk);
+    memcpy(s.afx, psp_afx_g, sizeof s.afx); memcpy(s.afx_t, psp_afx_t_g, sizeof s.afx_t); memcpy(s.afx_pos, psp_afx_pos_g, sizeof s.afx_pos);
     s.ram.cam_p = psp_l32(0x08A7E25Cu);
     if (s.ram.cam_p >= 0x08800000u && s.ram.cam_p < 0x10000000u) for (int i = 0; i < 16; i++) s.ram.cam[i] = psp_l32(s.ram.cam_p + 0x40u + 4u * i);
     s.ram.sun_b = psp_l32(0x08A7E278u);

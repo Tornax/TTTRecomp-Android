@@ -2,8 +2,10 @@
 # Builds the port from a PSP ISO (ULUS10537): game files, patches, C++ translation, compilation and assets.
 # The setup assistant runs it and reads the lines that start with @: "@paso K N clave", "@avance a b", "@error clave texto", "@fin".
 #   --iso PATH  --root DIR (install folder; the port's own folders are copied there when missing)  --colors all|original
-#   --until iso|juego|parches|traducir|compilar|assets  --jobs N  --no-unlock  --compare DIR (sha1 of game/ against another install)  --force
+#   --until iso|juego|parches|traducir|compilar|assets  --jobs N  --compare DIR (sha1 of game/ against another install)  --force
 #   --resume skips the steps whose inputs did not change (build_state.json): an update only redoes what its files touch
+# The ISO is only read, never copied: game/orig keeps the clean EBOOT, overlays and asset patch sources, so an update needs the
+# ISO again only to extract the assets anew; a setup install deletes the game/game.iso copy of older versions once game/orig is complete
 # ASSETS_VERSION: raise it when the extractor changes in a way that needs assets/ made again; asset patch changes alone are applied in place
 import argparse, concurrent.futures, hashlib, json, os, re, shlex, shutil, struct, subprocess, sys, time
 
@@ -158,19 +160,50 @@ def read_iso(iso, root, eboot_path=None):
     return eboot, ovl
 
 
-def copy_iso(iso, dst):
-    if os.path.exists(dst) and os.path.samefile(iso, dst):
+def orig_dir(root):
+    return os.path.join(root, 'game', 'orig')
+
+
+def save_orig(root, eboot, ovl):
+    d = orig_dir(root)
+    os.makedirs(os.path.join(d, 'overlays'), exist_ok=True)
+    open(os.path.join(d, 'EBOOT.OLD'), 'wb').write(eboot)
+    for n, b in ovl.items():
+        open(os.path.join(d, 'overlays', n), 'wb').write(b)
+
+
+def load_orig(root):
+    d = orig_dir(root)
+    try:
+        eboot = open(os.path.join(d, 'EBOOT.OLD'), 'rb').read()
+        ovl = {'%d_%X.elf' % (i, i): open(os.path.join(d, 'overlays', '%d_%X.elf' % (i, i)), 'rb').read() for i in OVERLAYS}
+    except OSError:
+        return None, None
+    if not hashlib.sha1(eboot).hexdigest().startswith(EBOOT_SHA) or any(v[:4] != b'\x7fELF' for v in ovl.values()):
+        return None, None
+    return eboot, ovl
+
+
+def need_iso(iso, why):
+    if not os.path.isfile(iso):
+        fail('iso_necesaria', '%s: vuelve a elegir tu ISO (no se encuentra %s)' % (why, iso))
+
+
+# setup install only: asset patch sources into game/orig, then the old game/game.iso copy goes
+def seal(root, iso, py):
+    if not os.path.isdir(os.path.join(root, 'toolchain')):
         return
-    total, done = os.path.getsize(iso), 0
-    with open(iso, 'rb') as a, open(dst + '.part', 'wb') as b:
-        while True:
-            c = a.read(8 << 20)
-            if not c:
-                break
-            b.write(c)
-            done += len(c)
-            say('@avance %d %d' % (done >> 20, total >> 20))
-    os.replace(dst + '.part', dst)
+    if load_orig(root)[0] is None and os.path.isfile(iso):
+        save_orig(root, *read_iso(iso, root))
+    if load_orig(root)[0] is None:
+        return say('juego: faltan las copias limpias de game/orig, se conserva la ISO')
+    say('$ asset_patches.py --store')
+    if subprocess.call([py, os.path.join(root, 'tools', 'asset_patches.py'), '--store', '--iso', iso], cwd=root):
+        return say('juego: faltan originales de los parches de assets, se conserva la ISO')
+    old = os.path.join(root, 'game', 'game.iso')
+    if os.path.isfile(old):
+        os.remove(old)
+        say('juego: copia de la ISO borrada de game/ (ya no hace falta)')
 
 
 def compare(root, other):
@@ -194,14 +227,14 @@ def main():
     ap.add_argument('--jobs', type=int, default=max(1, (os.cpu_count() or 2) - 1))
     ap.add_argument('--compare')
     ap.add_argument('--force', action='store_true')
-    ap.add_argument('--no-unlock', action='store_true')
+    ap.add_argument('--no-unlock', action='store_true')   # ignored: the unlock is the main menu code now
     ap.add_argument('--resume', action='store_true')
     ap.add_argument('--eboot', help='EBOOT descifrado (ELF) a usar en lugar del de la ISO, p. ej. el volcado de PPSSPP')
     a = ap.parse_args()
     root, iso = os.path.abspath(a.root), os.path.abspath(a.iso)
     last = STEPS.index(a.until) + 1
     t0 = time.time()
-    if not os.path.isfile(iso):
+    if not os.path.isfile(iso) and not (a.resume and os.path.isdir(orig_dir(root))):
         fail('iso_falta', 'no existe ' + iso)
     if os.path.exists(os.path.join(root, 'game', 'EBOOT.OLD')) and not a.force and not a.resume:
         fail('ya_instalado', 'ya hay un juego en %s (usa --force para reconstruirlo)' % os.path.join(root, 'game'))
@@ -213,7 +246,7 @@ def main():
     except Exception:
         st = {}
     data = top_files(root, os.path.join('games', 'ttt'))
-    hp = tree_hash(root, 'unlock=%d' % (not a.no_unlock), ['patchers'] + data)
+    hp = tree_hash(root, 'unlock=code', ['patchers'] + data)
     ht = tree_hash(root, hp, ['recompiler'])
     app = bool(os.environ.get('TTT_APP_CXX'))
     seed = ht + ('|app %s|%s' % (os.environ.get('TTT_APP_ID', ''), os.environ.get('TTT_APP_LINK', '')) if app else '')
@@ -263,6 +296,11 @@ def main():
     if last == 5:
         return say('@fin')
 
+    def done():
+        seal(root, iso, py)
+        say('listo en %d s' % (time.time() - t0))
+        say('@fin')
+
     step(6, 'assets')
     ok_mark = os.path.join(root, 'assets', '.port_assets_ok')
     packfile = os.path.join(root, 'assets', 'Packfile')
@@ -279,7 +317,7 @@ def main():
             say('@avance 0 3')
             run([py, os.path.join(root, 'tools', 'unify_assets.py'), '--undo'], root, 'assets')
             say('@avance 1 3')
-            run([py, os.path.join(root, 'tools', 'asset_patches.py'), '--apply'], root, 'assets')
+            run([py, os.path.join(root, 'tools', 'asset_patches.py'), '--apply', '--iso', iso], root, 'assets')
             say('@avance 2 3')
             run([py, os.path.join(root, 'tools', 'unify_assets.py'), '--apply'], root, 'assets')
         else:
@@ -287,8 +325,8 @@ def main():
         st['assets'] = ha
         save()
         say('@avance 1 1')
-        say('listo en %d s' % (time.time() - t0))
-        return say('@fin')
+        return done()
+    need_iso(iso, 'hay que extraer los assets de nuevo')
     if aver and aver < ASSETS_VERSION:
         say('assets: el extractor cambio (version %d -> %d), se extraen de nuevo' % (aver, ASSETS_VERSION))
     elif os.path.isdir(os.path.join(root, 'assets')):
@@ -300,12 +338,11 @@ def main():
         if m:
             mark('assets: ' + m.group(3).strip())
             say('@avance %d %s' % (int(m.group(1)) - 1, m.group(2)))
-    run([py, os.path.join(root, 'tools', 'port_assets.py'), '--colors', a.colors], root, 'assets', assets)
+    run([py, os.path.join(root, 'tools', 'port_assets.py'), '--colors', a.colors, '--iso', iso], root, 'assets', assets)
     open(ok_mark, 'w').write(str(ASSETS_VERSION))
     st['assets'] = ha
     save()
-    say('listo en %d s' % (time.time() - t0))
-    say('@fin')
+    done()
 
 
 # copies the patchers keep to undo themselves: the build always starts again from the ISO, so they are not needed
@@ -325,7 +362,14 @@ def clean_backups(root):
 
 def game_and_patches(a, root, iso, py, last):
     step(1, 'iso')
-    eboot, ovl = read_iso(iso, root, a.eboot)
+    if os.path.isfile(iso):
+        eboot, ovl = read_iso(iso, root, a.eboot)
+        save_orig(root, eboot, ovl)
+    else:
+        eboot, ovl = load_orig(root)
+        if eboot is None:
+            need_iso(iso, 'faltan las copias limpias del juego')
+        say('iso: no esta, se usan las copias limpias de game/orig')
     if last == 1:
         return
     step(2, 'juego')
@@ -338,12 +382,11 @@ def game_and_patches(a, root, iso, py, last):
     open(os.path.join(g, 'EBOOT.OLD'), 'wb').write(eboot)
     for n, d in ovl.items():
         open(os.path.join(g, 'overlays', n), 'wb').write(d)
-    copy_iso(iso, os.path.join(g, 'game.iso'))
     if last == 2:
         return
 
     step(3, 'parches')
-    patches = [p for p in PATCHES if not (a.no_unlock and p[0] == 'patch_unlock.py')]
+    patches = PATCHES
     for k, (script, args) in enumerate(patches):
         say('@avance %d %d' % (k, len(patches)))
         run([py, os.path.join(root, 'patchers', script)] + args, root, 'parches')

@@ -20,12 +20,12 @@ bool psp_original_exists(int k, int kind);
 
 enum { IDR_NEW = 3200, IDR_COPY, IDR_FORM, IDR_DEL, IDR_MOD_L, IDR_MOD, IDR_RESET, IDR_TITLE, IDR_SUB, IDR_ID_L, IDR_ID, IDR_SYS_L, IDR_SYS,
        IDR_BASE_L, IDR_BASE, IDR_N_L0, IDR_N_L1, IDR_N_L2, IDR_N0, IDR_N1, IDR_N2, IDR_IMG_L, IDR_IMG0, IDR_IMG1, IDR_IMG2, IDR_IMG3,
-       IDR_F_L, IDR_F0, IDR_F1, IDR_F2, IDR_F3, IDR_F4, IDR_F5, IDR_F6, IDR_F7, IDR_D_L, IDR_D0, IDR_D1, IDR_D2, IDR_D3, IDR_T0, IDR_T1, IDR_T2, IDR_T3, IDR_CPREV, IDR_CNAME, IDR_CNEXT, IDR_LANG0, IDR_LANG1, IDR_LANG2, IDR_LANG3, IDR_INFO, IDR_GRID, IDR_FORMS_L, IDR_FORMS, IDR_SUM,
+       IDR_F_L, IDR_F0, IDR_F1, IDR_F2, IDR_F3, IDR_F4, IDR_F5, IDR_F6, IDR_F7, IDR_D_L, IDR_D0, IDR_D1, IDR_D2, IDR_D3, IDR_T0, IDR_T1, IDR_T2, IDR_T3, IDR_CPREV, IDR_CNAME, IDR_CNEXT, IDR_LANG0, IDR_LANG1, IDR_LANG2, IDR_LANG3, IDR_TKH, IDR_TK0, IDR_TK_END = IDR_TK0 + 16, IDR_INFO, IDR_GRID, IDR_FORMS_L, IDR_FORMS, IDR_SUM,
        IDR_PG0, IDR_PG1, IDR_LT0, IDR_LT1, IDR_LT2, IDR_LN0, IDR_LB0 = IDR_LN0 + 9, IDR_LHELP = IDR_LB0 + 9, IDR_FTL, IDR_FTC, IDR_FTN0, IDR_FTN1, IDR_FT0, IDR_FT1, IDR_PCM, IDR_PG2, IDR_PINFO, IDR_PCPREV, IDR_PCNAME, IDR_PCNEXT, IDR_PUNDO, IDR_PVIEW, IDR_PS0, IDR_PS_END = IDR_PS0 + 16, IDR_CN0, IDR_CN1, IDR_LAST };   // label boxes: kind * 3 + lang (name, form right, form left; en, es)
 
 struct ReRefs { std::string tfk[4], fuk[3][2]; std::vector<roster::VsLine> vs;   // characters named by key or id (roster.txt transform, fusion_N, intro, victory)
     bool any() const { for (auto& k : tfk) if (!k.empty()) return true; for (auto& f : fuk) if (!f[0].empty() || !f[1].empty()) return true; return !vs.empty(); } };
-struct ReChar { bool pcm = false, keyed = false; std::string raw; int sysid = -1, donor = 3; std::string id, name[3], img[4], file[14], bt3[10], dmg[10], tex1[10], cname[10][2]; std::map<std::string, std::string> lang; };   // cname: optional colour names (EN, ES)   // tex1: level 1 damage textures per colour ("on" = made on export, "mod:" = on disk)   // dmg: damaged costume per colour ("ttt:", "bt3:" or "dir:")   // file: "ttt:" pak or "dir:" folder; bt3: BT3 paks over a folder (\n)
+struct ReChar { bool pcm = false, keyed = false; std::string raw; int sysid = -1, donor = 3; std::string id, name[3], img[4], file[14], bt3[10], dmg[10], tex1[10], cname[10][2], tk[10][4][4]; std::map<std::string, std::string> lang; };   // cname: optional colour names (EN, ES)   // tex1: level 1 damage textures per colour ("on" = made on export, "mod:" = on disk)   // dmg: damaged costume per colour ("ttt:", "bt3:" or "dir:")   // file: "ttt:" pak or "dir:" folder; bt3: BT3 paks over a folder (\n)
 struct ReOrig { std::string name[3]; int newid = -1; };   // an original character: own names, own BT3 id
 struct ReItem { int sys, kind; };
 struct ReGrid { HWND h = nullptr; int mode = 0, cols = 4, scroll = 0, sel = -1, marker = -1; std::vector<ReItem> items; int locked = -1; int cw = 118, ch = 98, iw = 110, ih = 62; };   // mode 2 picker, 3 label picker
@@ -46,6 +46,13 @@ static bool re_lang_shown = false;
 static std::wstring RE_FILE_N(int j) { return j < RE_COLS ? L"Color " + std::to_wstring(j + 1) : j == RF_SFX ? L"SFX" : j == RF_VOICES ? L"Voices" : j == RF_AURA ? L"Charge aura" : L"Charge anims"; }
 static const char* RE_CHG_IN = "phase1_in.tanm", *RE_CHG_LOOP = "phase1.tanm", *RE_CHG_AURA = "phase2_aura.pak";
 static bool re_chg_on() { const char* e = getenv("TTT_CHARGE2"); return e && *e == '1'; }
+// transformation kits: per colour, kit k = transformation k + 1 of the parameters (in, loop, aura, CMAN), files <colour>/1_p/transform/form{k+1}<el>
+static const char* const RE_TK_EL[4] = {"_in.tanm", ".tanm", "_aura.pak", ".cma"};
+static const wchar_t* const RE_TK_N[4] = {L"in", L"loop", L"aura", L"CMAN"}, *const RE_TK_B[4] = {L"In", L"Loop", L"Aura", L"Cam"};
+static bool re_tk_open = false;   // the kits section (last on the General page), collapsed by default
+static int re_gscroll = 0, re_gmax = 0;
+static const int RE_GBOTTOM = 676;   // General page scroll (px), needed while the kits section is open
+static bool re_tk_any(const ReChar& o) { for (int j = 0; j < RE_COLS; j++) for (int k = 0; k < 4; k++) for (int e = 0; e < 4; e++) if (!o.tk[j][k][e].empty()) return true; return false; }
 static std::wstring RE_DMG_N(int j) { return L"Color " + std::to_wstring(j + 1) + L" damaged"; }
 static std::wstring RE_TEX1_N(int j) { return L"Color " + std::to_wstring(j + 1) + L" damaged textures"; }
 static int re_disc_kind(int j) { return j < RE_COLS ? j : j - 6; }   // psp_original_path kinds: 4 SFX, 5 voices
@@ -336,7 +343,7 @@ static bool re_has_content() {
     bool lab = false, own = false;
     for (auto& x : re_lab) lab = lab || re_lab_any(x.first);
     for (auto& o : re_ochar) {   // files of originals (colours, SFX, voices, damaged, level 1 textures)
-        own = own || o.second.pcm;
+        own = own || o.second.pcm || re_tk_any(o.second);
         for (auto& v : o.second.file) own = own || !v.empty();
         for (int j = 0; j < RE_COLS; j++) own = own || !o.second.dmg[j].empty() || !o.second.tex1[j].empty() || !o.second.cname[j][0].empty() || !o.second.cname[j][1].empty();
         for (auto& l : o.second.lang) own = own || !l.second.empty();
@@ -844,6 +851,22 @@ static void re_panel() {
         bool chg = (nw || orig) && re_chg_on();
         for (int k = 0; k < 2; k++) re_show(IDR_F6 + k, chg);
     }
+    {   // transformation kits of the colour (one button per element): gray none, orange added now, violet already in the mod
+        bool tk = (nw || orig);
+        ReChar* fc = tk ? re_fchar(s) : nullptr;
+        bool any = false, allmod = true;
+        for (int k = 0; k < 4; k++) {
+            for (int e = 0; e < 4; e++) {
+                const std::string* v = fc ? &fc->tk[re_col][k][e] : nullptr;
+                bool on = v && !v->empty(), mod = on && re_is_mod(*v);
+                any = any || on; allmod = allmod && (!on || mod);
+                re_show(IDR_TK0 + 4 * k + e, tk && re_tk_open);
+                re_mark(IDR_TK0 + 4 * k + e, on, false, mod);
+            }
+        }
+        re_show(IDR_TKH, tk);
+        InvalidateRect(GetDlgItem(cm, IDR_TKH), nullptr, FALSE);
+    }
     if (nw || orig) re_tex1_sync(s);
     {   // gray: none, orange: made or dropped now, violet: already in the mod
         std::string* v = re_tex1_of(s, re_col);
@@ -1156,8 +1179,13 @@ static void re_general_layout(int s, bool nw, bool orig, bool base, bool chg) {
     re_grows.clear();
     for (int id : {IDR_TITLE, IDR_SUB, IDR_ID_L, IDR_SYS_L, IDR_BASE_L, IDR_N_L0, IDR_N_L1, IDR_N_L2, IDR_N2, IDR_IMG_L, IDR_IMG2, IDR_F_L, IDR_D_L, IDR_INFO}) ShowWindow(GetDlgItem(cm, id), SW_HIDE);
     if (s < 0) return;
-    int y = 148;
-    auto place = [&](int id, int x, int yy, int w, int h) { SetWindowPos(GetDlgItem(cm, id), nullptr, E(x), E(yy), E(w), E(h), SWP_NOZORDER | SWP_NOACTIVATE); };
+    if (!(nw || orig)) re_gscroll = 0;
+    int y = 148 - re_gscroll;
+    auto place = [&](int id, int x, int yy, int w, int h) {   // rows scrolled above the header line or below the notice are hidden
+        HWND c = GetDlgItem(cm, id);
+        SetWindowPos(c, nullptr, E(x), E(yy), E(w), E(h), SWP_NOZORDER | SWP_NOACTIVATE);
+        if (yy < 144 || yy + std::min(h, 30) > RE_GBOTTOM) ShowWindow(c, SW_HIDE);
+    };
     auto row = [&](const std::wstring& l, int h, int btn, int frame) { ReRow r; r.y = y; r.h = h; r.label = l; r.btn = btn; r.frame = frame; re_grows.push_back(r); y += h; };
     auto edit = [&](int id, const wchar_t* l) { place(id, 1068, y + 4, 192, 24); row(l, 32, -1, id); };
     auto combo = [&](int id, const wchar_t* l) { place(id, 1064, y + 3, 200, 320); row(l, 32, -1, -1); };
@@ -1180,7 +1208,20 @@ static void re_general_layout(int s, bool nw, bool orig, bool base, bool chg) {
     for (int k = 0; k < n; k++) file(IDR_LANG0 + k, L"Voices " + mw_w(re_pk_codes[k]));
     if (chg) { file(IDR_F6, L"Charge aura (P2)"); file(IDR_F7, L"Charge anims (P1)"); }
     place(IDR_PCM, 1188, y + 3, 76, 26); row(L"Pre CMAN", 32, -1, -1);
+    {   // own section at the end: a header that opens it, then one transformation per row (in, loop, aura, camera)
+        y += 10;
+        place(IDR_TKH, 884, y, 380, 34);
+        { ReRow c; c.y = y; c.h = 34; c.cap = true; re_grows.push_back(c); y += 34; }
+        if (re_tk_open)
+            for (int k = 0; k < 4; k++) {
+                for (int e = 0; e < 4; e++) place(IDR_TK0 + 4 * k + e, 1068 + 49 * e, y + 3, 46, 26);
+                row(L"Transformation " + std::to_wstring(k + 1), 32, -1, -1);
+            }
+    }
+    re_gmax = std::max(0, y + re_gscroll + 6 - RE_GBOTTOM);
+    if (re_gscroll > re_gmax) { re_gscroll = re_gmax; re_general_layout(s, nw, orig, base, chg); }
 }
+static void re_gscroll_by(int d) { int v = std::max(0, std::min(re_gmax, re_gscroll + d)); if (v != re_gscroll) { re_gscroll = v; re_panel(); } }
 static void re_lang(int k, const std::string* dropped = nullptr) {
     ReChar* c = re_fchar(re_selected());
     if (!c || k < 0 || k >= re_packs()) return;
@@ -1206,6 +1247,92 @@ static void re_file_clear(int j) {
     c->file[j].clear();
     if (j < RE_COLS) c->bt3[j].clear();
     cm_notify(RE_FILE_N(j) + (in_mod ? L" removed from the mod (applies when saved)" : j < RE_COLS || j >= RF_AURA || !re_find(c->sysid) ? L" removed" : L" removed: the base character's is used"));
+    re_panel();
+}
+
+static bool re_tk_read(const std::string& col, std::string (*tk)[4]) {   // kits already in a mod's colour folder (1_p/transform or transform)
+    std::error_code ec;
+    bool any = false;
+    for (const char* sub : {"/1_p/transform/", "/transform/"})
+        for (int k = 0; k < 4; k++) for (int e = 0; e < 4; e++) {
+            std::string f = col + sub + "form" + std::to_string(k + 1) + RE_TK_EL[e];
+            if (tk[k][e].empty() && std::filesystem::is_regular_file(std::filesystem::u8path(f), ec)) { tk[k][e] = "mod:" + f; any = true; }
+        }
+    return any;
+}
+// colour j as a kit holder: 0 folder with 1_p, 1 BT3 colour (paks, no 1_p: <colour>/transform), -1 closed pak (no kits)
+static int re_tk_kind(const ReChar* c, int j) {
+    const std::string& v = c->file[j];
+    if (v.size() <= 4) return 0;
+    std::string kind = v.substr(0, 4), p = v.substr(4);
+    if (kind == "bt3:") return 1;
+    if (kind == "ttt:") return -1;
+    std::error_code ec;
+    auto isd = [&](const std::string& f) { return std::filesystem::is_directory(std::filesystem::u8path(f), ec); };
+    if (!isd(p)) return isd(p + ".pak") ? (isd(p + ".pak/1_p") ? 0 : 1) : -1;
+    return isd(p + "/1_p") ? 0 : 1;
+}
+static const char* re_tk_sub(const ReChar* c, int j) { return re_tk_kind(c, j) == 1 ? "/transform/" : "/1_p/transform/"; }
+static std::wstring re_tk_name(int k) { return L"Transformation " + std::to_wstring(k + 1) + L", color " + std::to_wstring(re_col + 1); }
+static bool re_tk_ok(ReChar* c, int k) {   // the colour must exist and be a folder
+    int gk = re_find(c->sysid) ? -1 : roster::group_vanilla(c->sysid);
+    if (c->file[re_col].empty() && (gk < 0 || !re_orig_exists(gk, re_col))) { cm_notify(re_tk_name(k) + L": add the color first"); return false; }
+    if (re_tk_kind(c, re_col) < 0) { cm_notify(re_tk_name(k) + L": the color is a closed pak, kits need its folder"); return false; }
+    return true;
+}
+static void re_tk_note(ReChar* c, int k) {
+    std::wstring have;
+    for (int e = 0; e < 4; e++) if (!c->tk[re_col][k][e].empty()) have += (have.empty() ? L"" : L", ") + std::wstring(RE_TK_N[e]);
+    cm_notify(re_tk_name(k) + L": " + (have.empty() ? std::wstring(L"empty") : have));
+}
+static void re_tk_set(int k, const std::vector<std::string>& fs) {
+    ReChar* c = re_fchar(re_selected());
+    if (!c || k < 0 || k > 3) return;
+    std::wstring tn = re_tk_name(k);
+    if (!re_tk_ok(c, k)) return;
+    auto low = [](std::string f) { for (auto& ch : f) ch = (char)tolower((unsigned char)ch); return f; };
+    auto name = [&](const std::string& f) { size_t q = f.find_last_of("/\\"); return low(f.substr(q == std::string::npos ? 0 : q + 1)); };
+    std::vector<std::string> an, au, cm_;
+    for (auto& f : fs) { std::string l = low(f); if (re_ends(l, ".tanm")) an.push_back(f); else if (re_ends(l, ".pak")) au.push_back(f); else if (re_ends(l, ".cma")) cm_.push_back(f); else { an.clear(); au.clear(); cm_.clear(); break; } }
+    if ((an.empty() && au.empty() && cm_.empty()) || an.size() > 2 || au.size() > 1 || cm_.size() > 1) { cm_notify(tn + L": up to two .tanm (in and loop), one aura .pak and one .cma"); return; }
+    auto has_in = [&](const std::string& f) { std::string n = name(f); return n.find("_in") != std::string::npos || n.find("in.") != std::string::npos; };
+    if (an.size() == 2 && ((has_in(an[1]) && !has_in(an[0])) || (!has_in(an[0]) && !has_in(an[1]) && name(an[1]) < name(an[0])))) std::swap(an[0], an[1]);
+    std::string* t = c->tk[re_col][k];
+    auto put = [&](int e, const std::string& f) { if (!t[e].compare(0, 4, "mod:")) re_drop_mod(t[e]); t[e] = "ttt:" + f; };
+    if (an.size() == 2) { put(0, an[0]); put(1, an[1]); }
+    else if (an.size() == 1) put(has_in(an[0]) ? 0 : 1, an[0]);
+    if (!au.empty()) put(2, au[0]);
+    if (!cm_.empty()) put(3, cm_[0]);
+    re_tk_note(c, k);
+    re_panel();
+}
+static void re_tk_put(int k, int e, const std::string& f) {   // one element of a kit: the button decides what it is (in or loop), whatever the name
+    static const char* EXT[4] = {".tanm", ".tanm", ".pak", ".cma"};
+    std::string l = f; for (auto& ch : l) ch = (char)tolower((unsigned char)ch);
+    if (!re_ends(l, EXT[e])) { cm_notify(L"Transformation " + std::to_wstring(k + 1) + L" " + RE_TK_N[e] + L": drop one " + mw_w(EXT[e]) + L" file"); return; }
+    ReChar* c = re_fchar(re_selected());
+    if (!c || !re_tk_ok(c, k)) return;
+    std::string& v = c->tk[re_col][k][e];
+    if (!v.compare(0, 4, "mod:")) re_drop_mod(v);
+    v = "ttt:" + f;
+    re_tk_note(c, k);
+    re_panel();
+}
+static void re_tk_file(int id) {
+    int k = (id - IDR_TK0) / 4, e = (id - IDR_TK0) % 4;
+    static const wchar_t* F[4] = {L"Animation (*.tanm)\0*.tanm\0", L"Animation (*.tanm)\0*.tanm\0", L"Aura (*.pak)\0*.pak\0", L"Camera (*.cma)\0*.cma\0"};
+    auto f = re_open_files((L"Transformation " + std::to_wstring(k + 1) + L": " + RE_TK_N[e]).c_str(), F[e], false);
+    if (!f.empty()) re_tk_put(k, e, f[0]);
+}
+static void re_tk_clear(int id) {   // right click: that element only
+    ReChar* c = re_fchar(re_selected());
+    int k = (id - IDR_TK0) / 4, e = (id - IDR_TK0) % 4;
+    if (!c) return;
+    std::string& v = c->tk[re_col][k][e];
+    if (v.empty()) return;
+    if (!v.compare(0, 4, "mod:")) re_drop_mod(v);
+    v.clear();
+    cm_notify(L"Transformation " + std::to_wstring(k + 1) + L", color " + std::to_wstring(re_col + 1) + L": " + RE_TK_N[e] + L" removed");
     re_panel();
 }
 
@@ -1411,6 +1538,7 @@ static void re_drop_files(HDROP hd) {
     std::error_code ec;
     auto isdir = [&](const std::string& f) { return std::filesystem::is_directory(std::filesystem::u8path(f), ec); };
     auto lowext = [](const std::string& f) { std::string l = f; for (auto& ch : l) ch = (char)tolower((unsigned char)ch); return l; };
+    if (id >= IDR_TK0 && id < IDR_TK_END) { if (fs.size() == 1) re_tk_put((id - IDR_TK0) / 4, (id - IDR_TK0) % 4, fs[0]); else re_tk_set((id - IDR_TK0) / 4, fs); return; }
     if (id >= IDR_LANG0 && id <= IDR_LANG3) {
         if (fs.size() == 1 && isdir(fs[0])) re_lang(id - IDR_LANG0, &fs[0]); else cm_notify(L"Voices: drop the folder with the .wav files");
         return;
@@ -1666,6 +1794,8 @@ static void re_command(int id, int code) {
         if (id == IDR_D0) { re_dmg(re_col); return; }
         if (id == IDR_T0) { re_tex1(re_col); return; }
         if (id == IDR_PCM) { re_pre_cman(); return; }
+        if (id >= IDR_TK0 && id < IDR_TK_END) { re_tk_file(id); return; }
+        if (id == IDR_TKH) { re_tk_open = !re_tk_open; re_panel(); re_gscroll_by(re_tk_open ? re_gmax : -re_gscroll); return; }
         if (id == IDR_CPREV || id == IDR_CNEXT) { re_col = (re_col + (id == IDR_CNEXT ? 1 : RE_COLS - 1)) % RE_COLS; cm_notify(L""); re_panel(); return; }
         if (id >= IDR_LANG0 && id <= IDR_LANG3) { re_lang(id - IDR_LANG0); return; }
     }
@@ -1821,6 +1951,7 @@ static std::vector<std::string> re_load_mod(const std::string& root, const std::
             for (auto& pk : re_pk_ids) { std::string lv = root + "/" + mod + "/Lang/" + pk + "/Packfile/" + folder + "/Voices"; if (isd(lv)) c.lang[pk] = "dir:" + lv; }
             for (int j = 0; j < RE_COLS; j++) { std::string dd = b + "color_" + std::to_string(j + 1) + "/1_p_dmg"; if (isd(dd)) c.dmg[j] = "dir:" + dd; }
             for (int j = 0; j < RE_COLS; j++) re_cname_read(b + "color_" + std::to_string(j + 1) + "/color_name.txt", c.cname[j]);
+            for (int j = 0; j < RE_COLS; j++) re_tk_read(b + "color_" + std::to_string(j + 1), c.tk[j]);
         }
         re_chars.push_back(c);
     }
@@ -1843,6 +1974,8 @@ static std::vector<std::string> re_load_mod(const std::string& root, const std::
         for (int j = 0; j < RE_COLS; j++) {
             std::string f = psp_colour_folder(k, j), dd = root + "/" + mod + "/Packfile/" + f + "/1_p_dmg";
             if (!f.empty() && isd(dd)) re_ochar[roster::VANILLA[k]].dmg[j] = "mod:" + dd;
+            std::string tk[4][4];
+            if (!f.empty() && re_tk_read(root + "/" + mod + "/Packfile/" + f, tk)) { ReChar& o = re_ochar[roster::VANILLA[k]]; o.sysid = roster::VANILLA[k]; for (int t = 0; t < 4; t++) for (int e = 0; e < 4; e++) o.tk[j][t][e] = tk[t][e]; }
             std::string nm[2];
             if (!f.empty() && re_cname_read(root + "/" + mod + "/Packfile/" + f + "/color_name.txt", nm)) { ReChar& o = re_ochar[roster::VANILLA[k]]; o.sysid = roster::VANILLA[k]; o.cname[j][0] = nm[0]; o.cname[j][1] = nm[1]; }
         }
@@ -1909,8 +2042,9 @@ static bool re_cname_export(const ReAdd& add, const std::string& folder, const s
     files++;
     return add(folder + "/color_name.txt", std::vector<uint8_t>(t.begin(), t.end()));
 }
+static bool mt_dropped(const std::string& src);
 static bool re_add_file(const ReAdd& add, const std::string& name, const std::string& src, int& files) {
-    if (re_dropped(src)) return true;
+    if (re_dropped(src) || mt_dropped(src)) return true;
     if (re_copy) { int r = re_copy(name, src); if (r) { files++; return r > 0; } }
     std::vector<uint8_t> d;
     if (!cm_read(src, d)) return false;
@@ -2061,6 +2195,7 @@ static void re_sync_gone() {
         const ReChar& n = it == re_ochar.end() ? none : it->second;
         for (int j = 0; j < RF_N; j++) cmp(o.second.file[j], n.file[j]);
         for (int j = 0; j < RE_COLS; j++) cmp(o.second.dmg[j], n.dmg[j]);
+        for (int j = 0; j < RE_COLS; j++) for (int k = 0; k < 4; k++) for (int e = 0; e < 4; e++) cmp(o.second.tk[j][k][e], n.tk[j][k][e]);
         for (auto& l : o.second.lang) { auto x = n.lang.find(l.first); cmp(l.second, x == n.lang.end() ? std::string() : x->second); }
     }
     re_kept.clear();
@@ -2068,6 +2203,7 @@ static void re_sync_gone() {
     for (auto& o : re_ochar) {
         for (int j = 0; j < RF_N; j++) keep(o.second.file[j]);
         for (int j = 0; j < RE_COLS; j++) keep(o.second.dmg[j]);
+        for (int j = 0; j < RE_COLS; j++) for (int k = 0; k < 4; k++) for (int e = 0; e < 4; e++) keep(o.second.tk[j][k][e]);
         for (auto& l : o.second.lang) keep(l.second);
     }
 }
@@ -2186,6 +2322,14 @@ static bool re_export(const ReAdd& add, int& files, std::wstring& err) {
             if (!re_tex1_export(add, pf + "/color_" + std::to_string(j + 1) + "/1_p", c.sysid, j, files)) { err = L"Cannot copy the textures of " + mw_w(c.id) + L" " + RE_TEX1_N(j); return false; }
         for (int j = 0; j < RE_COLS; j++)
             if (!re_cname_export(add, pf + "/color_" + std::to_string(j + 1), c.cname[j], files)) { err = L"Cannot write the color names of " + mw_w(c.id); return false; }
+        for (int j = 0; j < RE_COLS; j++) {   // kits: the ones inside a colour folder copied above already travel with it
+            std::string d = !c.file[j].compare(0, 4, "dir:") ? re_norm(c.file[j].substr(4)) + "/" : std::string();
+            for (int k = 0; k < 4; k++) for (int e = 0; e < 4; e++) {
+                const std::string& v = c.tk[j][k][e];
+                if (v.size() <= 4 || (!d.empty() && !re_norm(v.substr(4)).compare(0, d.size(), d))) continue;
+                if (!re_add_file(add, pf + "/color_" + std::to_string(j + 1) + re_tk_sub(&c, j) + "form" + std::to_string(k + 1) + RE_TK_EL[e], v.substr(4), files)) { err = L"Cannot read the transformation kit files of " + mw_w(c.id); return false; }
+            }
+        }
     }
     for (auto& o : re_ochar) {   // originals: what is already in the mod ("mod:") travels with the mod's own Packfile content
         int k = roster::group_vanilla(o.first);
@@ -2224,6 +2368,14 @@ static bool re_export(const ReAdd& add, int& files, std::wstring& err) {
         for (int j = 0; j < RE_COLS; j++) {
             std::string f = psp_colour_folder(k, j);
             if (!f.empty() && !re_cname_export(add, "Packfile/" + f, o.second.cname[j], files)) { err = L"Cannot write the color names of " + mw_w(re_label(o.first)); return false; }
+        }
+        for (int j = 0; j < RE_COLS; j++) {   // kits added now (the ones from the mod travel with its Packfile content)
+            std::string f = psp_colour_folder(k, j);
+            for (int t = 0; !f.empty() && t < 4; t++) for (int e = 0; e < 4; e++) {
+                const std::string& v = o.second.tk[j][t][e];
+                if (v.size() <= 4 || !v.compare(0, 4, "mod:")) continue;
+                if (!re_add_file(add, "Packfile/" + f + re_tk_sub(&o.second, j) + "form" + std::to_string(t + 1) + RE_TK_EL[e], v.substr(4), files)) { err = L"Cannot read the transformation kit files of " + mw_w(re_label(o.first)); return false; }
+            }
         }
         for (int j = 0; o.second.pcm && j < RE_COLS; j++) {   // Pre CMAN of an original in a new mod: six empty cameras per colour
             std::string f = psp_colour_folder(k, j);

@@ -277,6 +277,7 @@ static uint32_t lmp_vcam[4], lmp_vsel = 0;
 
 // each per-player node's list range goes to the GE, which measures the piece and has the GPU place it in its view
 void psp_ge_hud_node(int slot, uint32_t lo, uint32_t hi, int code);
+void psp_ge_icon_range(uint32_t lo, uint32_t hi, int k);
 static float lmp_crop[2] = {120.0f, 120.0f};
 static int lmp_hmode = 1;               // TTT_SPLIT_HUD: 0 off, 1 on, 2 copies without per-player passes, 3 passes without copies
 // TTT_SPLIT_HUD_MASK (hex): bits 0..7 copy of that container child, 8 ring copies, 9 container update replay, 10 ring camera, 11 enemy arrows
@@ -599,14 +600,24 @@ static bool lmp_hud_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
         if (own >= 0) { lmp_hk = own; lmp_hr = ring; lmp_local = LMP_SLOT[own]; }
         int e = lmp_hk;
         bool show = lmp_hpass < 0 ? (e < 0 || (e == 0 && !lmp_hsplit)) : (e == lmp_hpass && (lmp_hkind < 0 || lmp_hkind == (lmp_hr ? 1 : 0)));
+        // shared full-screen view (special cameras, clashes): only player 1's HUD is drawn; the command prompt (child 7) of a
+        // human of team B is drawn too, mirrored to the right side with his own device's icons (GE code 7)
+        bool mir = lmp_hpass < 0 && !lmp_hsplit && own > 0 && idx == 7 && !ring && LMP_SLOT[own] >= 2;
+        if (mir) show = true;
         uint32_t m = psp_l32(node + 0x34);
         if (!show) psp_s32(node + 0x34, 0);
         bool col = show && own >= 0 && lmp_hpass >= 0;
-        uint32_t lo = col ? lmp_gu_ptr() : 0;
+        uint32_t lo = col || mir ? lmp_gu_ptr() : 0;
         bool tf = lmp_tflip, mine = col && lmp_hlay && idx == 1 && (lmp_hview & 1);
         if (mine) { lmp_tflip = true; lmp_tcall_n = 0; }
         orig(c);
         if (mine) { lmp_text_apply(); lmp_tflip = tf; }
+        if (mir && lo && lmp_gu_ptr() != lo) {
+            psp_ge_hud_node((int)(psp_l32(0x08AF3214u) & 1), lo, lmp_gu_ptr(), 7);
+            psp_ge_icon_range(lo, lmp_gu_ptr(), own);
+            static int logs = 0;
+            if (logs < 6) { logs++; printf("local: aviso de botones del jugador %d en vista compartida, lado derecho\n", own + 1); }
+        }
         if (col && lo) psp_ge_hud_node((int)(psp_l32(0x08AF3214u) & 1), lo, lmp_gu_ptr(), (lmp_hview + 1) | (ring ? 8 : 0) | (lmp_hlay && !ring && idx >= 0 && idx != 6 ? 16 : 0) | (idx == 1 && (lmp_hview & 1) ? 32 : 0) | (idx == 2 || idx == 3 ? 64 : 0) | (idx == 4 ? 128 : 0));
         if (!show) psp_s32(node + 0x34, m);
         lmp_hk = pk; lmp_hr = pr; lmp_local = pl;
@@ -740,15 +751,25 @@ static void lmp_draw(Ctx& c, void (*orig)(Ctx&)) {
 // beam clash: the game shows the button to press only for the local player, on his side; a human of the other
 // team gets the same button drawn again on the mirrored side, with his own device's icons
 void psp_ge_icon_range(uint32_t lo, uint32_t hi, int k);
+static void lmp_clash_copy(Ctx& c, uint32_t h, int k) {
+    uint32_t in = h ? psp_l32(h) : 0, sl = h ? psp_l32(h + 8) : 0;
+    if (!in || !sl || !psp_l8(h + 0x15)) return;
+    int x = (int)psp_l32(sl + 0xE4), w = (int)psp_l32(sl + 0xEC);
+    uint32_t o8 = psp_l32(in + 8), lo = lmp_gu_ptr();
+    psp_s32(in + 8, o8 + (uint32_t)(480 - 2 * x - w));
+    cl_call(c, 0x089D1B94u, in, 0, 0, 0, 0, 0);
+    psp_s32(in + 8, o8);
+    psp_ge_icon_range(lo, lmp_gu_ptr(), k);
+}
 static void lmp_clash_draw(Ctx& c, void (*orig)(Ctx&)) {
     uint32_t pg = c.r[4];
     orig(c);
     int n = lmp_n();
     if (n < 2) return;
-    uint32_t h = psp_l32(pg + 0x9C), in = h ? psp_l32(h) : 0, sl = h ? psp_l32(h + 8) : 0;
     uint32_t t = psp_l32(0x08A7DBC8u), base = t ? psp_l32(t + 4) : 0;
     int nf = t ? (int)psp_l32(t) : 0;
-    if (!in || !sl || !psp_l8(h + 0x15) || !base) return;
+    if (!base) return;
+    uint32_t h = psp_l32(pg + 0x9C);
     for (int e = 0; e < 2; e++) {
         uint32_t en = psp_l32(pg + 0xC8 + 4 * e);
         int fi = en ? (int)psp_l32(en + 0x34) : -1;
@@ -756,13 +777,7 @@ static void lmp_clash_draw(Ctx& c, void (*orig)(Ctx&)) {
         uint32_t f = base + 0x1A90u * fi;
         int k = lmp_player(psp_l32(f + 4), psp_l32(f + 8));
         if (k < 1 || k >= n || psp_l32(f + 4) == 0) continue;
-        int x = (int)psp_l32(sl + 0xE4), w = (int)psp_l32(sl + 0xEC);
-        uint32_t o8 = psp_l32(in + 8), lo = lmp_gu_ptr();
-        psp_s32(in + 8, o8 + (uint32_t)(480 - 2 * x - w));
-        cl_call(c, 0x089D1B94u, in, 0, 0, 0, 0, 0);
-        psp_s32(in + 8, o8);
-        psp_ge_icon_range(lo, lmp_gu_ptr(), k);
-        static int logs = 0;
+        lmp_clash_copy(c, h, k);
     }
 }
 

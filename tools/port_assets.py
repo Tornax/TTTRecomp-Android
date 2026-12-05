@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-# Builds assets/ from game/game.iso in one go: extraction, paks, texts, asset patches, textures, audio and shared copies.
+# Builds assets/ from the ISO (--iso, default game/game.iso) in one go: extraction, paks, texts, asset patches, textures, audio and shared copies.
 import argparse, os, subprocess, sys
 
 BASE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
 TOOLS = os.path.join(BASE, 'tools')
 STEPS = [
-    ('extraction', ['extract_assets.py']),
+    ('extraction', ['extract_assets.py', '--iso', None]),
     ('paks and texts', ['open_paks.py', '--abrir']),
     ('move lists', ['move_lists.py', '--apply']),
-    ('asset patches', ['asset_patches.py', '--apply']),
+    ('asset patches', ['asset_patches.py', '--apply', '--iso', None]),
     ('textures', ['open_paks.py', '--abrir-tex']),
     ('audio', ['expose_at3.py']),
     ('French out', ['drop_french.py', '--apply']),
@@ -33,16 +33,17 @@ def ask_colors(assets, choice):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--colors', choices=['all', 'original'])
+    ap.add_argument('--iso', default=os.path.join(BASE, 'game', 'game.iso'))
     a = ap.parse_args()
     assets = os.path.join(BASE, 'assets')
-    if not os.path.isfile(os.path.join(BASE, 'game', 'game.iso')):
-        raise SystemExit('missing game/game.iso')
+    if not os.path.isfile(a.iso):
+        raise SystemExit('missing ISO: ' + a.iso)
     if os.path.isdir(os.path.join(assets, 'Packfile')):
         raise SystemExit('assets/Packfile already exists; move or delete assets/ first')
     ok_mark = os.path.join(assets, '.port_assets_ok')
     for k, (name, cmd) in enumerate(STEPS, 1):
         print('== %d/%d %s' % (k, len(STEPS), name), flush=True)
-        if subprocess.call([sys.executable, os.path.join(TOOLS, cmd[0])] + cmd[1:], cwd=BASE):
+        if subprocess.call([sys.executable, os.path.join(TOOLS, cmd[0])] + [a.iso if x is None else x for x in cmd[1:]], cwd=BASE):
             raise SystemExit('step "%s" failed; fix it and run the remaining steps by hand' % name)
         if k == 1:
             ask_colors(assets, a.colors)

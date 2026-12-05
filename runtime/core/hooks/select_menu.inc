@@ -188,6 +188,11 @@ static int mz_near(int d) { int n = (int)mz.cells.size(); if (n < 2) return -1; 
 static int sc_shown();
 static void mz_open(Ctx& c);
 static const std::vector<std::array<std::string, 2>>& sm_songs();
+int psp_songs_n();
+std::string psp_song_name(int i, int l);
+int psp_song_entry(int i);
+int psp_song_code(int i);
+int psp_song_index(uint32_t v);
 static void mz_input(Ctx& c);
 static uint32_t sm_rng = 0x9E3779B9u;
 static int sm_rand(int n) { sm_rng ^= sm_rng << 13; sm_rng ^= sm_rng >> 17; sm_rng ^= sm_rng << 5; return n > 0 ? (int)(sm_rng % (uint32_t)n) : 0; }
@@ -605,7 +610,7 @@ static void mp_cpu_scan() {
         uint32_t row = sm_row(sm.w, r);
         if (!psp_l32(row + 0x44) || !psp_l32(row + 0x4C)) continue;
         int v = (int)psp_l32(row + 0x50);
-        mp.crow[mp.ncpu] = r; mp.cside[mp.ncpu] = k; mp.lv[mp.ncpu] = v < mp_lvmin() ? mp_lvmin() : v > 4 ? 4 : v;
+        mp.crow[mp.ncpu] = r; mp.cside[mp.ncpu] = k; mp.lv[mp.ncpu] = v < mp_lvmin() ? mp_lvmin() : v > 5 ? 5 : v;
         mp.ncpu++;
     }
 }
@@ -626,7 +631,7 @@ static void mp_bg_set() { int m = mp_id(mp.row, mp.col); if (m >= 0 && m != mp.b
 static void mp_song(Ctx& c, int s) {   // preview as the music row of the game (0x0883A430, id 0x112E + song)
     mp.song = s;
     if (!sn.on) { psp_s32(mp_blk() + 4, (uint32_t)s); psp_s32(mp.cur + 0x8C + 4 * 9, (uint32_t)s); }   // net: only the map command writes the block
-    Ctx c2 = c; c2.r[4] = psp_l32(0x08A78EE8u); c2.r[5] = 0; c2.r[6] = 0; c2.r[7] = (uint32_t)(0x112E + s); c2.r[8] = 0; c2.r[9] = 0; c2.f[12].f = 0.0f; c2.r[31] = 0;
+    Ctx c2 = c; c2.r[4] = psp_l32(0x08A78EE8u); c2.r[5] = 0; c2.r[6] = 0; c2.r[7] = (uint32_t)psp_song_entry(s); c2.r[8] = 0; c2.r[9] = 0; c2.f[12].f = 0.0f; c2.r[31] = 0;
     psp_call(c2, 0x0883A430u);
 }
 static void mp_help(bool on);
@@ -643,7 +648,7 @@ static void mp_open(const Ctx& c, uint32_t o) {
     for (size_t k = 0; k < mp.ids.size(); k++) if (mp.ids[k] == st) at = (int)k;
     mp.row = at / MP_COLS; mp.col = at % MP_COLS;
     auto cl = [](uint32_t v, int hi) { int x = (int)v; return x < 0 ? 0 : x > hi ? hi : x; };
-    mp.song = mp.song0 = cl(psp_l32(b + 4), 8); mp.tsel = cl(psp_l32(b + 8), 4); mp.sz[0] = cl(psp_l32(b + 0xC), 4); mp.sz[1] = cl(psp_l32(b + 0x10), 4);
+    mp.song = mp.song0 = psp_song_index(psp_l32(b + 4)); mp.tsel = cl(psp_l32(b + 8), 4); mp.sz[0] = cl(psp_l32(b + 0xC), 4); mp.sz[1] = cl(psp_l32(b + 0x10), 4);
     mp.bg = mp.ids[at]; mp.an.on = sm_now;
     mp.t0 = sm_now; mp.vis = true; mp.d3 = sm_d3; mp_seen = psp_l32(0x08A78E14u); mp.train = psp_l32(sm.w + 0x40) == 0x08A905F8u;   // 48_30 = training: time and senzu are not offered (the game fixes them)
     mp_cpu_scan();
@@ -684,7 +689,7 @@ static void mp_go(Ctx& c, int m) {   // the game's confirm runs at once: its own
         return;
     }
     uint32_t b = mp_blk(), o = mp.cur;
-    psp_s32(b, (uint32_t)m); psp_s32(b + 4, (uint32_t)mp.song); psp_s32(b + 8, (uint32_t)mp.tsel); psp_s32(b + 0xC, (uint32_t)mp.sz[0]); psp_s32(b + 0x10, (uint32_t)mp.sz[1]);
+    psp_s32(b, (uint32_t)m); psp_s32(b + 4, (uint32_t)psp_song_code(mp.song)); psp_s32(b + 8, (uint32_t)mp.tsel); psp_s32(b + 0xC, (uint32_t)mp.sz[0]); psp_s32(b + 0x10, (uint32_t)mp.sz[1]);
     psp_s32(o + 0x8C + 4 * 7, (uint32_t)m);
     mpm_sfx(c, 1, 6);
     mp.go = m; mp.xk = MP_X_VS; mp.xt = sm_now;
@@ -731,16 +736,16 @@ static void mp_input(Ctx& c) {
         else if (bk && !sn.on) { mpm_sfx(c, 1, 0); mp.xk = MP_X_BACK; mp.xt = sm_now; }
         break;
     case MP_BGM:
-        if (U || D || L || R) { mpm_sfx(c, 1, 3); mp_song(c, (mp.song + (U || L ? 8 : 1)) % 9); }
+        if (U || D || L || R) { mpm_sfx(c, 1, 3); { int ns = psp_songs_n(); mp_song(c, (mp.song + (U || L ? ns - 1 : 1)) % ns); } }
         else if (ok) { mp.foc = MP_GRID; mpm_sfx(c, 1, 6); }
         else if (bk) { mp.foc = MP_GRID; mpm_sfx(c, 1, 0); if (mp.song != mp.song0) mp_song(c, mp.song0); }
         break;
     case MP_PANEL:
         if (U || D) { int n = mp_prows(); mp.prow = (mp.prow + (U ? n - 1 : 1)) % n; mpm_sfx(c, 1, 3); }
-        else if ((L || R) && mp.prow >= mp_pbase()) {   // the game room: left/right wrap inside min..4, sound (1,4)
+        else if ((L || R) && mp.prow >= mp_pbase()) {   // the game room: left/right wrap inside min..5 (5 = Maestro, port), sound (1,4)
             int i = mp.prow - mp_pbase(), lo = mp_lvmin();
             int& v = mp.lv[i];
-            v = L ? (v - 1 < lo ? 4 : v - 1) : (v + 1 > 4 ? lo : v + 1);
+            v = L ? (v - 1 < lo ? 5 : v - 1) : (v + 1 > 5 ? lo : v + 1);
             psp_s32(mp_crow(i) + 0x50, (uint32_t)v);
             mpm_sfx(c, 1, 4);
         } else if (L || R) {
@@ -831,11 +836,11 @@ static void mz_help_sync(const Ctx& c) {   // the entry runs when the page asks:
     mpm_call(c, 0x089FA64Cu, mz_hpg, mz_hbar);
     if (mz_hst != on) { mz_hst = on; if (on) mz_help_set(c, mz_hbar, on); }
 }
-static int mz_count(int t) { return t == 0 ? (int)mz.rules.size() : t == 1 ? (int)mz.cells.size() : 9; }
+static int mz_count(int t) { return t == 0 ? (int)mz.rules.size() : t == 1 ? (int)mz.cells.size() : psp_songs_n(); }
 static bool mz_pick(int t, int k) { return t != 0 || mz.rules[(size_t)k].kind != 2; }   // team headers are not rows to stand on
 static void mz_song(Ctx& c, int s) {   // preview as the game's music row (0x0883A430, id 0x112E + song)
     mz.song = s;
-    Ctx c2 = c; c2.r[4] = psp_l32(0x08A78EE8u); c2.r[5] = 0; c2.r[6] = 0; c2.r[7] = (uint32_t)(0x112E + s); c2.r[8] = 0; c2.r[9] = 0; c2.f[12].f = 0.0f; c2.r[31] = 0;
+    Ctx c2 = c; c2.r[4] = psp_l32(0x08A78EE8u); c2.r[5] = 0; c2.r[6] = 0; c2.r[7] = (uint32_t)psp_song_entry(s); c2.r[8] = 0; c2.r[9] = 0; c2.f[12].f = 0.0f; c2.r[31] = 0;
     psp_call(c2, 0x0883A430u);
 }
 static void mz_open(Ctx& c) {
@@ -856,7 +861,7 @@ static void mz_open(Ctx& c) {
     mz.cur[1] = 0;
     for (size_t k = 0; k < mz.vars.size(); k++) for (size_t j = 0; j < mz.vars[k].size(); j++) if (mz.vars[k][j] == st0) { mz.cur[1] = (int)k; mz.vsel[k] = (int)j; }
     auto cl = [](uint32_t v, int hi) { int x = (int)v; return x < 0 ? 0 : x > hi ? hi : x; };
-    mz.song = cl(psp_l32(b + 4), 8); mz.tsel = cl(psp_l32(b + 8), 4); mz.sz[0] = cl(psp_l32(b + 0xC), 4); mz.sz[1] = cl(psp_l32(b + 0x10), 4);
+    mz.song = psp_song_index(psp_l32(b + 4)); mz.tsel = cl(psp_l32(b + 8), 4); mz.sz[0] = cl(psp_l32(b + 0xC), 4); mz.sz[1] = cl(psp_l32(b + 0x10), 4);
     mz.train = psp_l32(sm.w + 0x40) == 0x08A905F8u;
     mz.ncpu = 0;
     for (int r = 0; r < 4; r++) for (int k = 0; k < sm.n && mz.ncpu < 4; k++) {   // row order: team A (rows 0, 1) then team B (2, 3)
@@ -864,7 +869,7 @@ static void mz_open(Ctx& c) {
         uint32_t row = sm_row(sm.w, r);
         if (!psp_l32(row + 0x44) || !psp_l32(row + 0x4C)) continue;
         int v = (int)psp_l32(row + 0x50), lo = mz.train ? -1 : 0;
-        mz.crow[mz.ncpu] = r; mz.cteam[mz.ncpu] = sm.s[k].team; mz.lv[mz.ncpu] = v < lo ? lo : v > 4 ? 4 : v; mz.ncpu++;
+        mz.crow[mz.ncpu] = r; mz.cteam[mz.ncpu] = sm.s[k].team; mz.lv[mz.ncpu] = v < lo ? lo : v > 5 ? 5 : v; mz.ncpu++;
     }
     mz.rules.clear();
     if (!mz.train) mz.rules.push_back({0, 0});
@@ -913,7 +918,7 @@ static void mz_input(Ctx& c) {
         const MzRow& q = mz.rules[(size_t)k];
         if (q.kind == 0) mz.tsel = (mz.tsel + (L ? 4 : 1)) % 5;
         else if (q.kind == 1) mz.sz[q.idx] = (mz.sz[q.idx] + (L ? 4 : 1)) % 5;
-        else if (q.kind == 3) { int lo = mz.train ? -1 : 0, &v = mz.lv[q.idx]; v = L ? (v - 1 < lo ? 4 : v - 1) : (v + 1 > 4 ? lo : v + 1); }
+        else if (q.kind == 3) { int lo = mz.train ? -1 : 0, &v = mz.lv[q.idx]; v = L ? (v - 1 < lo ? 5 : v - 1) : (v + 1 > 5 ? lo : v + 1); }
         mz.adir = L ? -1 : 1; mz.at = sm_now;
         mpm_sfx(c, 1, q.kind == 3 ? 4 : 3);
     } else if (ok && t == 1) {   // only a map moves on, from the stage tab
@@ -1073,7 +1078,8 @@ static void sn_begin(Ctx& c, uint32_t w, uint32_t drv) {
 }
 static void sn_map_send(int m, int song, int tsel, int sz0, int sz1) {   // host: map, song, time, senzu (command 4), once
     if (sn.msent) return;
-    uint8_t d[7] = {(uint8_t)(m >> 8 & 15), (uint8_t)(m >> 4 & 15), (uint8_t)(m & 15), (uint8_t)(song & 15), (uint8_t)(tsel & 15), (uint8_t)(sz0 & 15), (uint8_t)(sz1 & 15)};
+    int sc = psp_song_code(song);
+    uint8_t d[8] = {(uint8_t)(m >> 8 & 15), (uint8_t)(m >> 4 & 15), (uint8_t)(m & 15), (uint8_t)(sc & 15), (uint8_t)(tsel & 15), (uint8_t)(sz0 & 15), (uint8_t)(sz1 & 15), (uint8_t)(sc >> 4 & 15)};
     nc_send(4, d);
     sn.msent = true;
     printf("sel81: red: mapa enviado en el cuadro %u: mapa %d, cancion %d, tiempo %d, senzu %d %d\n", sn.f, m, song, tsel, sz0, sz1);
@@ -1084,7 +1090,7 @@ static void sn_apply_map(const SnCmd& m) {
     int st = m.d[0] << 8 | m.d[1] << 4 | m.d[2];
     if (st > st_get().n) st = st_get().n;
     uint32_t b = mp_blk();
-    psp_s32(b, (uint32_t)st); psp_s32(b + 4, m.d[3] % 9u); psp_s32(b + 8, m.d[4] % 5u); psp_s32(b + 0xC, m.d[5] % 5u); psp_s32(b + 0x10, m.d[6] % 5u);
+    psp_s32(b, (uint32_t)st); psp_s32(b + 4, (uint32_t)psp_song_code(psp_song_index(m.d[3] | m.d[7] << 4))); psp_s32(b + 8, m.d[4] % 5u); psp_s32(b + 0xC, m.d[5] % 5u); psp_s32(b + 0x10, m.d[6] % 5u);
     sn.map = true; sn.mapv = st;
     printf("sel81: red: mapa aplicado en el cuadro %u: mapa %d%s, cancion %d, tiempo %d, senzu %d %d\n", sn.f, st, st == st_get().n ? " (Random)" : "", m.d[3], m.d[4], m.d[5], m.d[6]);
 }
@@ -1273,8 +1279,12 @@ static bool sn_all_out(uint32_t w) {   // every human row's cursor left for the 
 }
 static void sn_cursor(Ctx& c, void (*orig)(Ctx&)) {
     uint32_t o = c.r[4], w = psp_l32(o + 0x12C);
-    if (sn.on && sn.w == w && !sn.mdone && !sn.gone && o == sm_cu(w, 0) && sn_all_out(w)) {   // the battle starts without a stage confirm: the pages stay hidden as after one
-        sn.mdone = true;
+    static uint32_t ao_f = 0xFFFFFFFFu;   // all rows out for 3 frames (a free battle passes one frame through -1 on its way to the stage page)
+    bool ao = sn.on && sn.w == w && !sn.mdone && !sn.gone && o == sm_cu(w, 0) && sn_all_out(w);
+    if (!ao) { if (o == sm_cu(w, 0)) ao_f = 0xFFFFFFFFu; }
+    else if (ao_f == 0xFFFFFFFFu) ao_f = sn.f;
+    if (ao && (sn.f - ao_f >= 3 || !pl_net())) {   // the battle starts without a stage confirm: the pages stay hidden as after one
+        sn.mdone = true; ao_f = 0xFFFFFFFFu;
         printf("sel81: red: todas las filas salen a la batalla sin escenario en el cuadro %u: paginas ocultas\n", sn.f);
         if (sm.on && sm.w == w && sm_style() == 2) { mc.go = sm_now; mc.gv = psp_l32(0x08A78E14u); mc.d3 = sc_ready(); }
         if (sm.on && sm.w == w) sm.on = false;
@@ -2224,7 +2234,7 @@ static void mp_draw(const Ctx& c) {
     const BhTex* inf = opt("time_inf");
     sm_at(sm_piece("color_box"), PX, MP_PY, 172 * S, (10 + 22 * pr) * S, pa);
     static const char* TV[2][5] = {{"60 s", "120 s", "180 s", "240 s", "No limit"}, {"60 s", "120 s", "180 s", "240 s", "Sin límite"}};
-    static const char* LV[2][6] = {{"Standing", "Very weak", "Weak", "Normal", "Strong", "Very strong"}, {"De pie", "Muy débil", "Débil", "Normal", "Fuerte", "Muy fuerte"}};
+    static const char* LV[2][7] = {{"Standing", "Very weak", "Weak", "Normal", "Strong", "Very strong", "Master"}, {"De pie", "Muy débil", "Débil", "Normal", "Fuerte", "Muy fuerte", "Maestro"}};
     const char* LB[3] = {l ? "Tiempo" : "Time", l ? "Senzu A" : "Senzu A", l ? "Senzu B" : "Senzu B"};
     for (int r = 0; r < pr; r++) {
         float ry = MP_PY + (6 + 22 * r) * S;
@@ -2293,26 +2303,56 @@ static const BhTex* mz_glyph(int which) {   // the port's own button picture (in
     snprintf(k, sizeof k, "zg:%08X:%d", code, fam);
     return sm_get(k, [code, fam](std::vector<uint32_t>& px, int* w, int* h) { *w = 44; *h = 32; return icons_raster(code, fam, 44, 32, px); });
 }
-static const std::vector<std::array<std::string, 2>>& sm_songs() {
-    static auto songs = [] {
-        std::vector<std::array<std::string, 2>> v;
-        if (FILE* f = fopen("../../games/ttt/names/songs.txt", "rb")) {
-            char ln[512];
-            while (fgets(ln, sizeof ln, f)) {
-                std::string x = ln;
-                size_t p = x.find('|'), q = p == std::string::npos ? p : x.find('|', p + 1);
-                if (x.empty() || x[0] == '#' || q == std::string::npos) continue;
-                auto tr = [](std::string t) { while (!t.empty() && (t.back() == '\n' || t.back() == '\r' || t.back() == ' ')) t.pop_back(); while (!t.empty() && t[0] == ' ') t.erase(0, 1); return t; };
-                int r = atoi(x.c_str());
-                if (r < 0 || r > 31) continue;
-                if ((int)v.size() <= r) v.resize(r + 1);
-                v[r] = {tr(x.substr(p + 1, q - p - 1)), tr(x.substr(q + 1))};
-            }
-            fclose(f);
-        }
-        return v;
-    }();
+static const std::vector<std::array<std::string, 2>>& sm_songs() {   // the stage select songs (disc.h: originals renamed by mods, then the new ones)
+    static std::vector<std::array<std::string, 2>> songs;
+    int n = psp_songs_n();
+    if ((int)songs.size() != n) { songs.resize((size_t)n); for (int i = 0; i < n; i++) songs[(size_t)i] = {psp_song_name(i, 0), psp_song_name(i, 1)}; }
     return songs;
+}
+void psp_song_row(int i);
+// original stage select: the music row walks every song (0..8 and the mods' new ones); a new song's name goes on row 9 of the names texture
+static bool ms_song_wrap(Ctx& c, void (*orig)(Ctx&)) {   // 0x08A0777C, music row handler (wraps 0..8 by itself)
+    uint32_t o = c.r[4], d = psp_l32(o + 0x68);
+    int n = psp_songs_n();
+    if (!d || mp.on || mz.on) return false;
+    uint32_t slot = o + 0x8C + 4 * psp_l32(o + 0x78), v = psp_l32(slot);
+    if (n <= 9 && v < 9) return false;
+    int32_t p = (int32_t)psp_l32(o + 0x80);
+    if (p == -1 || (int32_t)psp_l32(o + 0x88) == -1) return false;
+    uint32_t pad = 0x08B4E990u + (uint32_t)p * 0x58u, w0 = psp_l32(pad + 0x30), w1 = psp_l32(pad + 0x34);
+    if (v >= 9 && psp_song_index(v) == 0) { psp_s32(slot, 0); v = 0; }   // a song no longer loaded
+    if ((w0 & psp_l32(0x08A793D4u)) || (w0 & psp_l32(0x08A793D0u)) || (w1 & 8) || !(w1 & 3)) return false;
+    mpm_sfx(c, 1, 3);
+    int i = psp_song_index(v);
+    i = (w1 & 1) ? (i + n - 1) % n : (i + 1) % n;
+    uint32_t nv = (uint32_t)psp_song_code(i), b = d + 0x214;
+    psp_s32(slot, nv);
+    if (psp_l32(b + 4) != nv) {
+        Ctx c2 = c; c2.r[4] = psp_l32(0x08A78EE8u); c2.r[5] = 0; c2.r[6] = 0; c2.r[7] = (uint32_t)psp_song_entry(i); c2.r[8] = 0; c2.r[9] = 0; c2.f[12].f = 0.0f; c2.r[31] = 0;
+        psp_call(c2, 0x0883A430u);
+        psp_s32(b + 4, nv);
+    }
+    return true;
+}
+static void ms_page(Ctx& c, void (*orig)(Ctx&)) {   // 0x089F6688, music bar: the name holder plays AGS animation 7 + song
+    uint32_t pg = c.r[4], o = psp_l32(pg + 0xC), b = 0;
+    if (o) {
+        uint32_t e = psp_l32(o + 0x40) + 0xB0;
+        Ctx c2 = c; c2.r[4] = o + (int32_t)(int16_t)psp_l16(e); c2.r[31] = 0;
+        psp_call(c2, psp_l32(e + 4));
+        b = c2.r[2];
+    }
+    if (!b) { orig(c); return; }
+    uint32_t v = psp_l32(b + 4);
+    int i = psp_song_index(v);
+    uint32_t dv = i < 9 ? (uint32_t)i : 8u;
+    psp_song_row(i < 9 ? 8 : i);
+    if (dv == v) { orig(c); return; }
+    { static int n = 0; if (n < 8) { n++; printf("musica: menu original muestra la cancion %d (codigo 0x%X) en la fila 9\n", i + 1, v); fflush(stdout); } }
+    psp_s32(b + 4, dv);
+    orig(c);
+    psp_s32(b + 4, v);
+    psp_s32(pg + 0x80, v);
 }
 static void mz_txt(const std::string& s, int kind, float x, float y, float w, float h, int al, uint32_t col, int CH = 14, int mg = 2) {   // text drawn smaller than its cell: no clipped glyphs
     float k = h / CH;
@@ -2377,7 +2417,7 @@ static void mz_draw(const Ctx& c) {
     if (tb > 0) { sm_at(mz_piece("arrow_l"), 20 - ab, 5.5f, 4, 6, W); sm_at(mz_glyph(0), 25.5f, 4, 11, 8, W); mz_txt(TAB[l][tb - 1], 3, 38, 4.5f, 62, 7, 0, sm_a(a * 0.75f)); }
     if (tb < 2) { sm_at(mz_piece("arrow_r"), 192 + ab, 5.5f, 4, 6, W); sm_at(mz_glyph(1), 180.5f, 4, 11, 8, W); mz_txt(TAB[l][tb + 1], 3, 116, 4.5f, 62, 7, 2, sm_a(a * 0.75f)); }
     static const char* TV[2][5] = {{"60 s", "120 s", "180 s", "240 s", "No limit"}, {"60 s", "120 s", "180 s", "240 s", "Sin límite"}};
-    static const char* LV[2][6] = {{"Standing", "Very weak", "Weak", "Normal", "Strong", "Very strong"}, {"De pie", "Muy débil", "Débil", "Normal", "Fuerte", "Muy fuerte"}};
+    static const char* LV[2][7] = {{"Standing", "Very weak", "Weak", "Normal", "Strong", "Very strong", "Master"}, {"De pie", "Muy débil", "Débil", "Normal", "Fuerte", "Muy fuerte", "Maestro"}};
     const auto& sg = sm_songs();
     auto song = [&](int i) { return i < (int)sg.size() && !sg[(size_t)i][l].empty() ? sg[(size_t)i][l] : std::to_string(i + 1); };
     int n = mz_count(tb);

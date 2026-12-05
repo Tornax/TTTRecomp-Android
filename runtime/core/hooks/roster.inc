@@ -390,8 +390,9 @@ static const RoSite RO_SITES[] = {
     {0x08926FDCu, RO_LIFE}, {0x08927158u, RO_LIFE}, {0x089278ACu, RO_LIFE}, {0x08927C4Cu, RO_LIFE}, {0x0893C2BCu, RO_LIFE},
 };
 
+static bool cm_after(uint32_t pc, Ctx& c);
 void psp_after(uint32_t pc, Ctx& c) {
-    if (st_after(pc, c) || tf_after(pc, c)) return;
+    if (st_after(pc, c) || tf_after(pc, c) || cm_after(pc, c)) return;
     static std::map<uint32_t, const RoSite*> by_pc;
     if (by_pc.empty()) for (auto& s : RO_SITES) by_pc[s.pc] = &s;
     auto it = by_pc.find(pc);

@@ -13,7 +13,8 @@ static const int OV_BX = OV_PX + OV_PW - 128, OV_BY = OV_PY + OV_PH - 21, OV_BW 
 static const float OV_TS = 0.62f, OV_DS = 0.55f;
 
 static bool ov_open = false, ov_net = false, ov_mouse = true, ov_mods_changed = false, ov_mods_read = false;
-static int ov_tab = 4, ov_sub = 1, ov_row = -5, ov_hover = -2, ov_confirm = 0, ov_yes = 0;
+enum { OV_TAB_MODS = 5 };   // the PC menu's Mods tab (ui/overlay.h): the library page is its second subtab
+static int ov_tab = OV_TAB_MODS, ov_sub = 1, ov_row = -5, ov_hover = -2, ov_confirm = 0, ov_yes = 0;
 static int ov_dev = 2;   // device the library shows prompts for: 0 keyboard and mouse, 1 controller, 2 touch
 static uint32_t ov_kprev = 0;
 static unsigned ov_t0 = 0, ov_note_t = 0;
@@ -114,7 +115,7 @@ static float ov_prompt(uint32_t code, const char* label, float x, float y) {
 static void ol_leave();
 static void ov_close();
 static void ov_restart();
-static void ov_sub_set(int) { ov_open = true; ov_tab = 4; ov_sub = 1; mn_mode = 2; }
+static void ov_sub_set(int) { ov_open = true; ov_tab = OV_TAB_MODS; ov_sub = 1; mn_mode = 2; }
 static bool lib_need_restart() { return ov_mods_changed; }
 
 #include "ui/overlay_lib.h"
@@ -128,7 +129,7 @@ static uint32_t lib_pr = 0;
 static bool lib_click = false, lib_moved = false;
 
 static void lib_open() {
-    ov_open = true; ov_tab = 4; ov_sub = 1; ov_confirm = 0; ov_t0 = GetTickCount();
+    ov_open = true; ov_tab = OV_TAB_MODS; ov_sub = 1; ov_confirm = 0; ov_t0 = GetTickCount();
     mn_mode = 2;
     lib_touch.clear(); lib_pr = 0; lib_click = lib_moved = false; lib_wheel_acc = 0;
     ol_enter();

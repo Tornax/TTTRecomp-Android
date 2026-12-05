@@ -21,7 +21,7 @@ static const wchar_t* lb_tag_name(int i) { return i >= 0 && i < MOD_NTAGS ? MOD_
 
 enum { LA_NONE = 0, LA_SIGNIN, LA_SIGNOUT, LA_TAG, LA_COL, LA_SORT, LA_RANKED, LA_CARD, LA_BACK, LA_SHOT, LA_INSTALL, LA_LIKE, LA_REPORT, LA_WHY,
        LA_CANCEL, LA_COPYOPEN, LA_LINK, LA_AUTHOR, LA_RETRY, LA_HIDE, LA_REMOVE, LA_BAN, LA_MINE_DEL, LA_THUMB,
-       LA_PUBLISH, LA_PICK, LA_PICK_FILE, LA_PUB_GO, LA_MENU, LA_MENU_CLOSE, LA_REPO, LA_SHARE, LA_COVER, LA_COVER_DEL, LA_SHOT_ADD, LA_SHOT_DEL, LA_PTAG, LA_PRANKED, LA_EDIT };
+       LA_PUBLISH, LA_PICK, LA_PICK_FILE, LA_PUB_GO, LA_MENU, LA_MENU_CLOSE, LA_REPO, LA_SHARE, LA_COVER, LA_COVER_DEL, LA_SHOT_ADD, LA_SHOT_DEL, LA_PTAG, LA_PRANKED, LA_EDIT, LA_NEWVER, LA_PMODE };
 
 // ---- JSON
 struct LbJ {
@@ -232,7 +232,7 @@ static void lb_run(std::function<void()> f) { std::thread(std::move(f)).detach()
 
 // ---- state
 struct LbMod {
-    std::string id, name, ver, cover, author, author_name, author_av, descr, link, url, sha;
+    std::string id, name, ver, cover, author, author_name, author_av, descr, link, url, sha, notes;
     std::vector<int> tags;
     std::vector<std::string> shots, reports_list;
     long long size = 0, updated = 0, created = 0;
@@ -262,17 +262,20 @@ static void lb_load(bool more);
 static std::string mw_install(const std::string& fpath);
 struct LbPub {
     int mode = 0, ranked = -1, st = 0;
-    std::string mod, src, lib, cover, old_ver, login, txt;
-    std::vector<std::string> shots;
+    std::string mod, src, lib, cover, old_ver, login, txt, upd_id, upd_name, upd_cover;
+    std::vector<std::string> shots, upd_shots;
     std::vector<int> tags;
     size_t files = 0;
     uint64_t bytes = 0;
     std::wstring step;
-    bool blocked = false, checking = false;
+    bool blocked = false, checking = false, can_upd = false;
 };
 static LbPub lb_pub;
+static std::string lb_pub_force;   // "New version" of a library mod: the form opens as its update
+static std::map<std::string, std::string> lb_upd;   // library id -> version in the library (installed list badges)
 static std::atomic<uint64_t> lb_up_done(0), lb_up_total(0);
 static std::string lb_pending;
+static int lb_login_back = 0;   // picker (3) or form (4) shown again after the sign in, with what was typed
 static bool lb_me_checking = false;
 static bool mw_pack(const std::string& dir, const std::string& dest, size_t* nfiles, uint64_t* nbytes, std::string* err);
 static bool mw_repack(const std::string& src, const std::string& dest, const std::string& modtxt, std::string* err);
@@ -281,6 +284,8 @@ static void lb_pub_open_file(const std::string& path);
 static std::string lb_slug(const std::string& s);
 static void lb_pub_open(const std::string& folder);
 static void lb_edit_open();
+static void lb_pub_mode(int m);
+static void lb_gh_verify();
 static void lb_pub_go();
 static std::string lb_pick_image();
 static bool lb_has_tag(int t);
@@ -353,9 +358,23 @@ static std::wstring lb_size(long long b) {
 }
 
 // installed state from mods/*/mod.txt (keys written when installing from the library)
+// library id of an installed mod; a copied folder (mod.txt id of another folder) is not linked
+static std::string lb_link(const ModInfo& m) {
+    std::string l = mw_field(m, "biblioteca"), i = mw_field(m, "id");
+    return !l.empty() && (i.empty() || mod_clean_id(i) == m.id) ? l : "";
+}
+static std::string lb_local_of(const std::string& lid) {
+    for (auto& x : mw_mods) if (lb_link(x) == lid) return x.id;
+    return "";
+}
 static int lb_installed(const LbMod& m) {
-    for (auto& x : mw_mods) if (mw_field(x, "biblioteca") == m.id) return mw_field(x, "biblioteca_version") == m.ver ? 2 : 1;
+    for (auto& x : mw_mods) if (lb_link(x) == m.id) return mw_field(x, "biblioteca_version") == m.ver ? 2 : 1;
     return 0;
+}
+static std::string lb_upd_ver(const ModInfo& m) {
+    std::string l = lb_link(m);
+    auto it = l.empty() ? lb_upd.end() : lb_upd.find(l);
+    return it == lb_upd.end() || it->second == mw_field(m, "biblioteca_version") ? "" : it->second;
 }
 
 static LbMod lb_mod_of(const LbJ& j) {
@@ -367,7 +386,7 @@ static LbMod lb_mod_of(const LbJ& j) {
     for (auto& t : j["tags"].a) for (int i = 0; i < LB_NTAGS; i++) if (t.s == LB_TAG_KEY[i]) m.tags.push_back(i);
     if (j["descr"].t || j["url"].t) {
         m.full = true;
-        m.descr = j["descr"].str(); m.link = j["link"].str(); m.url = j["url"].str(); m.sha = j["sha"].str(); m.created = j["created"].num();
+        m.descr = j["descr"].str(); m.link = j["link"].str(); m.url = j["url"].str(); m.sha = j["sha"].str(); m.created = j["created"].num(); m.notes = j["notes"].str();
         for (auto& s : j["shots"].a) if (s.t == 3) m.shots.push_back(s.s);
         for (auto& r : j["report_list"].a) m.reports_list.push_back(r["why"].str() + " (" + r["login"].str() + ")");
     }
@@ -479,6 +498,7 @@ static void lb_me_check(int tries = 2) {
 
 // GitHub device flow: code -> user confirms in the browser -> token -> library session in the service
 static void lb_login_start() {
+    if (lb_overlay == 3 || lb_overlay == 4) lb_login_back = lb_overlay;
     lb_overlay = 1; lb_login_st = 1; lb_code.clear(); lb_login_err.clear();
     lb_login_cancel = false;
     int gen = ++lb_lgen;
@@ -520,7 +540,7 @@ static void lb_login_start() {
             lb_cred_set(LB_CRED_LIB, id + ":" + key);
             lb_me_set(sj, id, key);
             printf("biblioteca: sesion iniciada como %s%s\n", lb_me.login.c_str(), lb_me.admin ? " (admin)" : "");
-            lb_login_st = 0; lb_overlay = 0;
+            lb_login_st = 0; lb_overlay = lb_login_back; lb_login_back = 0;
             lb_notice(L"Signed in as " + mw_w(lb_me.login) + L".");
             if (lb_view == 1) lb_open_detail(lb_cur);
             if (!lb_pending.empty()) { std::string f = lb_pending; lb_pending.clear(); lb_pub_open(f); }
@@ -537,6 +557,23 @@ static void lb_signout() {
     if (lb_col) lb_col = 0;
     if (lb_view == 1) lb_cur.liked = 0, lb_cur.mine = 0;
     lb_load(false);
+}
+
+// the GitHub token is checked when the publish or edit form opens, not when publishing: a closed session never wipes what was typed
+static void lb_gh_verify() {
+    static int gen = 0;
+    std::string token;
+    if (!lb_cred_get(LB_CRED_GH, token)) { printf("biblioteca: sin sesion de GitHub al abrir publicar\n"); lb_notice(L"Your GitHub session was closed. Sign in again to publish."); lb_login_start(); return; }
+    int g = ++gen;
+    lb_run([=]() {
+        LbResp r = lb_http("GET", "https://api.github.com/user", "Authorization: Bearer " + token + "\r\nAccept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n", "");
+        lb_post([=]() {
+            if (g != gen || r.st != 401) return;
+            printf("biblioteca: la sesion de GitHub ya no es valida (401) al abrir publicar\n");
+            lb_cred_del(LB_CRED_GH);
+            if (lb_overlay == 3 || lb_overlay == 4) { lb_notice(L"Your GitHub session was closed. Sign in again to publish."); lb_login_start(); }
+        });
+    });
 }
 
 // POST to the service and refresh the detail and the list on success
@@ -570,7 +607,7 @@ static void lb_like() {
     });
 }
 
-static void lb_finish_install(const std::string& tmp, const std::string& libid, const std::string& ver, const std::string& name) {
+static void lb_finish_install(const std::string& tmp, const std::string& libid, const std::string& ver, const std::string& name, const std::string& old) {
     std::string id = mw_install(tmp);
     std::error_code ec;
     std::filesystem::remove(std::filesystem::u8path(tmp), ec);
@@ -585,15 +622,29 @@ static void lb_finish_install(const std::string& tmp, const std::string& libid, 
         if (!keep.empty() && keep.back() != '\n') keep += "\n";
         keep += "biblioteca=" + libid + "\nbiblioteca_version=" + ver + "\n";
         if (FILE* w = mods_fopen(f, "wb")) { fwrite(keep.data(), 1, keep.size(), w); fclose(w); }
+        if (!old.empty() && old != id) {   // an update with another folder takes the place and state of the old one
+            std::vector<ModInfo> l = mods_list(mw_root);
+            int io = -1, in = -1;
+            for (int k = 0; k < (int)l.size(); k++) { if (l[k].id == old) io = k; if (l[k].id == id) in = k; }
+            if (io >= 0 && in >= 0) {
+                ModInfo nm = l[in];
+                nm.enabled = l[io].enabled;
+                l[io] = nm;
+                l.erase(l.begin() + in);
+                std::filesystem::remove_all(std::filesystem::u8path(mw_root + "/" + old), ec);
+                mods_save(mw_root, l);
+                printf("biblioteca: %s reemplaza a %s\n", id.c_str(), old.c_str());
+            }
+        }
         mw_mods = mods_list(mw_root);
         lb_notice(L"Installed \"" + mw_w(name) + L"\". Changes apply after restarting the game.");
         if (lb_done_fn) lb_done_fn(id);
     }
 }
 
-static void lb_install() {
+static void lb_get(const std::string& lid, const std::string& lname, const std::string& lver, const std::string& old) {
     if (lb_dl.st) return;
-    LbMod m = lb_cur;
+    struct { std::string id, name, ver; } m = {lid, lname, lver};
     lb_dl.st = 1; lb_dl.id = m.id; lb_dl.name = m.name;
     lb_dl_done = 0; lb_dl_total = 0; lb_dl_cancel = false;
     std::string base = lb_base(), auth = lb_auth(), dir = lb_cache_dir();
@@ -623,7 +674,27 @@ static void lb_install() {
         if (got != sha) { drop(); printf("biblioteca: %s hash %s, esperado %s\n", m.id.c_str(), got.c_str(), sha.c_str()); fail(L"The downloaded file is not the one that was published. Install cancelled."); return; }
         printf("biblioteca: %s descargado (%llu bytes)\n", m.id.c_str(), (unsigned long long)lb_dl_done.load());
         lb_post([=]() { lb_dl.st = 2; });
-        lb_post([=]() { lb_finish_install(tmp, m.id, ver.empty() ? m.ver : ver, m.name); });
+        lb_post([=]() { lb_finish_install(tmp, m.id, ver.empty() ? m.ver : ver, m.name, old); });
+    });
+}
+static void lb_install() { lb_get(lb_cur.id, lb_cur.name, lb_cur.ver, lb_local_of(lb_cur.id)); }
+
+// installed mods linked to the library: one request on a thread, at most every 10 min for the same list
+static void lb_vers_check(const std::vector<ModInfo>& mods) {
+    static std::string last;
+    static uint64_t t = 0;
+    std::string key, ids;
+    for (auto& m : mods) { std::string l = lb_link(m); if (!l.empty()) { key += l + ","; ids += (ids.empty() ? "" : ",") + lbj_esc(l); } }
+    if (key.empty() || (key == last && GetTickCount64() - t < 600000)) return;
+    last = key; t = GetTickCount64();
+    std::string url = lb_base() + "/lib/vers";
+    lb_run([=]() {
+        LbResp r = lb_http("POST", url, "Content-Type: application/json\r\n", "{\"ids\":[" + ids + "]}");
+        if (r.st != 200) { printf("biblioteca: revision de versiones fallo (codigo %d)\n", r.st); lb_post([]() { t = 0; }); return; }
+        LbJ v = lbj_parse(r.body)["vers"];
+        std::map<std::string, std::string> m;
+        for (auto& p : v.o) m[p.first] = p.second.str();
+        lb_post([m]() { lb_upd = m; });
     });
 }
 
@@ -667,8 +738,13 @@ static void lb_act(int act, int arg) {
         case LA_LIKE: lb_like(); break;
         case LA_REPORT: if (!lb_me.in) lb_login_start(); else lb_overlay = 2; break;
         case LA_WHY: lb_report(arg); break;
-        case LA_CANCEL: if (lb_pub.st) break; lb_overlay = 0; lb_login_st = 0; lb_login_cancel = true; lb_lgen++; lb_pending.clear(); break;
-        case LA_PUBLISH: if (!lb_me.in) lb_login_start(); else { mw_mods = mods_list(mw_root); lb_overlay = 3; } break;
+        case LA_CANCEL:
+            if (lb_pub.st) break;
+            if (lb_overlay == 1 && lb_login_back) { lb_overlay = lb_login_back; lb_login_back = 0; lb_login_st = 0; lb_login_cancel = true; lb_lgen++; break; }
+            lb_overlay = 0; lb_login_st = 0; lb_login_cancel = true; lb_lgen++; lb_pending.clear(); lb_pub_force.clear(); break;
+        case LA_PUBLISH: lb_pub_force.clear(); if (!lb_me.in) lb_login_start(); else { mw_mods = mods_list(mw_root); lb_overlay = 3; lb_gh_verify(); } break;
+        case LA_NEWVER: if (!lb_me.in) lb_login_start(); else { lb_pub_force = lb_cur.id; mw_mods = mods_list(mw_root); lb_overlay = 3; lb_gh_verify(); } break;
+        case LA_PMODE: lb_pub_mode(arg); break;
         case LA_PICK: if (arg >= 0 && arg < (int)mw_mods.size()) lb_pub_open(mw_mods[arg].id); break;
         case LA_PUB_GO: lb_pub_go(); break;
 #ifdef _WIN32
@@ -697,7 +773,7 @@ static void lb_act(int act, int arg) {
         case LA_SHOT_DEL: if (arg >= 0 && arg < (int)lb_pub.shots.size()) lb_pub.shots.erase(lb_pub.shots.begin() + arg); break;
         case LA_PTAG: if (lb_has_tag(arg)) lb_pub.tags.erase(std::find(lb_pub.tags.begin(), lb_pub.tags.end(), arg)); else lb_pub.tags.push_back(arg); std::sort(lb_pub.tags.begin(), lb_pub.tags.end()); break;
         case LA_PRANKED: lb_pub.ranked = lb_pub.ranked ? 0 : 1; break;
-        case LA_EDIT: lb_edit_open(); break;
+        case LA_EDIT: lb_edit_open(); lb_gh_verify(); break;
 #ifdef _WIN32
         case LA_COPYOPEN:
             if (!lb_code.empty() && OpenClipboard(ventana)) {
@@ -723,8 +799,8 @@ static void lb_act(int act, int arg) {
 
 static bool lb_has_tag(int t) { return std::find(lb_pub.tags.begin(), lb_pub.tags.end(), t) != lb_pub.tags.end(); }
 
-// form fields: name, version, link, description
-static std::string lb_ftxt[4];
+// form fields: name, version, link, description, version notes
+static std::string lb_ftxt[5];
 static void lb_fset(int i, const std::string& v) { lb_ftxt[i] = v; }
 static std::string lb_fget(int i) {
     std::string o;
@@ -736,6 +812,7 @@ static std::string lb_fget(int i) {
 // same rule as the ranked signature in net.h: maps, or non-texture files of character colours (damaged textures count)
 static bool lb_rank_blocks(std::string k) {
     for (auto& c : k) c = (char)tolower((unsigned char)c);
+    if (!k.compare(0, 6, "music/") && k != "music/songs.txt") return true;   // new songs
     if (!k.compare(0, 9, "packfile/")) k = k.substr(9);
     bool map = !k.compare(0, 5, "maps/");
     if (!map && (k.compare(0, 11, "characters/") || k.find("/color_") == std::string::npos)) return false;
@@ -864,6 +941,7 @@ static void lb_pub_fill(const std::map<std::string, std::string>& d, const std::
     size_t sp = link.find(' ');
     lb_fset(2, sp == std::string::npos ? link : link.substr(0, sp));
     lb_fset(3, f("descripcion"));
+    lb_fset(4, "");
     std::wstring tags = mw_w(mod_tags_en(f("etiquetas"))) + L",";
     for (size_t a = 0, b; (b = tags.find(L',', a)) != std::wstring::npos; a = b + 1) {
         std::wstring t = tags.substr(a, b - a);
@@ -884,6 +962,8 @@ static void lb_pub_open(const std::string& folder) {
     lb_pub.mod = folder; lb_pub.login = lb_me.login;
     std::string dir = mw_root + "/" + folder;
     lb_pub_fill(m->data_, mw_name(*m));
+    if (lb_link(*m).empty()) lb_pub.lib.clear();
+    if (!lb_pub_force.empty()) lb_pub.lib = lb_pub_force;
     std::error_code ec;
     if (std::filesystem::exists(std::filesystem::u8path(dir + "/imagen.png"), ec)) lb_pub.cover = "file:" + dir + "/imagen.png";
     lb_overlay = 4;
@@ -900,7 +980,7 @@ static void lb_pub_open_file(const std::string& path) {
     if (!lb_me.in) { lb_login_start(); return; }
     lb_pub = LbPub();
     lb_pub.src = path; lb_pub.login = lb_me.login; lb_pub.checking = true;
-    for (int i = 0; i < 4; i++) lb_fset(i, "");
+    for (int i = 0; i < 5; i++) lb_fset(i, "");
     lb_overlay = 4;
     std::string cache = lb_cache_dir() + "/publish";
     lb_run([path, cache]() {
@@ -921,6 +1001,7 @@ static void lb_pub_open_file(const std::string& path) {
             lb_pub.txt = r.txt; lb_pub.mod = r.id; lb_pub.ranked = r.ranked; lb_pub.files = r.files; lb_pub.bytes = r.bytes;
             lb_pub.checking = false;
             lb_pub_fill(lb_txt_map(r.txt), r.id);
+            if (!lb_pub_force.empty()) lb_pub.lib = lb_pub_force;
             if (!cover.empty()) lb_pub.cover = "file:" + cover;
             lb_pub_check_lib(path);
            
@@ -929,36 +1010,45 @@ static void lb_pub_open_file(const std::string& path) {
    
 }
 
+// only the owner of the linked library mod may publish an update of it; for anyone else it is a new mod
+static void lb_pub_mode(int m) {
+    if (m == 1 && !lb_pub.can_upd) return;
+    lb_pub.mode = m;
+    if (m == 1 && lb_pub.cover.empty()) lb_pub.cover = lb_pub.upd_cover;
+    if (m == 1 && lb_pub.shots.empty()) lb_pub.shots = lb_pub.upd_shots;
+}
 static void lb_pub_check_lib(const std::string& key) {
-    if (!lb_pub.lib.empty()) {
-        std::string folder = key;
-        lb_pub.checking = true;
-        std::string lib = lb_pub.lib, url = lb_base() + "/lib/mod/" + lib, auth = lb_auth();
-        lb_run([=]() {
-            LbResp r = lb_http("GET", url, auth, "");
-            lb_post([=]() {
-                if ((lb_pub.src.empty() ? lb_pub.mod : lb_pub.src) != folder || lb_pub.lib != lib) return;
-                lb_pub.checking = false;
-                LbJ j = lbj_parse(r.body);
-                if (r.st == 200 && j["mine"].num()) { lb_pub.mode = 1; lb_pub.old_ver = j["ver"].str(); }
-                else if (r.st == 200) { lb_pub.blocked = true; lb_notice(L"This mod was installed from the library and belongs to " + mw_w(j["author"].str()) + L"."); }
-                else if (r.st == 404) lb_pub.lib.clear();
-                else { lb_pub.checking = true; lb_notice(L"Can't reach the mod library. Close this form and try again."); }
-            });
+    if (lb_pub.lib.empty()) return;
+    lb_pub.checking = true;
+    std::string lib = lb_pub.lib, url = lb_base() + "/lib/mod/" + lib, auth = lb_auth();
+    bool forced = lib == lb_pub_force;
+    lb_run([=]() {
+        LbResp r = lb_http("GET", url, auth, "");
+        lb_post([=]() {
+            if ((lb_pub.src.empty() ? lb_pub.mod : lb_pub.src) != key || lb_pub.lib != lib) return;
+            lb_pub.checking = false;
+            LbJ j = lbj_parse(r.body);
+            if (r.st == 200 && j["mine"].num()) {
+                lb_pub.can_upd = true; lb_pub.upd_id = lib; lb_pub.upd_name = j["name"].str(); lb_pub.old_ver = j["ver"].str(); lb_pub.upd_cover = j["cover"].str();
+                for (auto& x : j["shots"].a) if (x.t == 3) lb_pub.upd_shots.push_back(x.s);
+                if (forced) lb_pub_mode(1);
+            } else if (r.st == 200 || r.st == 404) lb_pub.lib.clear();
+            else { lb_pub.checking = true; lb_notice(L"Can't reach the mod library. Close this form and try again."); }
         });
-    }
+    });
 }
 
 static void lb_edit_open() {
+    if (!lb_cur.full) return;
     lb_pub = LbPub();
-    lb_pub.mode = 2; lb_pub.lib = lb_cur.id; lb_pub.cover = lb_cur.cover; lb_pub.shots = lb_cur.shots; lb_pub.tags = lb_cur.tags; lb_pub.ranked = lb_cur.ranked;
-    lb_fset(0, lb_cur.name);
-    lb_fset(3, lb_cur.descr);
+    lb_pub.mode = 2; lb_pub.lib = lb_cur.id; lb_pub.cover = lb_cur.cover; lb_pub.shots = lb_cur.shots; lb_pub.tags = lb_cur.tags; lb_pub.ranked = lb_cur.ranked; lb_pub.old_ver = lb_cur.ver;
+    lb_fset(0, lb_cur.name); lb_fset(1, ""); lb_fset(2, lb_cur.link); lb_fset(3, lb_cur.descr); lb_fset(4, lb_cur.notes);
     lb_overlay = 4;
 }
 
 static void lb_publish_from(const std::string& folder) {
-    if (lb_me.in) { lb_pub_open(folder); return; }
+    lb_pub_force.clear();
+    if (lb_me.in) { lb_pub_open(folder); lb_gh_verify(); return; }
     lb_pending = folder;
     if (!lb_me_checking) { lb_notice(L"Sign in with GitHub to publish."); lb_login_start(); }
 }
@@ -1035,27 +1125,132 @@ static std::string lb_tags_json(const std::vector<int>& t) {
     return o + "]";
 }
 
+// a release in the user's tttrecomp-mods repository (created if missing); empty return = ok, otherwise the log text
+struct LbRel { std::string gh, repo, rid, up; };
+static LbResp lb_gh(const LbRel& r, const char* m, const std::string& path, const std::string& body) {
+    return lb_http(m, "https://api.github.com" + path, r.gh + (body.empty() ? "" : "Content-Type: application/json\r\n"), body);
+}
+static std::string lb_rel_make(const std::string& token, const std::string& tag, const std::string& title, LbRel& r, std::wstring& why, const std::function<void(const std::wstring&)>& step) {
+    r.gh = "Authorization: Bearer " + token + "\r\nAccept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n";
+    step(L"Preparing your GitHub repository...");
+    LbResp me = lb_gh(r, "GET", "/user", "");
+    std::string login = lbj_parse(me.body)["login"].str();
+    if (me.st == 401) { lb_post([]() { lb_cred_del(LB_CRED_GH); }); why = L"GitHub closed the session. Sign out and sign in again."; return "token 401"; }
+    if (me.st != 200 || login.empty()) { why = L"Can't reach GitHub."; return "user " + std::to_string(me.st); }
+    r.repo = "/repos/" + login + "/tttrecomp-mods";
+    LbResp rp = lb_gh(r, "GET", r.repo, "");
+    if (rp.st == 404) {
+        LbResp c = lb_gh(r, "POST", "/user/repos", "{\"name\":\"tttrecomp-mods\",\"description\":\"Mods for TTTRecomp\",\"auto_init\":true,\"has_issues\":false,\"has_wiki\":false,\"has_projects\":false}");
+        if (c.st != 201) { why = L"Could not create the repository tttrecomp-mods on your GitHub."; return "repo " + std::to_string(c.st); }
+        printf("biblioteca: repositorio creado %s/tttrecomp-mods\n", login.c_str());
+        Sleep(2000);
+    } else if (rp.st != 200) { why = L"Can't reach GitHub."; return "repo " + std::to_string(rp.st); }
+    step(L"Creating the release...");
+    LbResp rel;
+    for (int k = 0; k < 4; k++) {
+        rel = lb_gh(r, "POST", r.repo + "/releases", "{\"tag_name\":" + lbj_esc(tag) + ",\"name\":" + lbj_esc(title) + ",\"body\":\"Published with TTTRecomp.\"}");
+        if (rel.st == 201) break;
+        Sleep(2000);
+    }
+    LbJ rj = lbj_parse(rel.body);
+    r.rid = rj["id"].str(); r.up = rj["upload_url"].str();
+    if (rel.st != 201 || r.rid.empty() || r.up.empty()) { why = L"Could not create the release on GitHub."; return "release " + std::to_string(rel.st); }
+    r.up = r.up.substr(0, r.up.find('{'));
+    return "";
+}
+static void lb_rel_del(const LbRel& r) { lb_gh(r, "DELETE", r.repo + "/releases/" + r.rid, ""); }
+static std::string lb_rel_up(const LbRel& r, const std::string& path, const std::string& fname, const char* ctype, bool prog) {
+    LbResp u = lb_upload(r.up + "?name=" + lb_urlenc(fname), r.gh + "Content-Type: " + ctype + "\r\n", path, prog);
+    std::string got = u.st == 201 ? lbj_parse(u.body)["browser_download_url"].str() : "";
+    if (got.empty()) printf("biblioteca: subida de %s fallo (codigo %d)\n", fname.c_str(), u.st);
+    return got;
+}
+static bool lb_has_files(const std::string& cover, const std::vector<std::string>& shots) {
+    if (cover.rfind("file:", 0) == 0) return true;
+    for (auto& x : shots) if (x.rfind("file:", 0) == 0) return true;
+    return false;
+}
+// local images uploaded to the release, library ones kept
+static bool lb_rel_images(const LbRel& r, std::string& cover, std::vector<std::string>& shots) {
+    auto ext = [](const std::string& p) { std::string e = p.substr(p.find_last_of('.') + 1); for (auto& c : e) c = (char)tolower((unsigned char)c); return e == "jpeg" ? std::string("jpg") : e; };
+    if (cover.rfind("file:", 0) == 0) {
+        std::string e = ext(cover);
+        cover = lb_rel_up(r, cover.substr(5), "cover." + e, e == "png" ? "image/png" : "image/jpeg", false);
+        if (cover.empty()) return false;
+    } else if (cover.rfind("https://", 0) != 0) cover.clear();
+    std::vector<std::string> out;
+    for (size_t k = 0; k < shots.size(); k++) {
+        if (shots[k].rfind("https://", 0) == 0) { out.push_back(shots[k]); continue; }
+        if (shots[k].rfind("file:", 0) != 0) continue;
+        std::string e = ext(shots[k]);
+        std::string u = lb_rel_up(r, shots[k].substr(5), "shot" + std::to_string(k + 1) + "." + e, e == "png" ? "image/png" : "image/jpeg", false);
+        if (u.empty()) return false;
+        out.push_back(u);
+    }
+    shots = out;
+    return true;
+}
+static std::string lb_shots_json(const std::vector<std::string>& v) {
+    std::string o = "[";
+    for (size_t k = 0; k < v.size(); k++) o += (k ? "," : "") + lbj_esc(v[k]);
+    return o + "]";
+}
+
+// owner or admin: info and images of a published mod, without a new version
+static void lb_edit_go(const std::string& name, const std::string& descr, const std::string& link, const std::vector<int>& tags) {
+    std::string cover = lb_pub.cover, lib = lb_pub.lib, base = lb_base(), auth = lb_auth(), token;
+    std::vector<std::string> shots = lb_pub.shots;
+    bool files = lb_has_files(cover, shots);
+    if (files && !lb_cred_get(LB_CRED_GH, token)) { lb_notice(L"Sign in with GitHub again to publish."); lb_login_start(); return; }
+    std::string head = "{\"name\":" + lbj_esc(name) + ",\"descr\":" + lbj_esc(descr) + ",\"link\":" + lbj_esc(link) + ",\"notes\":" + lbj_esc(lb_fget(4)) + ",\"tags\":" + lb_tags_json(tags);
+    if (lb_me.admin) head += std::string(",\"ranked\":") + (lb_pub.ranked ? "1" : "0");
+    lb_pub.st = 1; lb_pub.step = L"Saving..."; lb_up_done = 0; lb_up_total = 0;
+    printf("biblioteca: editando %s\n", lib.c_str());
+    lb_run([=]() {
+        auto step = [](const std::wstring& t) { lb_post([=]() { lb_pub.step = t; }); };
+        auto fail = [](const std::wstring& why, const std::string& log) {
+            printf("biblioteca: editar fallo: %s\n", log.c_str());
+            lb_post([=]() { lb_pub.st = 0; lb_notice(why); });
+        };
+        std::string cv = cover;
+        std::vector<std::string> sh = shots;
+        LbRel rel;
+        if (files) {
+            std::wstring why;
+            std::string e = lb_rel_make(token, lb_slug(lib) + "-images-" + std::to_string((long long)time(nullptr)), name + " images", rel, why, step);
+            if (!e.empty()) { fail(why, e); return; }
+            step(L"Uploading the images...");
+            if (!lb_rel_images(rel, cv, sh)) { lb_rel_del(rel); fail(L"The upload to GitHub failed. Try again.", "imagenes"); return; }
+        }
+        step(L"Saving...");
+        LbResp p = lb_http("POST", base + "/lib/edit/" + lib, auth + "Content-Type: application/json\r\n", head + ",\"cover\":" + lbj_esc(cv) + ",\"shots\":" + lb_shots_json(sh) + "}");
+        if (p.st != 200) {
+            if (files) lb_rel_del(rel);
+            fail(p.st == 401 ? L"Sign in again to do that." : L"The mod library did not accept that.", "servicio " + std::to_string(p.st) + " " + p.body.substr(0, 120));
+            return;
+        }
+        printf("biblioteca: %s editado\n", lib.c_str());
+        lb_post([=]() { lb_pub.st = 0; lb_overlay = 0; lb_notice(L"Saved."); lb_open_detail(lb_cur); lb_load(false); });
+    });
+}
+
 static void lb_pub_go() {
     if (lb_pub.st) return;
-    std::string name = lb_fget(0), descr = lb_fget(3);
+    std::string name = lb_fget(0), descr = lb_fget(3), link = lb_fget(2);
     if (name.empty()) { lb_notice(L"Type the mod name."); return; }
     std::vector<int> tags;
     for (int t : lb_pub.tags) if (t != 11 || lb_me.admin) tags.push_back(t);
-    if (lb_pub.mode == 2) {
-        lb_overlay = 0;
-        lb_action("POST", "admin/edit/" + lb_pub.lib, "{\"name\":" + lbj_esc(name) + ",\"descr\":" + lbj_esc(descr) + ",\"tags\":" + lb_tags_json(tags) + ",\"ranked\":" + (lb_pub.ranked ? "1" : "0") + "}", L"Saved.", false);
-        return;
-    }
-    if (lb_pub.blocked) { lb_notice(L"Only the author can publish this mod."); return; }
-    std::string ver = lb_fget(1), link = lb_fget(2);
+    if (!link.empty() && link.rfind("http://", 0) && link.rfind("https://", 0)) { lb_notice(L"The link must start with http:// or https://"); return; }
+    if (lb_pub.mode == 2) { lb_edit_go(name, descr, link, tags); return; }
+    if (lb_pub.mode == 1 && !lb_pub.can_upd) lb_pub.mode = 0;
+    std::string ver = lb_fget(1);
     bool vok = !ver.empty() && ver.size() <= 16;
     for (char c : ver) if (!isalnum((unsigned char)c) && c != '.' && c != '-' && c != '_' && c != ' ') vok = false;
     if (!vok) { lb_notice(L"Type a version with letters, numbers and dots (for example 1.0)."); return; }
     if (lb_pub.mode == 1 && ver == lb_pub.old_ver) { lb_notice(L"Change the version to publish an update (now v" + mw_w(ver) + L")."); return; }
-    if (!link.empty() && link.rfind("http://", 0) && link.rfind("https://", 0)) { lb_notice(L"The link must start with http:// or https://"); return; }
     if (lb_pub.ranked < 0 || lb_pub.checking) { lb_notice(L"Still checking the mod, try again in a moment."); return; }
     std::string token;
-    if (!lb_cred_get(LB_CRED_GH, token)) { lb_notice(L"Sign in with GitHub again to publish."); lb_pending = lb_pub.mod; lb_login_start(); return; }
+    if (!lb_cred_get(LB_CRED_GH, token)) { lb_notice(L"Sign in with GitHub again to publish."); lb_login_start(); return; }
     std::string etq;
     for (int t : tags) if (t < MOD_NTAGS) etq += (etq.empty() ? "" : ", ") + mw_u8(MOD_TAGS[t]);
     LbKv kv = {{"id", lb_pub.mod}, {"nombre", name}, {"version", ver}, {"enlace", link}, {"etiquetas", etq}, {"descripcion", lb_esc_nl(descr)}};
@@ -1064,11 +1259,12 @@ static void lb_pub_go() {
     else modtxt = lb_txt_merge(lb_pub.txt, kv);
     lb_pub.st = 1; lb_pub.step = L"Packing the mod...";
     lb_up_done = 0; lb_up_total = 0;
-    std::string folder = lb_pub.mod, dir = mw_root + "/" + folder, cache = lb_cache_dir() + "/publish", base = lb_base(), auth = lb_auth(), lib = lb_pub.mode == 1 ? lb_pub.lib : "";
+    bool upd = lb_pub.mode == 1;
+    std::string folder = lb_pub.mod, dir = mw_root + "/" + folder, cache = lb_cache_dir() + "/publish", base = lb_base(), auth = lb_auth(), lib = upd ? lb_pub.upd_id : "", notes = upd ? lb_fget(4) : "";
     std::string cover = lb_pub.cover;
     std::vector<std::string> shots = lb_pub.shots;
     int ranked = lb_pub.ranked;
-    printf("biblioteca: publicando %s v%s (%s)\n", folder.c_str(), ver.c_str(), lib.empty() ? "nuevo" : "actualizacion");
+    printf("biblioteca: publicando %s v%s (%s)\n", folder.c_str(), ver.c_str(), upd ? ("actualizacion de " + lib).c_str() : "nuevo");
     lb_run([=]() {
         auto step = [](const std::wstring& t) { lb_post([=]() { lb_pub.step = t; }); };
         auto fail = [](const std::wstring& why, const std::string& log) {
@@ -1088,68 +1284,23 @@ static void lb_pub_go() {
             fclose(f);
         }
         std::string sha = h.hex();
-        const std::string GH = "Authorization: Bearer " + token + "\r\nAccept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n";
-        auto gh = [&](const char* m, const std::string& path, const std::string& body) { return lb_http(m, "https://api.github.com" + path, GH + (body.empty() ? "" : "Content-Type: application/json\r\n"), body); };
         auto drop = [&]() { std::error_code e2; std::filesystem::remove(std::filesystem::u8path(tmp), e2); };
-        step(L"Preparing your GitHub repository...");
-        LbResp me = gh("GET", "/user", "");
-        std::string login = lbj_parse(me.body)["login"].str();
-        if (me.st == 401) { drop(); lb_post([]() { lb_cred_del(LB_CRED_GH); }); fail(L"GitHub closed the session. Sign out and sign in again.", "token 401"); return; }
-        if (me.st != 200 || login.empty()) { drop(); fail(L"Can't reach GitHub.", "user " + std::to_string(me.st)); return; }
-        const std::string repo = "/repos/" + login + "/tttrecomp-mods";
-        LbResp rp = gh("GET", repo, "");
-        if (rp.st == 404) {
-            LbResp c = gh("POST", "/user/repos", "{\"name\":\"tttrecomp-mods\",\"description\":\"Mods for TTTRecomp\",\"auto_init\":true,\"has_issues\":false,\"has_wiki\":false,\"has_projects\":false}");
-            if (c.st != 201) { drop(); fail(L"Could not create the repository tttrecomp-mods on your GitHub.", "repo " + std::to_string(c.st)); return; }
-            printf("biblioteca: repositorio creado %s/tttrecomp-mods\n", login.c_str());
-            Sleep(2000);
-        } else if (rp.st != 200) { drop(); fail(L"Can't reach GitHub.", "repo " + std::to_string(rp.st)); return; }
-        step(L"Creating the release...");
-        std::string tag = lb_slug(folder) + "-v" + lb_slug(ver) + "-" + std::to_string((long long)time(nullptr));
-        LbResp rel;
-        for (int k = 0; k < 4; k++) {
-            rel = gh("POST", repo + "/releases", "{\"tag_name\":" + lbj_esc(tag) + ",\"name\":" + lbj_esc(name + " v" + ver) + ",\"body\":\"Published with TTTRecomp.\"}");
-            if (rel.st == 201) break;
-            Sleep(2000);
-        }
-        LbJ rj = lbj_parse(rel.body);
-        std::string rid = rj["id"].str(), up = rj["upload_url"].str();
-        if (rel.st != 201 || rid.empty() || up.empty()) { drop(); fail(L"Could not create the release on GitHub.", "release " + std::to_string(rel.st)); return; }
-        up = up.substr(0, up.find('{'));
-        auto del = [&]() { gh("DELETE", repo + "/releases/" + rid, ""); };
-        auto upload = [&](const std::string& path, const std::string& fname, const char* ctype, bool prog) {
-            LbResp u = lb_upload(up + "?name=" + lb_urlenc(fname), GH + "Content-Type: " + ctype + "\r\n", path, prog);
-            std::string got = u.st == 201 ? lbj_parse(u.body)["browser_download_url"].str() : "";
-            if (got.empty()) printf("biblioteca: subida de %s fallo (codigo %d)\n", fname.c_str(), u.st);
-            return got;
-        };
+        LbRel rel;
+        std::wstring why;
+        std::string e = lb_rel_make(token, lb_slug(folder) + "-v" + lb_slug(ver) + "-" + std::to_string((long long)time(nullptr)), name + " v" + ver, rel, why, step);
+        if (!e.empty()) { drop(); fail(why, e); return; }
         step(L"Uploading the mod...");
-        std::string url = upload(tmp, lb_slug(folder) + ".mkpak", "application/octet-stream", true);
+        std::string url = lb_rel_up(rel, tmp, lb_slug(folder) + ".mkpak", "application/octet-stream", true);
         drop();
-        if (url.empty()) { del(); fail(L"The upload to GitHub failed. Try again.", "subida"); return; }
-        auto ext = [](const std::string& p) { std::string e = p.substr(p.find_last_of('.') + 1); for (auto& c : e) c = (char)tolower((unsigned char)c); return e == "jpeg" ? std::string("jpg") : e; };
-        std::string cover_url = cover.rfind("https://", 0) == 0 ? cover : "";
-        if (cover.rfind("file:", 0) == 0) {
-            step(L"Uploading the images...");
-            std::string e = ext(cover);
-            cover_url = upload(cover.substr(5), "cover." + e, e == "png" ? "image/png" : "image/jpeg", false);
-            if (cover_url.empty()) { del(); fail(L"The upload to GitHub failed. Try again.", "portada"); return; }
-        }
-        std::vector<std::string> shot_urls;
-        for (size_t k = 0; k < shots.size(); k++) {
-            if (shots[k].rfind("file:", 0) != 0) continue;
-            std::string e = ext(shots[k]);
-            std::string u = upload(shots[k].substr(5), "shot" + std::to_string(k + 1) + "." + e, e == "png" ? "image/png" : "image/jpeg", false);
-            if (u.empty()) { del(); fail(L"The upload to GitHub failed. Try again.", "captura"); return; }
-            shot_urls.push_back(u);
-        }
+        if (url.empty()) { lb_rel_del(rel); fail(L"The upload to GitHub failed. Try again.", "subida"); return; }
+        std::string cv = cover;
+        std::vector<std::string> sh = shots;
+        if (lb_has_files(cv, sh)) step(L"Uploading the images...");
+        if (!lb_rel_images(rel, cv, sh)) { lb_rel_del(rel); fail(L"The upload to GitHub failed. Try again.", "imagenes"); return; }
         step(L"Publishing in the library...");
-        std::string sj = "[";
-        for (size_t k = 0; k < shot_urls.size(); k++) sj += (k ? "," : "") + lbj_esc(shot_urls[k]);
-        sj += "]";
         std::string body = "{" + std::string(lib.empty() ? "" : "\"id\":" + lbj_esc(lib) + ",") + "\"name\":" + lbj_esc(name) + ",\"ver\":" + lbj_esc(ver) + ",\"tags\":" + lb_tags_json(tags) +
-                           ",\"descr\":" + lbj_esc(descr) + ",\"url\":" + lbj_esc(url) + ",\"size\":" + std::to_string(size) + ",\"sha\":" + lbj_esc(sha) + ",\"cover\":" + lbj_esc(cover_url) +
-                           ",\"shots\":" + sj + ",\"link\":" + lbj_esc(link) + ",\"ranked\":" + (ranked ? "1" : "0") + "}";
+                           ",\"descr\":" + lbj_esc(descr) + ",\"url\":" + lbj_esc(url) + ",\"size\":" + std::to_string(size) + ",\"sha\":" + lbj_esc(sha) + ",\"cover\":" + lbj_esc(cv) +
+                           ",\"shots\":" + lb_shots_json(sh) + ",\"link\":" + lbj_esc(link) + ",\"ranked\":" + (ranked ? "1" : "0") + ",\"notes\":" + lbj_esc(notes) + "}";
         LbResp p;
         for (int k = 0; k < 3; k++) {
             p = lb_http("POST", base + "/lib/publish", auth + "Content-Type: application/json\r\n", body);
@@ -1158,7 +1309,7 @@ static void lb_pub_go() {
         }
         std::string id = lbj_parse(p.body)["id"].str();
         if (p.st != 200 || id.empty()) {
-            del();
+            lb_rel_del(rel);
             fail(p.st == 403 && p.body.find("banned") != std::string::npos ? L"Your account can't publish in the library." : p.st == 429 ? L"Too many publications today. Try again tomorrow." : L"The mod library did not accept the mod.", "servicio " + std::to_string(p.st) + " " + p.body.substr(0, 120));
             return;
         }
@@ -1167,7 +1318,7 @@ static void lb_pub_go() {
             std::error_code e3;
             if (std::filesystem::is_directory(std::filesystem::u8path(mw_root + "/" + folder), e3)) lb_mod_txt(folder, {{"biblioteca", id}, {"biblioteca_version", ver}});
             mw_mods = mods_list(mw_root);
-            lb_pub.st = 0; lb_overlay = 0;
+            lb_pub.st = 0; lb_overlay = 0; lb_pub_force.clear();
             lb_notice(L"Published \"" + mw_w(name) + L"\" v" + mw_w(ver) + L".");
             LbMod m; m.id = id; m.name = name;
             lb_load(false);

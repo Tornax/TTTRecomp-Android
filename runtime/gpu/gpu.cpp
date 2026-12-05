@@ -108,6 +108,7 @@ static void hud_setup() {
     hud_dx = 0; hud_sc = 1; hud_flip = false;
     hud_cx = (a + b) * 0.5f; hud_cy = (hud_bb[2] + hud_bb[3]) * 0.5f;
     if (ring || a > b) return;
+    if (v == 7) { hud_dx = 480.0f - 2.0f * hud_cx; return; }   // shared full-screen view: the piece goes to the mirrored side
     if (hud_code & 16) {                       // split layout AGS: left design; right views mirror each piece around the view centre
         if (hud_code & 128) hud_piv[v] = hud_cx;
         if (!right) return;
@@ -278,6 +279,7 @@ static void split_params(int p) {
 // at N times their size; read as textures they are declared just as large
 // and coordinates scale by themselves.
 static int scale_var = -1;
+static bool scale_auto = false;
 
 // TTT_SCALE: integer from 1 to 10, or "auto" to cover the monitor with supersampling.
 int psp_scale() {
@@ -294,6 +296,7 @@ int psp_scale() {
 #endif
         int nx = (mw + 479) / 480, ny = (mh + 271) / 272;
         n = nx > ny ? nx : ny;
+        scale_auto = true;
     } else if (e) n = atoi(e);
     if (n < 1) n = 1;
     if (n > 10) n = 10;
@@ -303,6 +306,17 @@ int psp_scale() {
     return n;
 }
 static int scale_int() { return psp_scale(); }
+// Auto with integrated graphics (Intel other than Arc, AMD APU): the monitor size alone asked x4 of a UHD 600; capped at x2
+int psp_scale_refine(const char* vendor, const char* renderer) {
+    int n = psp_scale();
+    if (!scale_auto || n <= 2 || !vendor || !renderer) return n;
+    bool igpu = (strstr(vendor, "Intel") && !strstr(renderer, "Arc")) || strstr(renderer, "Radeon(TM) Graphics") || (strstr(renderer, "Vega") && !strstr(renderer, "RX Vega"));
+    if (!igpu) return n;
+    scale_var = 2;
+    printf("resolucion interna: Auto con grafica integrada (%s), x2 (960 x 544) en vez de x%d\n", renderer, n);
+    fflush(stdout);
+    return scale_var;
+}
 
 static const uint32_t VRAM_ALTA = 0x10000000u;   // outside the 28-bit range the game can give the GE
 // the address may come through the uncached mirror (0x44000000) and must be normalized
@@ -1120,7 +1134,7 @@ static float tc_vp[4];
 static bool toon_now = false, fig_now = false;
 static uint8_t glow_now = 0;
 static float toon_lv[3] = {0, 0, 1};
-static uint32_t toon_tint = 0, toon_rg = 0, toon_epoch = 0, toon_grp = 0, toon_tp = 0;
+static uint32_t toon_tint = 0, toon_rg = 0, toon_epoch = 0, toon_grp = 0, toon_tp = 0, toon_kai = 0;   // toon_kai: Kaio-ken red of a fighter without cel (marker 0xFE), strength in the ext attribute's alpha
 static int toon_who = 0, toon_face = 0, toon_aura = 0;
 static bool toon_eyes = false;   // eyes held closed (Character Reference viewer, marker 0xE3 bit 10)
 static bool toon_force = false;   // a generated render's capture: toon even with cel off (marker 0xE3 bit 12)
@@ -1788,11 +1802,30 @@ void psp_mattex_live(uint32_t sig, int mat, const uint32_t* px, int w, int h) {
     e->off = !px || w <= 0 || h <= 0; e->w = w; e->h = h; e->gen = ++mat_live_gen;
     if (e->off) e->px.clear(); else e->px.assign(px, px + (size_t)w * h);
 }
+// models without cel (TTT fighters in the mixed modes or with cel off): a material still takes its own texture (mNN.png or a live one)
+static bool mat_own(int mt) {
+    if (!psp_tex_matid || mt < 0) return false;
+    const uint8_t* p = psp_p((R[0xA0] & 0xFFFFFF) | ((R[0xA8] & 0xFF0000) << 8));
+    static const uint8_t* la = nullptr; static uint32_t lid = 0; static bool lany = false;
+    uint32_t id; memcpy(&id, p + 8, 4);
+    if (p != la || id != lid) { la = p; lid = id; lany = false; for (int m = 0; m < 64 && !lany; m++) lany = psp_tex_matid(p, m) != 0; }   // once per texture: does it have any
+    if (lany && psp_tex_matid(p, mt)) return true;
+    if (mat_live.empty() || !toon_last_hdr) return false;
+    static uint32_t lh = 0, ls = 0;
+    if (lh != toon_last_hdr) { lh = toon_last_hdr; ls = toon_sig_mem(lh); }
+    std::lock_guard<std::mutex> g(mat_live_mx);
+    for (auto& x : mat_live) if (x.sig == ls && x.mat == mt) return true;
+    return false;
+}
 
 
 static bool cp_on();
 static uint64_t cp_tv[8];   // probe: texture state of loose 2D: variant cycles, variant calls, chain, average, target, states
 static int tv_var = -1;
+// icon pages have one variant per local player: the per-frame memos are kept per HUD player too
+static inline uint64_t tv_stamp() { return (frames_drawn << 3) | (uint64_t)(psp_gpu_hud_player() & 7); }
+// icon pages change variant when the input state changes (device, prompt, held special): every texture state memo is dropped then
+extern std::atomic<uint32_t> psp_icon_gen;
 static uint32_t tex_variant_memo(uint32_t dir) {   // the mod texture variant once per frame per texture (TTT_TEX_VARIANT_MEMO, 0 = every call)
     if (tv_var < 0) { const char* e = getenv("TTT_TEX_VARIANT_MEMO"); tv_var = e && *e ? atoi(e) : 1; printf("texture: variante por cuadro %s\n", tv_var > 0 ? "activa" : "inactiva"); }
     const uint8_t* d = psp_p(dir);
@@ -1800,12 +1833,14 @@ static uint32_t tex_variant_memo(uint32_t dir) {   // the mod texture variant on
     uint32_t v;
     if (tv_var <= 0) v = psp_tex_variant(d);
     else {
-        struct E { uint64_t fr; uint32_t id, v; };
+        struct E { uint64_t fr; uint32_t id, v, g; };
         static std::unordered_map<uint32_t, E> m;
         uint32_t id; memcpy(&id, d + 8, 4);
-        auto it = m.find(dir);
-        if (it != m.end() && it->second.fr == frames_drawn && it->second.id == id) v = it->second.v;
-        else { v = psp_tex_variant(d); if (m.size() > 8192) m.clear(); m[dir] = {frames_drawn, id, v}; }
+        uint32_t mk = dir | ((uint32_t)(psp_gpu_hud_player() & 7) << 28);
+        auto it = m.find(mk);
+        uint32_t gn = psp_icon_gen.load(std::memory_order_relaxed);
+        if (it != m.end() && it->second.fr == frames_drawn && it->second.id == id && it->second.g == gn) v = it->second.v;
+        else { v = psp_tex_variant(d); if (m.size() > 8192) m.clear(); m[mk] = {frames_drawn, id, v, gn}; }
     }
     if (c0) { cp_tv[0] += perf_clock() - c0; cp_tv[1]++; }
     return v;
@@ -2522,7 +2557,7 @@ struct Job {
     uint8_t cls, toon, fig;   // fig: a fighter draw (marker 0xE3), toon or not: the absolute outline needs only this
     uint32_t signature;
     float lv[3];
-    uint32_t tint, grp, vh, tp;
+    uint32_t tint, grp, vh, tp, kai;
     uint8_t face, d3, who, aura, glow;
     float up[3];
     float vi[12], eye[3]; uint8_t sv, wsf;   // wsf: a BT3 water surface triangle (surf_draw), for the water mask
@@ -2977,7 +3012,7 @@ static void rasterize(const VP& a0_, const VP& b0_, const VP& c0_, bool texture,
     t.fig = fig_now && texture && !cleared;
     t.glow = t.fig ? glow_now : 0;
     memcpy(t.lv, toon_lv, sizeof(t.lv));
-    t.tint = t.toon ? toon_tint : 0;
+    t.tint = t.toon ? toon_tint : 0; t.kai = t.fig ? toon_kai : 0;
     t.grp = t.toon ? toon_grp : 0; t.tp = t.toon ? toon_tp : 0; t.who = (uint8_t)(t.toon || t.fig ? toon_who : 0); t.aura = (uint8_t)toon_aura; t.face = (uint8_t)(t.toon ? toon_face : 0);
     t.d3 = !in_2d; t.vh = view_hash; memcpy(t.up, view_up, sizeof(t.up));
     memcpy(t.vi, view_inv, sizeof(t.vi)); memcpy(t.eye, proj_eye, sizeof(t.eye)); t.sv = (uint8_t)split_now; t.wsf = (uint8_t)surf_now; t.back = (uint8_t)ef_now;
@@ -3333,7 +3368,7 @@ static void sprite(const Vert& a, const Vert& b, bool texture, bool cleared) {
         PERF_N(PC_PIXA, cn[2]); PERF_N(PC_PIXNZ, cn[3]); PERF_N(PC_PIXST, cn[4]);
         return;
     }
-    tr.toon = 0; tr.tint = 0; tr.grp = 0; tr.who = 0; tr.aura = 0; tr.tp = 0; tr.face = 0; tr.d3 = 0; tr.vh = 0; tr.sv = (uint8_t)split_now;
+    tr.toon = 0; tr.tint = 0; tr.kai = 0; tr.grp = 0; tr.who = 0; tr.aura = 0; tr.tp = 0; tr.face = 0; tr.d3 = 0; tr.vh = 0; tr.sv = (uint8_t)split_now;
     tr.st_tex = tex_state_index(e);
     tr.signature = watch_tex() && texture ? sampling_signature(e) : 0;
     queue.push_back(tr);
@@ -3622,7 +3657,8 @@ static inline void view2d_map(Vert& p) {
     else p.x = dual2() ? X0 + p.x * 0.5f : p.x + X0 - sp_crop[v <= 2 ? v : 1];
 }
 static inline void fit_2d(Vert& v, bool corr, float ke) {
-    if (hud_code && split_now) hud_map(v);
+    if ((hud_code & 7) == 7) v.x += hud_dx;
+    else if (hud_code && split_now) hud_map(v);
     else if (view2d_on) view2d_map(v);
     else if (dual_dup == 1 || dual_dup == 2) v.x = (dual_dup == 1 ? 120.0f : 360.0f) + (v.x - 240.0f) * 0.5f;
     else if (dual_dup == 3) v.x *= 0.5f;
@@ -4286,7 +4322,7 @@ void psp_gpu_olbox_toggle() {
 static const int GV_MAXCH = 16;
 struct GvJob {
     VtxC C; Fmt fm; const uint32_t* adr; VtxGL* ov; GvX* ox; float* sk;
-    float sw, sh, tw, th; int itw, ith; bool tt; uint32_t tint, tp, epoch;
+    float sw, sh, tw, th; int itw, ith; bool tt; uint32_t tint, tp, epoch, kai;
     float A[3], B[3];
     struct Part { float x0, x1, y0, y1; bool behind; } part[GV_MAXCH];
     int nu, nch;
@@ -4338,7 +4374,7 @@ static void gv_chunk(int c) {
             o.z = (2.0f * J.B[2] / 65535.0f - 1.0f) * c4[3] + 2.0f * J.A[2] / 65535.0f * c4[2];
             o.w = c4[3]; o.u = uv[0] / J.tw; o.v = uv[1] / J.th;
         }
-        o.col = col; o.tl = -9.0f; o.tf = 0.0f; o.tint = J.tt ? J.tint : 0; o.ext = 0; o.tp = J.tt ? J.tp : 0; o.wd = -1e4f; o.wc = o.wet = o.wpad = 0.0f; o.nrm = o.lgt = 0;
+        o.col = col; o.tl = -9.0f; o.tf = 0.0f; o.tint = J.tt ? J.tint : 0; o.ext = J.kai; o.tp = J.tt ? J.tp : 0; o.wd = -1e4f; o.wc = o.wet = o.wpad = 0.0f; o.nrm = o.lgt = 0;
         o.px = vp[0]; o.py = vp[1]; o.pz = vp[2]; o.pf = 0.0f;
         GvX x = {0u, J.tt ? fn : 0u};
         if (J.tt && J.fm.pos) {
@@ -4422,7 +4458,7 @@ static void gv_mt_dispatch(int nch) {
 // deferred vertex path: each GPU prim is snapshotted when the GE draws it; worker threads compute it while the GE goes on, the flush joins
 struct GvD {
     Fmt fm; GvXf X; float bn[8][12]; uint32_t ci, amb, a0, nu; int qi, itw, ith;
-    float sw, sh, tw, th, A[3], B[3]; bool tt; uint32_t tint, tp, epoch;
+    float sw, sh, tw, th, A[3], B[3]; bool tt; uint32_t tint, tp, epoch, kai;
     VtxGL* ov; GvX* ox;
     float x0, x1, y0, y1; bool behind; int bx0, by0, bx1, by1;
     bool ag; float fw, fh; const uint32_t* ix; uint32_t ni, base; GvAg g; float* tno;
@@ -4466,7 +4502,7 @@ static void gv_dproc(GvD& D, const VtxC& C, const uint32_t* adr, VtxGL* ov, GvX*
             o.z = (2.0f * D.B[2] / 65535.0f - 1.0f) * c4[3] + 2.0f * D.A[2] / 65535.0f * c4[2];
             o.w = c4[3]; o.u = uv[0] / D.tw; o.v = uv[1] / D.th;
         }
-        o.col = col; o.tl = -9.0f; o.tf = 0.0f; o.tint = D.tt ? D.tint : 0; o.ext = 0; o.tp = D.tt ? D.tp : 0; o.wd = -1e4f; o.wc = o.wet = o.wpad = 0.0f; o.nrm = o.lgt = 0;
+        o.col = col; o.tl = -9.0f; o.tf = 0.0f; o.tint = D.tt ? D.tint : 0; o.ext = D.kai; o.tp = D.tt ? D.tp : 0; o.wd = -1e4f; o.wc = o.wet = o.wpad = 0.0f; o.nrm = o.lgt = 0;
         o.px = vp[0]; o.py = vp[1]; o.pz = vp[2]; o.pf = 0.0f;
         GvX x = {0u, D.tt ? fn : 0u};
         if (D.tt && D.fm.pos) {
@@ -4635,8 +4671,14 @@ static int tsm_mode() {
     return m;
 }
 // a memo hit still checks the mod texture variant once per frame: icon pages (title "press start", input device) change it
-static bool tsm_variant_ok(const TexState& le, uint64_t& fr, uint32_t tv) { if (!psp_tex_variant || !le.texture || fr == frames_drawn) return true; fr = frames_drawn; return tex_variant_memo(le.t.dir) == tv; }
+static void icon_gen_check() {
+    static uint32_t seen = 0;
+    uint32_t n = psp_icon_gen.load(std::memory_order_relaxed);
+    if (n != seen) { seen = n; tsm_epoch++; }
+}
+static bool tsm_variant_ok(const TexState& le, uint64_t& fr, uint32_t tv) { if (!psp_tex_variant || !le.texture || fr == tv_stamp()) return true; fr = tv_stamp(); return tex_variant_memo(le.t.dir) == tv; }
 static void prepare_tex_state_gv(TexState& e, bool texture) {
+    icon_gen_check();
     e.ch_nn = e.ch_aw = e.ch_ah = 0; e.ch_avg = 0; e.ch_dyn = false;
     struct In { uint32_t r1[13], r2[112]; int g[24]; uint32_t ep; };
     static In last; static TexState last_e; static bool have = false; static uint64_t last_key = 0, vfr = 0; static uint32_t vtv = 0;
@@ -4680,12 +4722,13 @@ static void prepare_tex_state_gv(TexState& e, bool texture) {
         bool vram = texture && (is_vram(e.t.dir) || is_vram_high(e.t.dir) || is_twin(e.t.dir));
         have = !vram && !dual_side;
         last = in; memcpy((void*)&last_e, (const void*)&e, sizeof(e)); last_key = e.chain ? e.chain->key : 0;
-        vtv = have && e.texture && psp_tex_variant ? tex_variant_memo(e.t.dir) : 0; vfr = frames_drawn;
+        vtv = have && e.texture && psp_tex_variant ? tex_variant_memo(e.t.dir) : 0; vfr = tv_stamp();
     }
     tsm_st[m][1] += perf_clock() - c0;
 }
 static uint64_t sp_st[3];   // sprites, reused, differences
 static void prepare_tex_state_sp(TexState& e, bool texture, bool cleared) {   // sprites: the same register snapshot memo as the vertex path (TTT_SPRITE_MEMO, 0 = old path)
+    icon_gen_check();
     struct In { uint32_t r1[13], r2[112]; int g[25]; uint32_t ep; };
     static In last; static TexState last_e; static bool have = false; static uint64_t last_key = 0, vfr = 0; static int on = -1; static uint32_t vtv = 0;
     if (on < 0) { const char* x = getenv("TTT_SPRITE_MEMO"); on = x && *x ? atoi(x) : 1; }
@@ -4724,7 +4767,7 @@ static void prepare_tex_state_sp(TexState& e, bool texture, bool cleared) {   //
     bool vram = texture && (is_vram(e.t.dir) || is_vram_high(e.t.dir) || is_twin(e.t.dir));
     have = !vram;
     last = in; memcpy((void*)&last_e, (const void*)&e, sizeof(e)); last_key = e.chain ? e.chain->key : 0;
-    vtv = have && e.texture && psp_tex_variant ? tex_variant_memo(e.t.dir) : 0; vfr = frames_drawn;
+    vtv = have && e.texture && psp_tex_variant ? tex_variant_memo(e.t.dir) : 0; vfr = tv_stamp();
 }
 // native fighter bodies (TTT_NATIVE_FIGHTERS): the body sublist is walked by the port, the texture state is computed once per state run
 static bool nf_in = false, nf_dirty = true, nf_ev = false;
@@ -4743,6 +4786,7 @@ static void nf_key(uint32_t* k, bool texture) {
 }
 static bool nf_get(TexState& e, bool texture) {
     if (!nf_ev || nf_dirty) return false;
+    icon_gen_check();
     uint32_t k[12]; nf_key(k, texture);
     if (memcmp(k, nf_ek, sizeof k)) return false;
     const Chain* ch = nf_e.chain;
@@ -5174,7 +5218,7 @@ static bool gr_try(const Fmt& fm, int type, int n, TexState& e, float sw, float 
     D.amb = (R[0x55] & 0xFFFFFFu) | ((R[0x58] & 0xFFu) << 24);
     D.nu = g->nu; D.sw = sw; D.sh = sh; D.tw = tw; D.th = th;
     if (ge_fast2()) { tc_tex_upd(); D.itw = tc_tw; D.ith = tc_th; } else { Tex tx = tex(); D.itw = tx.w; D.ith = tx.h; }
-    D.tt = false; D.tint = 0; D.tp = 0; D.epoch = toon_epoch; D.qi = -1; D.ag = false; D.tno = nullptr;
+    D.tt = false; D.tint = 0; D.kai = 0; D.tp = 0; D.epoch = toon_epoch; D.qi = -1; D.ag = false; D.tno = nullptr;
     static uint64_t cg = 0; static float cA[3], cB[3];
     if (cg != C.gen || !cg) { gv_consts(D.A, D.B, D.bx0, D.by0, D.bx1, D.by1, gc_mode()); memcpy(cA, D.A, 12); memcpy(cB, D.B, 12); cg = C.gen; }
     else { memcpy(D.A, cA, 12); memcpy(D.B, cB, 12); }
@@ -5200,6 +5244,7 @@ static bool gr_try(const Fmt& fm, int type, int n, TexState& e, float sw, float 
         P[204] = (float)(toon_tint & 0xFFFF); P[205] = (float)(toon_tint >> 16); P[206] = (float)(toon_tp & 0xFFFF); P[207] = (float)(toon_tp >> 16);
         gr_cs[0]++;
     }
+    P[187] = tf_ ? (float)(toon_kai >> 24) : 0.0f;   // Kaio-ken red without cel (k46.w)
     uint64_t t2 = perf_clock(); gr_seg[1] += t2 - t1;
     uint32_t base = gr_nv;
     P[184] = (float)base; P[185] = (float)g->slot;
@@ -5282,7 +5327,7 @@ static bool gr_try(const Fmt& fm, int type, int n, TexState& e, float sw, float 
     t.cls = 2; t.col_flat = 0; t.signature = 0;
     t.toon = tt; t.fig = tf_; t.glow = tf_ ? glow_now : 0;
     memcpy(t.lv, toon_lv, sizeof(t.lv));
-    t.tint = tt ? toon_tint : 0; t.grp = tt ? toon_grp : 0; t.tp = tt ? toon_tp : 0; t.who = (uint8_t)(tt || tf_ ? toon_who : 0); t.aura = (uint8_t)toon_aura; t.face = (uint8_t)(tt ? toon_face : 0);
+    t.tint = tt ? toon_tint : 0; t.kai = tf_ ? toon_kai : 0; t.grp = tt ? toon_grp : 0; t.tp = tt ? toon_tp : 0; t.who = (uint8_t)(tt || tf_ ? toon_who : 0); t.aura = (uint8_t)toon_aura; t.face = (uint8_t)(tt ? toon_face : 0);
     t.d3 = 1; t.vh = view_hash; memcpy(t.up, view_up, sizeof(t.up));
     memcpy(t.vi, view_inv, sizeof(t.vi)); memcpy(t.eye, proj_eye, sizeof(t.eye)); t.sv = (uint8_t)split_now; t.wsf = (uint8_t)surf_now; t.back = (uint8_t)ef_now;
     t.x0 = (int)base; t.x1 = (int)g->nu; t.y0 = (int)ib; t.y1 = (int)ni;
@@ -5570,7 +5615,7 @@ static bool gr_try_map(const Fmt& fm, int type, int n, TexState& e, float sw, fl
     t.cls = 2; t.col_flat = 0; t.signature = 0;
     t.toon = false; t.fig = false; t.glow = 0;
     memcpy(t.lv, toon_lv, sizeof(t.lv));
-    t.tint = 0; t.grp = 0; t.tp = 0; t.who = 0; t.aura = (uint8_t)toon_aura; t.face = 0;
+    t.tint = 0; t.kai = 0; t.grp = 0; t.tp = 0; t.who = 0; t.aura = (uint8_t)toon_aura; t.face = 0;
     t.d3 = 1; t.vh = view_hash; memcpy(t.up, view_up, sizeof(t.up));
     memcpy(t.vi, view_inv, sizeof(t.vi)); memcpy(t.eye, proj_eye, sizeof(t.eye)); t.sv = (uint8_t)split_now; t.wsf = 0; t.back = (uint8_t)ef_now;
     t.x0 = (int)base; t.x1 = (int)g->nu; t.y0 = (int)ib; t.y1 = (int)ni;
@@ -5673,7 +5718,7 @@ static bool gv_prim(const Fmt& fm, int type, int n, bool texture) {
             o.z = (2.0f * B[2] / 65535.0f - 1.0f) * c[3] + 2.0f * A[2] / 65535.0f * c[2];
             o.w = c[3]; o.u = uv[0] / tw; o.v = uv[1] / th;
         }
-        o.col = col; o.tl = -9.0f; o.tf = 0.0f; o.tint = tt ? toon_tint : 0; o.ext = 0; o.tp = tt ? toon_tp : 0; o.wd = -1e4f; o.wc = o.wet = o.wpad = 0.0f; o.nrm = o.lgt = 0;
+        o.col = col; o.tl = -9.0f; o.tf = 0.0f; o.tint = tt ? toon_tint : 0; o.ext = tf_ ? toon_kai : 0; o.tp = tt ? toon_tp : 0; o.wd = -1e4f; o.wc = o.wet = o.wpad = 0.0f; o.nrm = o.lgt = 0;
         o.px = tc_vp[0]; o.py = tc_vp[1]; o.pz = tc_vp[2]; o.pf = 0.0f;
         gv_vtx.push_back(o);
         uint64_t e3 = cpe ? perf_clock() : 0;
@@ -5771,7 +5816,7 @@ static bool gv_prim(const Fmt& fm, int type, int n, bool texture) {
         qt(1);
         if (ge_fast2()) { tc_tex_upd(); D.itw = tc_tw; D.ith = tc_th; }
         else { Tex tx = tex(); D.itw = tx.w; D.ith = tx.h; }
-        D.tt = tt; D.tint = toon_tint; D.tp = toon_tp; D.epoch = toon_epoch; D.qi = -1; D.ag = false; D.tno = nullptr;
+        D.tt = tt; D.tint = toon_tint; D.kai = tf_ ? toon_kai : 0; D.tp = toon_tp; D.epoch = toon_epoch; D.qi = -1; D.ag = false; D.tno = nullptr;
         uint64_t gc0 = perf_clock();
         gv_consts(D.A, D.B, D.bx0, D.by0, D.bx1, D.by1, gm);
         uint64_t gc1 = perf_clock(); gc_st[gm][1] += gc1 - gc0;
@@ -5802,7 +5847,7 @@ static bool gv_prim(const Fmt& fm, int type, int n, bool texture) {
         J.ov = gv_vtx.data() + base; J.ox = gv_x.data() + base;
         J.sk = nullptr;
         if (fm.wt && skin_key) { skb.resize((size_t)nu * 7); J.sk = skb.data(); }
-        J.sw = sw; J.sh = sh; J.tw = tw; J.th = th; J.tt = tt; J.tint = toon_tint; J.tp = toon_tp; J.epoch = toon_epoch;
+        J.sw = sw; J.sh = sh; J.tw = tw; J.th = th; J.tt = tt; J.tint = toon_tint; J.kai = tf_ ? toon_kai : 0; J.tp = toon_tp; J.epoch = toon_epoch;
         if (ge_fast2()) {
             tc_tex_upd();
             J.itw = tc_tw; J.ith = tc_th;
@@ -5908,7 +5953,7 @@ static bool gv_prim(const Fmt& fm, int type, int n, bool texture) {
     t.cls = 2; t.col_flat = 0; t.signature = 0;
     t.toon = tt; t.fig = tf_; t.glow = tf_ ? glow_now : 0;
     memcpy(t.lv, toon_lv, sizeof(t.lv));
-    t.tint = tt ? toon_tint : 0; t.grp = tt ? toon_grp : 0; t.tp = tt ? toon_tp : 0; t.who = (uint8_t)(tt || tf_ ? toon_who : 0); t.aura = (uint8_t)toon_aura; t.face = (uint8_t)(tt ? toon_face : 0);
+    t.tint = tt ? toon_tint : 0; t.kai = tf_ ? toon_kai : 0; t.grp = tt ? toon_grp : 0; t.tp = tt ? toon_tp : 0; t.who = (uint8_t)(tt || tf_ ? toon_who : 0); t.aura = (uint8_t)toon_aura; t.face = (uint8_t)(tt ? toon_face : 0);
     t.d3 = 1; t.vh = view_hash; memcpy(t.up, view_up, sizeof(t.up));
     memcpy(t.vi, view_inv, sizeof(t.vi)); memcpy(t.eye, proj_eye, sizeof(t.eye)); t.sv = (uint8_t)split_now; t.wsf = (uint8_t)surf_now; t.back = (uint8_t)ef_now;
     t.x0 = (int)base; t.x1 = (int)nv; t.y0 = (int)ib; t.y1 = (int)ni;
@@ -6124,11 +6169,13 @@ static void primitive_one(uint32_t arg) {
         cap_face_prim = false;
         if (pnl_on && !cap_zoom) { int mt = -1, fl = 0; cap_face_prim = tpart(&mt, &fl) >= 0 && fl == 6; }
         prim_mat = -1; prim_blink = false;
-        if (patch_char_textures.val && psp_tex_matid && toon_who && (!toon_only_nrm || fm.nrm)) { int mt = -1, fl = 0; if (tpart(&mt, &fl) >= 0 && mt >= 0) { prim_mat = mt; prim_blink = fl == 6 && (toon_eyes || blink_now(toon_who - 1)); } }
+        bool mixed = toon_only_nrm && toon_who && !fm.nrm, tp_only = false;   // no cel on this model: own material textures and ramps of a mod still apply
+        if (patch_char_textures.val && psp_tex_matid && toon_who) { int mt = -1, fl = 0; if (tpart(&mt, &fl) >= 0 && mt >= 0) { if (!mixed) { prim_mat = mt; prim_blink = fl == 6 && (toon_eyes || blink_now(toon_who - 1)); } else if (mat_own(mt)) prim_mat = mt; } }
+        if (mixed && !toon_none) { int mt = -1, fl = 0; tp_only = tpart(&mt, &fl) >= 0 && mt >= 0 && (toon_tpal(toon_last_hdr, mt) >> 16 & 0xFF); }
         pqk(2);
         nf_atm += (uint64_t)n;
         pqk(3);
-        if ((!fm.nrm || toon_who) && !(R[0x17] & 1) && (toon_all() || toon_force || (toon_only_nrm && !toon_none && toon_who && fm.nrm))) {
+        if ((!fm.nrm || toon_who) && !(R[0x17] & 1) && (toon_all() || toon_force || (toon_only_nrm && !toon_none && toon_who && fm.nrm) || tp_only)) {
             if (!nf_sun) {
                 float sx = -0.146f, sy = -0.862f, sz = 0.485f;
                 uint32_t b = psp_l32(0x08A7E278u);
@@ -6202,11 +6249,13 @@ static void primitive_one(uint32_t arg) {
     cap_face_prim = false;
     if ((cap_on || pnl_on) && fig_now) { int m = -1, f = 0; cap_face_prim = tpart(&m, &f) >= 0 && f == 6; }
     prim_mat = -1; prim_blink = false;
-    if (patch_char_textures.val && psp_tex_matid && toon_who && (!toon_only_nrm || fm.nrm) && d3 && fm.wt && texture) { int mt = -1, fl = 0; if (tpart(&mt, &fl) >= 0 && mt >= 0) { prim_mat = mt; prim_blink = fl == 6 && !cap_on && (toon_eyes || blink_now(toon_who - 1)); } }
+    bool mixed = toon_only_nrm && toon_who && !fm.nrm && d3 && fm.wt && texture, tp_only = false;   // no cel on this model: own material textures and ramps of a mod still apply
+    if (patch_char_textures.val && psp_tex_matid && toon_who && (!toon_only_nrm || fm.nrm || mixed) && d3 && fm.wt && texture) { int mt = -1, fl = 0; if (tpart(&mt, &fl) >= 0 && mt >= 0) { if (!mixed) { prim_mat = mt; prim_blink = fl == 6 && !cap_on && (toon_eyes || blink_now(toon_who - 1)); } else if (mat_own(mt)) prim_mat = mt; } }
+    if (mixed && !toon_none) { int mt = -1, fl = 0; tp_only = tpart(&mt, &fl) >= 0 && mt >= 0 && (toon_tpal(toon_last_hdr, mt) >> 16 & 0xFF); }
     pqk(2);
     if (d3 && !split_now && !cap_zoom && !rm_zoom && !pnl_on && fb().width >= 480) atm_note(n);
     pqk(3);
-    if (d3 && fm.wt && (!fm.nrm || toon_who) && texture && !(R[0x17] & 1) && glr_enabled() && fb().width >= 480 && (toon_all() || toon_force || (toon_only_nrm && !toon_none && toon_who && fm.nrm))) {   // BT3 models carry normals
+    if (d3 && fm.wt && (!fm.nrm || toon_who) && texture && !(R[0x17] & 1) && glr_enabled() && fb().width >= 480 && (toon_all() || toon_force || (toon_only_nrm && !toon_none && toon_who && fm.nrm) || tp_only)) {   // BT3 models carry normals
         float sx = -0.146f, sy = -0.862f, sz = 0.485f; int sun_src = 0;
         uint32_t b = psp_ge_ram.sun_b;
         if (b && b < 0x10000000u) {
@@ -6284,7 +6333,7 @@ static void primitive_one(uint32_t arg) {
     // battle (attack darkening; byte "battle active" 0x08B4E688): menu backgrounds keep their shape
     if (corr2d && patch_fit_full.val && n >= 2 && n <= 4096 && (!texture || ((R[0x21] & 1) && psp_ge_ram_b688())) && full_screen_2d(fm, n)) corr2d = false;
     view2d_on = !d3 && split_now && !split_hud && !hud_code && !(n >= 2 && n <= 4096 && full_screen_2d(fm, n));
-    touch2d = !d3 && (corr2d || ke2 != 1.0f || (hud_code && split_now) || view2d_on);
+    touch2d = !d3 && (corr2d || ke2 != 1.0f || (hud_code && (split_now || (hud_code & 7) == 7)) || view2d_on);
     }
     if (type == 6) {
         for (int i = 0; i + 1 < n; i += 2) {
@@ -7928,7 +7977,8 @@ static void psp_gpu_cmd_(int c, uint32_t arg) {
             if (cap_map) { float sh = 480.0f * 152.0f / 300.0f; cap_sx0 = 0; cap_sx1 = 480; cap_sy0 = (272.0f - sh) * 0.5f; cap_sy1 = cap_sy0 + sh; }
         }
         else if (tag == 0xEC) { if (cap_dg) { printf("render: diag fin de la captura (%d primitivas registradas)\n", cap_dg_n); fflush(stdout); cap_dg_post = 0; } if (cap_on) { psp_gpu_flush_by(PC_VDEST, __LINE__); float ke = (float)scale_int(); bool fok = cap_face[2] - cap_face[0] >= 8.0f && cap_face[3] - cap_face[1] >= 8.0f; if (!fok && pnl_face_age <= 3 && pnl_face_last[2] - pnl_face_last[0] >= 8.0f) { memcpy(cap_face, pnl_face_last, sizeof cap_face); fok = true; } for (int k = 0; k < 4; k++) cap_out_face[k] = fok ? ((k & 1 ? cap_face[k] - cap_ry : cap_face[k] - cap_rx) * cap_kz * ke) : -1.0f; glr_cap_read(); cap_zoom = false; } else { std::lock_guard<std::mutex> g(cap_mx); cap_out.clear(); cap_done_tag = cap_tag; cap_ready = true; } cap_on = false; cap_map = false; }
-        else if (tag == 0xE4) { toon_tint = 0; toon_who = 0; toon_aura = 0; toon_dmg1 = false; toon_eyes = false; toon_only_nrm = false; toon_none = false; toon_force = false; }
+        else if (tag == 0xFE) toon_kai = (arg & 0xFF) << 24;
+        else if (tag == 0xE4) { toon_tint = 0; toon_kai = 0; toon_who = 0; toon_aura = 0; toon_dmg1 = false; toon_eyes = false; toon_only_nrm = false; toon_none = false; toon_force = false; }
         else if (tag == 0xE5 || tag == 0xE6) { toon_aura = tag == 0xE5; static int al = 0; if (al < 2 && toon_aura) { al++; printf("cel: marca de aura en la lista\n"); } }   // a fighter's aura (wrapper on 0x088B5CD0): no effects light
         return;
     }
@@ -8707,6 +8757,7 @@ static bool gr_try_grp(TexState& e, float sw, float sh, float tw, float th, bool
         P[204] = (float)(toon_tint & 0xFFFF); P[205] = (float)(toon_tint >> 16); P[206] = (float)(toon_tp & 0xFFFF); P[207] = (float)(toon_tp >> 16);
         gr_cs[0]++;
     }
+    P[187] = tf_ ? (float)(toon_kai >> 24) : 0.0f;   // Kaio-ken red without cel (k46.w)
     uint32_t base = gr_nv;
     P[184] = (float)base; P[185] = (float)g->slot; P[186] = (float)nf_bt_off;
     gr_nv += g->nu;
@@ -8767,7 +8818,7 @@ static bool gr_try_grp(TexState& e, float sw, float sh, float tw, float th, bool
     t.cls = 2; t.col_flat = 0; t.signature = 0;
     t.toon = tt; t.fig = tf_; t.glow = tf_ ? glow_now : 0;
     memcpy(t.lv, toon_lv, sizeof(t.lv));
-    t.tint = tt ? toon_tint : 0; t.grp = tt ? toon_grp : 0; t.tp = tt ? toon_tp : 0; t.who = (uint8_t)(tt || tf_ ? toon_who : 0); t.aura = (uint8_t)toon_aura; t.face = (uint8_t)(tt ? toon_face : 0);
+    t.tint = tt ? toon_tint : 0; t.kai = tf_ ? toon_kai : 0; t.grp = tt ? toon_grp : 0; t.tp = tt ? toon_tp : 0; t.who = (uint8_t)(tt || tf_ ? toon_who : 0); t.aura = (uint8_t)toon_aura; t.face = (uint8_t)(tt ? toon_face : 0);
     t.d3 = 1; t.vh = view_hash; memcpy(t.up, view_up, sizeof(t.up));
     memcpy(t.vi, view_inv, sizeof(t.vi)); memcpy(t.eye, proj_eye, sizeof(t.eye)); t.sv = (uint8_t)split_now; t.wsf = (uint8_t)surf_now; t.back = (uint8_t)ef_now;
     t.x0 = (int)base; t.x1 = (int)g->nu; t.y0 = (int)ib; t.y1 = (int)ni;

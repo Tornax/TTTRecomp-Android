@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-# Everything unlocked from the start: the EBOOT list of locked characters is emptied and the menu counts of the overlays
-# cover every entry (24_18, 32_20, 48_30, 56_38). Usage: patch_unlock.py [--undo]
+# Menu counts of the overlays cover every entry (24_18, 32_20, 48_30, 56_38): the character list marker and the map Random index.
+# The unlocks are not patched: the main menu code (losijue30s) unlocks everything in the loaded game. Usage: patch_unlock.py [--undo]
 import os, shutil, struct, sys
 
 D = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'game')
-EB = 'EBOOT.OLD'
-LOCKED = [(0x08A7F710, bytes.fromhex('0b111516171e1f20212324' '2a2b2c2d2e2f35363738' '3f4243')), (0x08A7F729, b'\x45')]
 OVL = {
     '24_18.elf': [(0x08A81B88, 0x3405000A, 0x34050024), (0x08A81BAC, 0x34040009, 0x34040023), (0x08A82A6C, 0x3408002F, 0x34080063),
                   (0x08A82AE0, 0x3415002F, 0x34150063), (0x08A831D8, 0x3409002F, 0x34090063)],
@@ -28,7 +26,7 @@ def ovl_off(d, va):
 
 
 def files():
-    out = [(EB, None)] + [(EB + '.60', None)] * os.path.exists(os.path.join(D, EB + '.60'))
+    out = []
     for n in OVL:
         out.append(('overlays/' + n, n))
         if os.path.exists(os.path.join(D, 'overlays', n + '.60')):
@@ -49,18 +47,11 @@ for rel, ov in files():
     if not os.path.exists(p + '.desbloqueo'):
         shutil.copy2(p, p + '.desbloqueo')
     d = bytearray(open(p + '.desbloqueo', 'rb').read())
-    if ov is None:
-        for va, old in LOCKED:
-            o = va - 0x08804040 + 0x1018
-            if d[o:o + len(old)] != old:
-                raise SystemExit('%s: lista de bloqueados distinta en 0x%08X' % (rel, va))
-            d[o:o + len(old)] = b'\xff' * len(old)
-    else:
-        for va, old, new in OVL[ov]:
-            o = ovl_off(d, va)
-            w = struct.unpack_from('<I', d, o)[0]
-            if w != old:
-                raise SystemExit('%s: en 0x%08X esperaba %08X y hay %08X' % (rel, va, old, w))
-            struct.pack_into('<I', d, o, new)
+    for va, old, new in OVL[ov]:
+        o = ovl_off(d, va)
+        w = struct.unpack_from('<I', d, o)[0]
+        if w != old:
+            raise SystemExit('%s: en 0x%08X esperaba %08X y hay %08X' % (rel, va, old, w))
+        struct.pack_into('<I', d, o, new)
     open(p, 'wb').write(d)
-    print('%s: desbloqueado' % rel)
+    print('%s: conteos del menu ampliados' % rel)

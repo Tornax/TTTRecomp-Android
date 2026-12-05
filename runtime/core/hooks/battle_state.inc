@@ -46,9 +46,11 @@ extern uint32_t psp_story_field_vb;
 static uint32_t walker_vb = 0xFFFFFF00u, anim_vb = 0xFFFFFF00u;
 static bool guest_ptr(uint32_t p) { return p >= 0x08800000u && p < 0x10000000u; }
 // clash events (beam, rush and the others of the manager 0x0893BD50): its state word is not 0
+// struggle remap only for the clashes that mash; the aerial clash (states 0xB..0xD) asks for the real face buttons
 int psp_input_clash() {
     uint32_t t = psp_l32(0x08A7DBC8u);
-    return guest_ptr(t) && psp_l32(t + 0x40) != 0;
+    uint32_t st = guest_ptr(t) ? psp_l32(t + 0x40) : 0;
+    return st != 0 && (st < 0xB || st > 0xD);
 }
 // distance from the local fighter to the nearest active fighter of the other team (entity position +0x950)
 float psp_input_grab_dist() {
@@ -81,12 +83,23 @@ static void prompt_note(const Ctx& c, uint32_t dir, int k) {
     if (prompt_log < 0) { const char* e = getenv("TTT_INPUT_LOG"); prompt_log = e ? atoi(e) : 0; }
     if (k < 0 || k > 3) k = 0;
     uint32_t vb = psp_l32(0x08A78E14u);
-    if (dir == 0x089D82A0u && c.r[31] == 0x089D88CCu && guest_ptr(c.r[29])) {
+    // every caller passes the codes in a2 (0x089D88CC direction lists, 0x089D87BC one technique code + 0x47, 0x089D4460 other HUDs)
+    if (dir == 0x089D82A0u && c.r[31] != 0x089D88CCu && c.r[31] != 0x089D87BCu) {
+        static int ot_logs = 0;
+        if (ot_logs < 20 && guest_ptr(c.r[6])) { ot_logs++; printf("aviso: otra lista desde 0x%08X, %d codigos, primero 0x%X\n", c.r[31], (int)c.r[5], (int)c.r[5] > 0 ? psp_l32(c.r[6]) : 0); }
+    }
+    else if (dir == 0x089D82A0u && guest_ptr(c.r[6]) && (int)c.r[5] > 0) {
         int n = (int)c.r[5] > 12 ? 12 : (int)c.r[5], codes[12];
-        for (int i = 0; i < n; i++) codes[i] = (int)psp_l32(c.r[29] + 0x9C + 4 * i);
+        for (int i = 0; i < n; i++) codes[i] = (int)psp_l32(c.r[6] + 4 * i);
         if (vb - prompt_seen_vb[k] > 4u || n != prompt_n[k] || memcmp(codes, prompt_codes[k], sizeof(int) * n)) { memcpy(prompt_codes[k], codes, sizeof(int) * n); prompt_n[k] = n; prompt_serial[k]++;
             static int pk_logs = 0;
-            if (k && pk_logs < 10) { pk_logs++; printf("local: prompt del jugador %d, %d codigos, primero 0x%X\n", k + 1, n, n ? codes[0] : 0); } }
+            if (pk_logs < 60) {
+                pk_logs++;
+                bool fo = false;
+                for (int i = 0; i < n; i++) fo |= codes[i] >= 0x10 && codes[i] <= 0x13;
+                printf("aviso: botones del jugador %d desde 0x%08X, %d codigos %X %X %X %X %X, respuesta con carga %s, vb %u\n", k + 1, c.r[31], n,
+                       codes[0], n > 1 ? codes[1] : 0, n > 2 ? codes[2] : 0, n > 3 ? codes[3] : 0, n > 4 ? codes[4] : 0, fo ? "si" : "no", vb);
+            } }
         prompt_seen_vb[k] = vb;
     }
     if (!prompt_log || k) return;

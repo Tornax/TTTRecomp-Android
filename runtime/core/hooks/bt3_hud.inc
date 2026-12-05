@@ -403,8 +403,10 @@ static void bh_face(const Ctx& c, uint32_t o, int side) {
         if (logs++ < 4) printf("hud bt3: retrato lado %d recortado %dx%d (textura %dx%d) escala %.3f, silueta alfa maximo %u\n", side, OW, OH, W, H, k, mmax);
     }
     BhTex t{f.buf[f.cur], f.w, f.h};
+    float kt = kai_tint(psp_l32(o + 0x6C));
     bh_begin();
-    bh_quad(&t, f.uv[0], f.uv[1], f.uv[2], f.uv[3], g[0], g[1], g[2], g[3], col);
+    bh_quad(&t, f.uv[0], f.uv[1], f.uv[2], f.uv[3], g[0], g[1], g[2], g[3], kt > 0 ? kai_col_mul(col, kt) : col);
+    if (kt > 0) bh_quad(&t, f.uv[0], f.uv[1], f.uv[2], f.uv[3], g[0], g[1], g[2], g[3], kai_col_add(col, kt), true);   // Kaio-ken red
     bh_end();
 }
 

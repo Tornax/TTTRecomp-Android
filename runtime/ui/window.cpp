@@ -16,6 +16,7 @@ static std::vector<uint32_t> lienzo((size_t)480 * 272);
 static int lien_w = 480, lien_h = 272;
 static uint32_t* pixeles = lienzo.data();
 static int escala = 2;
+int psp_scale_refine(const char* vendor, const char* renderer);
 static bool abierta = false;
 
 #ifdef _WIN32
@@ -240,6 +241,8 @@ static bool gl_recursos() {
 static void osk_dibujar(int dx, int dy, int dw, int dh);
 static void ov_draw(int cw, int ch);
 static void fps_draw(int cw, int ch);
+static void ck_draw(int cw, int ch);
+static void ck_key(WPARAM w);
 static int busy_now();
 static void busy_dibujar(int dx, int dy, int dw, int dh);
 
@@ -433,6 +436,7 @@ static void dibujar_tramo(int cw, int ch, GLuint fuente, float t0, float t1, boo
     if (busy) busy_dibujar(dx, dy, dw, dh);
     if (osk) osk_dibujar(dx, dy, dw, dh);
     if (osk) fps_draw(cw, ch);
+    if (osk) ck_draw(cw, ch);
     if (osk) ov_draw(cw, ch);
 }
 
@@ -866,6 +870,7 @@ static void busy_dibujar(int dx, int dy, int dw, int dh) {
 extern std::atomic<int> psp_dbg_ko;
 extern std::atomic<int> psp_dbg_freeze;
 extern std::atomic<int> psp_dbg_planet;
+extern uint32_t psp_afx_dbg[4];
 #include "input/input.h"
 void psp_disc_reload_request();
 void psp_gpu_vtx_toggle();
@@ -919,6 +924,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     if (osk_activo && m == WM_KEYDOWN && w == VK_ESCAPE) { osk_tecla(27); return 0; }
+    if (m == WM_KEYDOWN && !(l & 0x40000000)) ck_key(w);   // main menu code (not the key repeat)
     { LRESULT r; if (menu_proc(h, m, w, l, &r)) return r; }
     if (m == WM_DESTROY || m == WM_CLOSE) { input_shortcuts_restore(); abierta = false; PostQuitMessage(0); return 0; }
     {   // title bar drag moved by hand: the Windows move loop would stop the game while the button is held (TTT_DRAG_FAST=0: old)
@@ -1034,10 +1040,6 @@ static void leer_teclado() {
     bool scrk = (GetAsyncKeyState(VK_SCROLL) & 0x8000) != 0;
     if (dbg_keys && scrk && !scr_antes && GetForegroundWindow() == ventana) psp_gpu_mt_toggle();
     scr_antes = scrk;
-    static bool f8_antes = false;
-    bool f8 = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
-    if (dbg_keys && f8 && !f8_antes) { depurar_var = !depurar_var; printf("vista de nivel de detalle: %d\n", depurar_var); fflush(stdout); }
-    f8_antes = f8;
     static bool f7_antes = false;
     bool f7 = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
     if (dbg_keys && f7 && !f7_antes) {
@@ -1052,7 +1054,7 @@ static void leer_teclado() {
     f5_antes = f5;
     static bool f2_antes = false;
     bool f2 = (GetAsyncKeyState(VK_F2) & 0x8000) != 0;
-    if (dbg_keys && f2 && !f2_antes) { if (GetAsyncKeyState(VK_CONTROL) & 0x8000) { pos_pedida = true; printf("busqueda de posicion pedida\n"); fflush(stdout); } else if (!ov_open && !psp_net_live()) ov_pend = [] { ov_tab_set(5); }; }
+    if (dbg_keys && f2 && !f2_antes) { if (GetAsyncKeyState(VK_CONTROL) & 0x8000) { pos_pedida = true; printf("busqueda de posicion pedida\n"); fflush(stdout); } else if (!ov_open && !psp_net_live()) ov_pend = [] { ov_tab_set(OV_TAB_DEV); }; }
     f2_antes = f2;
     static bool f4_antes = false;
     bool f4 = (GetAsyncKeyState(VK_F4) & 0x8000) != 0;
@@ -1084,6 +1086,21 @@ static void leer_teclado() {
     bool f6 = (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
     if (dbg_keys && f6 && !f6_antes) { sesgo_idx = (sesgo_idx + 1) % 4; printf("sesgo de lod: paso %d\n", (int)sesgo_idx); fflush(stdout); }
     f6_antes = f6;
+    {   // Ctrl+1..4 (TTT_DEBUG): cycle the animation event effects on the first fighter (impact frame, outline, trail, metallic)
+        static bool k_antes[4];
+        static const uint32_t CYC[4][4] = {{0x01FFFFFFu, 0x01FF2020u, 0x01000000u, 0}, {0x01000000u, 0x01FF8800u, 0, 0}, {0x01000000u, 0x014080FFu, 0, 0}, {0x01000000u, 0x01FFC830u, 0, 0}};
+        static int k_idx[4] = {-1, -1, -1, -1};
+        for (int k = 0; k < 4; k++) {
+            bool d = ctrl && (GetAsyncKeyState('1' + k) & 0x8000) != 0 && GetForegroundWindow() == ventana;
+            if (dbg_keys && d && !k_antes[k]) {
+                int m = k == 0 ? 4 : 3;
+                k_idx[k] = (k_idx[k] + 1) % m;
+                psp_afx_dbg[k] = CYC[k][k_idx[k]];
+                printf("efectos: prueba Ctrl+%d, efecto %d valor %08X\n", k + 1, k, (unsigned)psp_afx_dbg[k]); fflush(stdout);
+            }
+            k_antes[k] = d;
+        }
+    }
     static bool rl_antes = false;
     bool rl = ctrl && (GetAsyncKeyState('R') & 0x8000) != 0 && GetForegroundWindow() == ventana;
     if (dbg_keys && rl && !rl_antes) { psp_disc_reload_request(); printf("recarga: pedida (Ctrl+R)\n"); fflush(stdout); }
@@ -1144,10 +1161,18 @@ bool psp_window_init(int esc) {
     {   // TTT_GL=0 vuelve al blit por GDI
         const char* e = getenv("TTT_GL");
         if (!e || atoi(e) != 0) usar_gl = gl_init(ventana) && gl_recursos();
+        if (usar_gl) escala = psp_scale_refine((const char*)glGetString(GL_VENDOR), (const char*)glGetString(GL_RENDERER));
         if (!usar_gl) printf("gl: presentacion por GDI\n");
     }
     timeBeginPeriod(1);   // sin esto Sleep redondea a 15.6 ms y el ritmo se queda en 32 fps
     settings_load();
+    {   // without OpenGL 3.3 the image is drawn by the CPU: the player is told once, before the game starts
+        const char* e = getenv("TTT_GL");
+        if (!usar_gl && (!e || atoi(e) != 0))
+            MessageBoxW(nullptr, psp_window_language() == 3 ? L"Tu tarjeta gráfica no es compatible con OpenGL 3.3, que el juego necesita.\n\nEl juego abrirá, pero irá muy lento. Actualiza el driver de tu tarjeta gráfica; si ya está al día, tu equipo no cumple los requisitos mínimos."
+                                                 : L"Your graphics card does not support OpenGL 3.3, which the game needs.\n\nThe game will open but run very slowly. Update your graphics driver; if it is already up to date, your PC does not meet the minimum requirements.",
+                        L"TTTRecomp", MB_OK | MB_ICONWARNING);
+    }
     ShowWindow(ventana, SW_SHOW);
     if (saved_fullscreen) alternar_completa();
     input_init();
@@ -1360,12 +1385,12 @@ double psp_window_aspect() {
 uint32_t psp_window_buttons() { return osk_reciente() || txt_kb() ? 0u : botones; }
 int psp_window_language() { return language; }
 void psp_window_rumble(float fuerte, float debil, int ms) { rumble_request(fuerte, debil, ms); }
-// local multiplayer: to player k's own pad, only while he plays with it; player 1 before claiming a device keeps the old way
-void psp_window_rumble_player(int k, float fuerte, float debil, int ms) {
-    if (local_players() < 2 || (k == 0 && player_pads == 0)) { if (k <= 0) rumble_request(fuerte, debil, ms); return; }
-    if (k < 0 || k > 3) return;
+// BT3 rumble: k -1 the single local pad, k >= 0 local player k; replaces the strength, stops ms after the last call
+void psp_window_rumble_set(int k, float fuerte, float debil, int ms) {
+    if (k < 0 || local_players() < 2 || (k == 0 && player_pads == 0)) { if (k <= 0) rumble_set(fuerte, debil, ms); return; }
+    if (k > 3) return;
     int pd = local_pad_dev(k);
-    if (pd >= 0 && pl_mode[k] == 1) rumble_request_dev(pd, fuerte, debil, ms);
+    if (pd >= 0 && pl_mode[k] == 1) rumble_set_dev(pd, fuerte, debil, ms);
 }
 void psp_window_stick(uint8_t* x, uint8_t* y) { *x = stick_x; *y = stick_y; }
 bool psp_window_report_requested() { bool p = informe_pedido; informe_pedido = false; return p; }
@@ -1435,7 +1460,7 @@ void psp_window_lat(int, int) {}
 int psp_window_language() { return 1; }
 void psp_window_busy(int, int, int) {}
 void psp_window_rumble(float, float, int) {}
-void psp_window_rumble_player(int, float, float, int) {}
+void psp_window_rumble_set(int, float, float, int) {}
 void psp_window_stick(uint8_t* x, uint8_t* y) { *x = 128; *y = 128; }
 int psp_input_local(int, uint32_t*, uint8_t*, uint8_t*) { return 1; }
 bool psp_window_report_requested() { return false; }

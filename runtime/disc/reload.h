@@ -34,6 +34,28 @@ static void rl_watch(std::string root) {
     }
     CloseHandle(h);
 }
+static void lx_watch(std::string root) {   // any change under assets/ (not cache/) while the port runs drops the folder index
+    std::wstring w = to_utf16(root);
+    HANDLE h = CreateFileW(w.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    std::vector<DWORD> buf(4096);
+    bool done = false;
+    while (!done) {
+        DWORD got = 0;
+        if (!ReadDirectoryChangesW(h, buf.data(), (DWORD)(buf.size() * 4), TRUE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+                                   FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE, &got, nullptr, nullptr)) break;
+        if (!got) { lx_drop("demasiados cambios en assets"); break; }
+        const uint8_t* p = (const uint8_t*)buf.data();
+        for (;;) {
+            const FILE_NOTIFY_INFORMATION* fi = (const FILE_NOTIFY_INFORMATION*)p;
+            std::string l = lower(to_utf8(std::wstring(fi->FileName, fi->FileNameLength / 2).c_str()));
+            if (l.compare(0, 5, "cache") != 0) { lx_drop(("cambio en assets/" + l).c_str()); done = true; break; }
+            if (!fi->NextEntryOffset) break;
+            p += fi->NextEntryOffset;
+        }
+    }
+    CloseHandle(h);
+}
 #endif
 
 static void rl_start() {
@@ -42,6 +64,7 @@ static void rl_start() {
     at3_reg.reserve(at3_reg.size() + 4096);
 #ifdef _WIN32
     std::thread(rl_watch, disc_dir + "/Packfile").detach();
+    if (!lx_root.empty()) std::thread(lx_watch, disc_dir).detach();
     if (mod_enabled && !mods_root_global.empty()) std::thread(rl_watch, mods_root_global).detach();
 #endif
 }

@@ -229,6 +229,24 @@ static uint32_t cr_desc(uint32_t lang) {
 // wheel order of the 8 items: the Character Reference (7) right before Options (6)
 static const int CR_ORD[8] = {0, 1, 2, 3, 4, 5, 7, 6};
 static int cr_ordpos(int v) { for (int i = 0; i < 8; i++) if (CR_ORD[i] == v) return i; return 0; }
+void psp_mm_icons(int sel);
+void psp_cheat_menu();
+int psp_cheat_take();
+void psp_cheat_done();
+// main menu code: every character (originals and roster numbers) and map of the loaded game unlocked
+static void ck_unlock() {
+    uint32_t s = psp_l32(0x08A7F708u);
+    if (s < 0x08800000u || s >= 0x10000000u) return;
+    int n = 0;
+    for (uint32_t id = 0; id < 256; id++) {
+        if (id >= (uint32_t)RO_RANDOM && !ro_valid(id)) continue;
+        uint32_t a = s + 0x184 + (id >> 5) * 4, bit = 1u << (id & 31);
+        if (!(psp_l32(a) & bit)) { psp_s32(a, psp_l32(a) | bit); n++; }
+    }
+    psp_s32(s + 0x21A4, 0xFFFFFFFFu);
+    printf("clave: todo desbloqueado en la partida cargada (%d personajes nuevos, mapas)\n", n);
+    psp_cheat_done();
+}
 static bool cr_menu_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
     if (dir == 0x089BFDF4u) {   // main menu list object (0x08A83220): one more word for the 8th holder
         if (c.r[4] == 0xA4u && c.r[31] != 0x08A83224u && cr_on()) { static int lg = 0; if (lg++ < 10) printf("cr: reserva de 0xA4 bytes desde ra 0x%08X (no es la lista del menu principal)\n", c.r[31]); }
@@ -283,6 +301,9 @@ static bool cr_menu_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
         return false;
     }
     if (dir == 0x08A81DC0u) {   // main menu input: blocked while the screen is open; confirm on item 7 opens it
+        psp_cheat_menu();
+        if (psp_cheat_take()) ck_unlock();
+        { uint32_t ml = psp_l32(c.r[4] + 0x94), mr = ml ? psp_l32(ml + 0x70) : 8, mv = mr < 8 ? psp_l32(ml + 0x74 + 4 * mr) : 8; psp_mm_icons(mv < 8 ? (int)mv : -1); }   // BT3 icons mod: the item under the cursor
         if (cr_w || cr_want) return true;
         uint32_t w = c.r[4], L = psp_l32(w + 0x94);
         if (!cr_on() || !L || !cr_mm_ready(c, w) || psp_l8(w + 0x90)) return false;

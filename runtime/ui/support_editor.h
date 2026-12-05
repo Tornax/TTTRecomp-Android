@@ -7,7 +7,7 @@ struct SpItem { int id = 0; std::string name, src; bool pak = false, saved = fal
 struct SpThumb { HBITMAP b = nullptr; int w = 0, h = 0; };
 static std::vector<SpItem> sp_items;
 static std::vector<int> sp_rows, sp_ids;   // list rows: id or -10 - group; ID box entries
-static std::map<int, std::string> sp_callers, sp_others;   // id -> characters of the installed mods that call it; id -> another mod with it
+static std::map<int, std::string> sp_callers, sp_others, sp_other_names;   // id -> characters of the installed mods that call it; id -> another mod with it
 static std::map<std::string, SpThumb> sp_thumbs;
 static std::wstring sp_filter;
 static HWND sp_list = nullptr;
@@ -134,9 +134,10 @@ static void sp_draw_thumb(HDC dc, int id, int x, int y, int w, int h) {
 }
 
 // characters of the installed mods whose blast param calls an extra character id (color_1, one or two folder levels)
+static std::string sp_base_name(const std::string& p, bool pak);
 static void sp_scan() {
     sp_scanned = true;
-    sp_callers.clear(); sp_others.clear();
+    sp_callers.clear(); sp_others.clear(); sp_other_names.clear();
     std::error_code ec;
     auto blast = [&](const std::filesystem::path& ch, const std::string& who) {
         std::vector<uint8_t> d;
@@ -163,7 +164,11 @@ static void sp_scan() {
         for (auto& e : std::filesystem::directory_iterator(m.path() / "Packfile" / "Extra_Characters", ec)) {
             std::string n = e.path().filename().u8string();
             int id = 0;
-            if (n.size() > 2 && n[0] == '0' && (n[1] == 'x' || n[1] == 'X') && sscanf(n.c_str() + 2, "%x", &id) == 1 && id >= 0x100) sp_others[id] = mod;
+            if (n.size() > 2 && n[0] == '0' && (n[1] == 'x' || n[1] == 'X') && sscanf(n.c_str() + 2, "%x", &id) == 1 && id >= 0x100) {
+                std::string low = n; for (auto& ch : low) ch = (char)tolower((unsigned char)ch);
+                sp_others[id] = mod;
+                sp_other_names[id] = sp_base_name(n, low.size() > 4 && !low.compare(low.size() - 4, 4, ".pak"));
+            }
         }
     }
 }
@@ -475,4 +480,16 @@ static void sp_paint(HDC dc) {
     auto o = sp_others.find(sp_sel);
     if (o != sp_others.end()) row(L"Also in", mw_w(o->second) + L" (the mod with higher priority wins)", SP_X + 150);
     SelectObject(dc, op); DeleteObject(line); DeleteObject(sep);
+}
+// the parameters editor's partner lists: the supports of this mod and of the installed mods, by id
+static void sp_extra_opts(std::vector<std::pair<int, std::wstring>>& out) {
+    if (!sp_scanned) sp_scan();
+    std::map<int, std::wstring> m;
+    for (auto& o : sp_others) {
+        auto n = sp_other_names.find(o.first);
+        std::wstring t = n != sp_other_names.end() && !n->second.empty() ? mw_w(n->second) : o.first < SP_END ? mw_w(SP_NAMES[o.first - SP_FIRST]) : L"Support";
+        m[o.first] = t + L"  (" + sp_hex(o.first) + L", " + mw_w(o.second) + L")";
+    }
+    for (auto& s : sp_items) m[s.id] = sp_name(s.id) + L"  (" + sp_hex(s.id) + L", this mod)";
+    for (auto& e : m) out.push_back(e);
 }

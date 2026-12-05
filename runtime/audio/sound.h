@@ -860,7 +860,6 @@ static bool snd_hle(Ctx& c, const char* n, uint32_t* out) {
             for (int i = 0; i < SAS_VOICES; i++) if (s->v[i].type && !s->v[i].end && s->v[i].env_state) live++;
             sfx_log(*v, k, c.r[29], live, c.r[16]);
             snd_log_voice(v->type == 4 ? "keyOn wav" : "keyOn", a0, k, v->addr, v->size, (uint32_t)(v->type == 4 ? v->wav : v->pitch));
-            psp_sfx_hook(v->addr, v->size, c.r[31]);
             sas_src(*v, c);
             if (lip_voice[k]) { psp_lip_shout_off(lip_voice[k]); lip_voice[k] = 0; }
             {   // battle sound of a fighter (queue entry in s4, EBOOT_TTT 113.1): its shouts move the mouth
