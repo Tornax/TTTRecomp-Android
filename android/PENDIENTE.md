@@ -106,8 +106,9 @@ Merge de origin/main a53eed8 (44 commits: dibujos residentes en GPU con transfor
       `TTT_GL_EARLY_FLUSH=0` no ahorra GPU. `TTT_GPU_RES`, `TTT_NATIVE_FIGHTERS` y `TTT_GL_EARLY_FLUSH` se releen con `TTT_AB`.
 - [x] Zink: combate con capturas bien (las franjas negras arriba en las capturas son de xshot en este X11: salen igual con
       el runtime de antes del merge, comprobado). Mismos 30 avisos de stencil que antes.
-- [ ] Parches para upstream `outline_fix` y `map_light_far_fix`: ya no aplican sobre a53eed8 (upstream sigue sin calcular el
-      ajuste del contorno sin cel): rehacerlos. `vfpu_fp_contract` y `ambush60_fix` aplican.
+- [x] Parches para upstream `outline_fix` y `map_light_far_fix`: rehechos juntos (comparten `ol_fit_cpu`/`ol_fit_gv`) en
+      `android/upstream/outline_map_light_fix.patch`, aplica limpio sobre e0ce858 = v1.1.0 (2026-12-05). Los viejos y
+      `bar_name_fix` (sustituido por upstream) borrados. `vfpu_fp_contract` y `ambush60_fix` aplican.
 - [ ] Teléfono: APK del merge (ver fecha en la conversación). Comprobar fps, «hilo GE», líneas `gpu_res:`/`nativo:`,
       `gl: error` (debe haber 0), luchadores/sombras/contornos, selección BT3, y que el picado/emboscada sigan bien.
 
@@ -220,7 +221,7 @@ El usuario prefiere terminarla del todo, pensando en un posible modo de 120 fps.
       `TTT_TP_EVERY=1` registra cada tick (por defecto cada 3).
       Herramienta nueva en `tp_diag.inc`: `TTT_TP_LOG=2` registra cada escritura del juego que mueve o gira a un luchador en
       45/96-99 con su pc, función y últimas llamadas (gancho en `psp_st_slow` y `psp_fn_count_slow`). Quitar `tp_diag.inc`, su
-      llamada, el include y los ganchos (`step_census.inc`, `traces.inc`) al cerrar el tema.
+      llamada, el include y los ganchos (`step_census.inc`, `traces.inc`) al cerrar el tema. **Quitado el 2026-12-05.**
 - [ ] Nombre del rival sobre su barra pequeña: arreglado, falta verlo en el teléfono (con upstream llega su propio arreglo).
 - [ ] Volver de segundo plano con el juego vivo (registro `ciclo:`): en el último registro el sistema cerró la app.
 - [ ] Mando Bluetooth genérico del usuario (`gamecontrollerdb.txt`, `input: mapeo supuesto`).

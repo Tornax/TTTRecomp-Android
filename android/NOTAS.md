@@ -51,8 +51,8 @@ Otras conclusiones de esa prueba:
 
 ## PR para el repo original (MarquitoK/TTTRecomp)
 
-Parche aislado, solo el arreglo del contorno, contra el `HEAD` del repo: `android/upstream/outline_fix.patch`
-(probado: aplica limpio sobre `HEAD`). No incluye nada del port a Android. No se ha enviado: el usuario decide.
+Parche aislado, el arreglo del contorno junto con el de la luz de ki del mapa (comparten código), contra upstream v1.1.0
+(e0ce858): `android/upstream/outline_map_light_fix.patch` (rehecho el 2026-12-05; aplica limpio). No incluye nada del port a Android. No se ha enviado: el usuario decide.
 
 Título propuesto: **GL renderer: fighters lose their outline when cel shading is off**
 
@@ -70,7 +70,7 @@ Descripción propuesta:
 > Found while porting to Android (Adreno 830), and reproduced with Mesa (Zink over Turnip) in both GLES 3.2 and
 > desktop GL 4.6 core. I could not test it on Windows.
 
-Para mandarlo: fork del repo, rama nueva desde su `main`, `git apply android/upstream/outline_fix.patch`, commit y PR.
+Para mandarlo: fork del repo, rama nueva desde su `main`, `git apply android/upstream/outline_map_light_fix.patch`, commit y PR.
 Avisar en el PR de que no se probó en Windows.
 
 ## Sesión 2026-11-19 (tarde): menú, teclado, controles
@@ -216,7 +216,7 @@ profundidad; 30 cuadros en la intro del combate).
 ## Problemas del repo original para PR (MarquitoK/TTTRecomp)
 
 Cada uno por separado, contra el `main` del repo, sin nada del port:
-1. **Contorno de los luchadores en GL con `TTT_CEL=0`**: listo en `android/upstream/outline_fix.patch` (ver arriba).
+1. **Contorno de los luchadores en GL con `TTT_CEL=0`**: listo en `android/upstream/outline_map_light_fix.patch` (ver arriba).
 2. **El parche `hud_bt3` quita el círculo de fijación con el HUD clásico** (ver sesión 2026-11-20). Arreglo de verdad en
    el repo: aplicar esa entrada solo con el HUD BT3 (en el runtime, no en el paso de assets). No está preparado.
 3. **`getenv` en caminos calientes** del renderer (cada cuadro, por pasada/primitiva). En Windows el getenv del CRT también

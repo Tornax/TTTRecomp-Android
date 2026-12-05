@@ -2,10 +2,10 @@
 // libcurl, SHA-256, the GitHub and library secrets in a private file, the clipboard and the browser through SDL,
 // and the file pickers (Android's document picker; the result comes back on the window loop through lb_post).
 #include <curl/curl.h>
+#include "net/curl_ca.h"
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
-#include <dirent.h>
 
 #include "input/sdl_compat.h"   // GetTickCount, GetTickCount64
 static void Sleep(unsigned ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
@@ -72,28 +72,7 @@ static void lb_curl_common(CURL* c, const std::string& url) {
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
     curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
     curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 30L);
-#ifdef __ANDROID__
-    static std::string ca;   // Android's system CA store, as in net/online_curl.inc
-    static std::once_flag once;
-    std::call_once(once, [] {
-        for (const char* d : { "/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts" }) {
-            DIR* dir = opendir(d);
-            if (!dir) continue;
-            while (dirent* e = readdir(dir)) {
-                if (e->d_name[0] == '.') continue;
-                if (FILE* f = fopen((std::string(d) + "/" + e->d_name).c_str(), "rb")) {
-                    char b[4096]; size_t r;
-                    while ((r = fread(b, 1, sizeof(b), f)) > 0) ca.append(b, r);
-                    ca += "\n";
-                    fclose(f);
-                }
-            }
-            closedir(dir);
-            if (!ca.empty()) break;
-        }
-    });
-    if (!ca.empty()) { curl_blob b = { (void*)ca.data(), ca.size(), CURL_BLOB_NOCOPY }; curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &b); }
-#endif
+    ttt_curl_ca_set(c);   // Android's certificate store (net/curl_ca.h), shared with online play
 }
 // "Name: value\r\n" lines, as WinHTTP takes them
 static curl_slist* lb_curl_headers(const std::string& hdr) {

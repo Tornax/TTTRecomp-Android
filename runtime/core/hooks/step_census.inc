@@ -167,10 +167,7 @@ static bool st_plausible(uint32_t bits, float& f) {
     return bits == 0u || (a >= 1e-6f && a <= 1e6f);
 }
 
-static bool tp_st = false;   // temporary teleport diagnosis (tp_diag.inc, TTT_TP_LOG=2)
-static void tp_store(int size, uint32_t pc, uint32_t a, uint32_t v);
 uint32_t psp_st_slow(int size, uint32_t pc, uint32_t a, uint32_t v) {
-    if (tp_st) tp_store(size, pc, a, v);
     if (!battle_active()) { psp_st_on = false; return v; }
     if (pc < ST_LO || pc >= ST_HI) return v;
     if (aw_on > 0) aw_store(size, pc, a, v);

@@ -4,6 +4,12 @@
 // A WebSocket handle is shared by the thread that receives and the threads that send; libcurl allows one call at a
 // time on a handle, so every call takes OnWs::sm and the receive side never blocks inside libcurl (poll outside it).
 
+#include "net/curl_ca.h"
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <thread>
+
 struct OnWs {
     CURL* c = nullptr;
     curl_socket_t fd = CURL_SOCKET_BAD;
@@ -19,47 +25,12 @@ static std::string oc_origin(bool ws) {
     return s;
 }
 
-// Android has no CA bundle for OpenSSL to find on its own: the system store (one PEM per file, with a text dump after it
-// that the PEM reader skips) is joined once into a blob. The conscrypt APEX copy is the up to date one on Android 14+.
-static const std::string& oc_ca() {
-    static std::string ca;
-    static std::once_flag once;
-    std::call_once(once, [] {
-#ifdef __ANDROID__
-        for (const char* d : { "/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts" }) {
-            DIR* dir = opendir(d);
-            if (!dir) continue;
-            int n = 0;
-            while (dirent* e = readdir(dir)) {
-                if (e->d_name[0] == '.') continue;
-                std::string p = std::string(d) + "/" + e->d_name;
-                if (FILE* f = fopen(p.c_str(), "rb")) {
-                    char b[4096];
-                    size_t r;
-                    while ((r = fread(b, 1, sizeof(b), f)) > 0) ca.append(b, r);
-                    ca += "\n";
-                    fclose(f);
-                    n++;
-                }
-            }
-            closedir(dir);
-            if (n) { on_log("certificados del sistema: %d (%s)", n, d); break; }
-        }
-#endif
-    });
-    return ca;
-}
-
 static void oc_common(CURL* c, const std::string& url) {
     curl_easy_setopt(c, CURLOPT_URL, url.c_str());
     curl_easy_setopt(c, CURLOPT_USERAGENT, "TTTRecomp");
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 8L);
-    const std::string& ca = oc_ca();
-    if (!ca.empty()) {
-        curl_blob b = { (void*)ca.data(), ca.size(), CURL_BLOB_NOCOPY };
-        curl_easy_setopt(c, CURLOPT_CAINFO_BLOB, &b);
-    }
+    ttt_curl_ca_set(c);   // Android's certificate store (net/curl_ca.h)
 }
 
 struct OcSink { std::string* out; size_t cap; };
@@ -201,6 +172,8 @@ static HINTERNET on_http_init() {
     if (rc != CURLE_OK) return nullptr;
     curl_version_info_data* v = curl_version_info(CURLVERSION_NOW);
     on_log("libcurl %s (%s)", v ? v->version : "?", v && v->ssl_version ? v->ssl_version : "sin TLS");
+    const TttCurlCa& ca = ttt_curl_ca();
+    if (ca.files) on_log("certificados del sistema: %d (%s)", ca.files, ca.dir);
     return (HINTERNET)1;
 }
 
@@ -218,6 +191,17 @@ static void on_open_url(const std::string& url) {
 #ifdef TTT_SDL
     if (SDL_OpenURL(url.c_str()) == 0) return;
 #endif
-    std::string cmd = "xdg-open '" + url + "' >/dev/null 2>&1 &";
-    if (system(cmd.c_str()) != 0) on_log("no se pudo abrir el navegador: %s", url.c_str());
+    // Termux / Linux: xdg-open with the URL as one argument (no shell to quote it for), reaped on a thread
+    pid_t pid = fork();
+    if (pid == 0) {
+        int nul = open("/dev/null", O_WRONLY);
+        if (nul >= 0) { dup2(nul, 1); dup2(nul, 2); }
+        execlp("xdg-open", "xdg-open", url.c_str(), (char*)nullptr);
+        _exit(127);
+    }
+    if (pid < 0) { on_log("no se pudo abrir el navegador: %s", url.c_str()); return; }
+    std::thread([pid, url] {
+        int st = 0;
+        if (waitpid(pid, &st, 0) == pid && !(WIFEXITED(st) && WEXITSTATUS(st) == 0)) on_log("no se pudo abrir el navegador: %s", url.c_str());
+    }).detach();
 }

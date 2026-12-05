@@ -1,15 +1,30 @@
+diff --git a/runtime/gpu/gpu_gl.h b/runtime/gpu/gpu_gl.h
+index f13efd8..f6f4dd8 100644
 --- a/runtime/gpu/gpu_gl.h
 +++ b/runtime/gpu/gpu_gl.h
-@@ -3324,6 +3324,16 @@
+@@ -2094,7 +2094,7 @@ static void ol_reset() {
+ }
+ static void vcl_add(float cx, float cy, float cz, const float* tc, const float* vc, double w, uint32_t vh) {
+     float az = std::fabs(cz);
+-    if (az < 4.0f || (fz_prev > 0 && az > 2.0f * fz_prev + 20.0f)) return;   // camera overlays and far scenery
++    if (az < 4.0f || az > (fz_prev > 0 ? 2.0f * fz_prev + 20.0f : 1500.0f)) return;   // camera overlays and far scenery (no fighter drawn: a fixed limit)
+     float R = 0.5f * az + 1e-3f, bd = 1e30f; int b = -1;
+     for (int j = 0; j < vcl_n; j++) {
+         const VfxCl& q = vcl_cur[j];
+@@ -3906,6 +3906,20 @@ static inline uint32_t pack_n(float x, float y, float z) {
      return q(x) | q(y) << 8 | q(z) << 16;
  }
  struct ToonGrp { double s[3], c[6]; int n; float cx, cy, cz, k; };
-+// the same fit for the fighters transformed on the CPU (also outside the cel normals, see ol_fit_gv)
++// GE depth vs view depth of the fighters transformed on the CPU (z = A + B / vz), for the absolute outline; also outside the
++// cel normals, see ol_fit_gv
++// also the fighters' farthest depth (fz_cur) without cel shading: the map's ki light ignores far scenery by it (vcl_add);
++// before, only the cel path set it, so with TTT_CEL=0 a bright translucent map piece far away (Namek village, ~7000 units)
++// became a ki light with a radius covering the whole map (scene washed out green/cyan)
 +static void ol_fit_cpu() {
 +    double n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
 +    for (const Job& t : queue) {
 +        if (!t.fig || t.cls) continue;
-+        for (int k = 0; k < 3; k++) { float vz = t.v[k].vp[2]; if (std::fabs(vz) < 1e-4f) continue; double x = 1.0 / vz, y = t.v[k].z; n++; sx += x; sy += y; sxx += x * x; sxy += x * y; }
++        for (int k = 0; k < 3; k++) { float vz = t.v[k].vp[2]; fz_cur = std::max(fz_cur, std::fabs(vz)); if (std::fabs(vz) < 1e-4f) continue; double x = 1.0 / vz, y = t.v[k].z; n++; sx += x; sy += y; sxx += x * x; sxy += x * y; }
 +    }
 +    double dn = n * sxx - sx * sx;
 +    if (n > 30 && std::fabs(dn) > 1e-12 * n * n) { ol_B = (float)((n * sxy - sx * sy) / dn); ol_A = (float)((sy - ol_B * sx) / n); ol_fit = true; }
@@ -17,7 +32,7 @@
  static void toon_normals() {
      static int fnv = -1, fnn = 0;
      static float b3fx = 0.6f;
-@@ -3383,7 +3393,7 @@
+@@ -3965,7 +3979,7 @@ static void toon_normals() {
              }
          }
      }
@@ -26,7 +41,7 @@
      int its = std::min((int)std::ceil(TOON_SMOOTH - 1e-3f), 4);
      float frac = TOON_SMOOTH - (float)(its - 1);
      if (its > 0) {   // neighbour smoothing over the vertex identity graph: rounder terminator on low-poly parts
-@@ -3486,15 +3496,7 @@
+@@ -4068,15 +4082,7 @@ static void toon_normals() {
          vR = 0.6f * std::fabs(vL[2]) + 1e-3f; vE = (float)std::min(1.0, vw * 8.0) * TOON_VFX;
      }
      if (b3 && b3fx > 0 && vE > 0.05f) { static int n = 0; static uint32_t lf = 0; if (n < 8 && toon_fno - lf > 120) { n++; lf = toon_fno; printf("cel: luz de VFX en Cel BT3, color (%.2f %.2f %.2f), energia %.2f, fuerza %.2f\n", vC[0], vC[1], vC[2], vE, b3fx); } }
@@ -43,7 +58,7 @@
      for (size_t i = 0; i < queue.size(); i++) {
          const Job& t = queue[i];
          if (!t.toon || t.cls) continue;
-@@ -3567,10 +3569,26 @@
+@@ -4149,10 +4155,41 @@ template <class KT, class HT> struct TnMap {   // open addressing, cleared by ge
      }
  };
  struct TnH32 { size_t operator()(uint32_t a) const { return (size_t)(a * 2654435761u); } };
@@ -54,8 +69,23 @@
 +    double n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
 +    for (const Job& t : queue) {
 +        if (t.cls != 2 || !t.fig) continue;
++        if (t.gr >= 0) {   // resident: the bone box centres through the same projection and viewport
++            const float* P = gr_pt.data() + (size_t)t.gr * GR_PT * 4; const float* T = gr_ct.data() + (size_t)P[148 + 19] * GR_CT * 4;
++            const float* S = gr_smp.data() + (size_t)gr_so[t.gr] * 4;
++            for (uint32_t k = 0; k < gr_sn[t.gr]; k++) {
++                const float* c = S + 4 * k; float vz = c[2];
++                fz_cur = std::max(fz_cur, std::fabs(vz));
++                float ow = P[120 + 3] * c[0] + P[124 + 3] * c[1] + P[128 + 3] * c[2] + P[132 + 3], oz = P[120 + 2] * c[0] + P[124 + 2] * c[1] + P[128 + 2] * c[2] + P[132 + 2];
++                if (std::fabs(vz) < 1e-4f || !(ow > 1e-4f)) continue;
++                double sz = T[26] + T[30] * oz / ow;
++                if (T[23] > 0) { int zf = (int)T[27]; if (zf == 6 || zf == 7) sz += T[23]; else if (zf == 4 || zf == 5) sz -= T[23]; }
++                double x = 1.0 / vz; n++; sx += x; sy += sz; sxx += x * x; sxy += x * sz;
++            }
++            continue;
++        }
 +        for (int v = t.x0; v < t.x0 + t.x1; v++) {
 +            const VtxGL& g = gv_vtx[v]; float vz = g.pz;
++            fz_cur = std::max(fz_cur, std::fabs(vz));
 +            if (std::fabs(vz) < 1e-4f || !(g.w > 1e-4f)) continue;
 +            double x = 1.0 / vz, y = (g.z / g.w + 1.0) * 0.5 * 65535.0; n++; sx += x; sy += y; sxx += x * x; sxy += x * y;
 +        }
@@ -68,10 +98,10 @@
      for (const Job& t : queue) if (t.cls == 2 && t.toon) { any = true; break; }
 -    if (!any) return;
 +    if (!any) { ol_fit_gv(); return; }
+     static int gflip = -1; if (gflip < 0) { const char* e = getenv("TTT_GPU_CEL_FLIP"); gflip = e && *e ? atoi(e) : 0; }
      static int fnv = -1, fnn = 0;
      static float b3fx = 0.6f;
-     if ((fnn++ & 63) == 0) { const char* e = getenv("TTT_CEL_BT3NRM"); fnv = !(e && *e == '0'); b3fx = toon_env("TTT_CEL_BT3FX", 1) > 0.5f ? toon_env("TTT_CEL_BT3FXK", 0.6f) : 0.0f; }
-@@ -3719,19 +3737,7 @@
+@@ -4309,32 +4346,7 @@ static void toon_normals_gv() {
          for (int j = 0; j < 3; j++) { vL[j] = (float)(vfx_prev.p[j] / vw); vC[j] = (float)(vfx_prev.c[j] / vw); }
          vR = 0.6f * std::fabs(vL[2]) + 1e-3f; vE = (float)std::min(1.0, vw * 8.0) * TOON_VFX;
      }
@@ -79,6 +109,19 @@
 -        double n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
 -        for (const Job& t : queue) {
 -            if (t.cls != 2 || !t.fig) continue;
+-            if (t.gr >= 0) {   // resident: the bone box centres through the same projection and viewport
+-                const float* P = gr_pt.data() + (size_t)t.gr * GR_PT * 4; const float* T = gr_ct.data() + (size_t)P[148 + 19] * GR_CT * 4;
+-                const float* S = gr_smp.data() + (size_t)gr_so[t.gr] * 4;
+-                for (uint32_t k = 0; k < gr_sn[t.gr]; k++) {
+-                    const float* c = S + 4 * k; float vz = c[2];
+-                    float ow = P[120 + 3] * c[0] + P[124 + 3] * c[1] + P[128 + 3] * c[2] + P[132 + 3], oz = P[120 + 2] * c[0] + P[124 + 2] * c[1] + P[128 + 2] * c[2] + P[132 + 2];
+-                    if (std::fabs(vz) < 1e-4f || !(ow > 1e-4f)) continue;
+-                    double sz = T[26] + T[30] * oz / ow;
+-                    if (T[23] > 0) { int zf = (int)T[27]; if (zf == 6 || zf == 7) sz += T[23]; else if (zf == 4 || zf == 5) sz -= T[23]; }
+-                    double x = 1.0 / vz; n++; sx += x; sy += sz; sxx += x * x; sxy += x * sz;
+-                }
+-                continue;
+-            }
 -            for (int v = t.x0; v < t.x0 + t.x1; v++) {
 -                const VtxGL& g = gv_vtx[v]; float vz = g.pz;
 -                if (std::fabs(vz) < 1e-4f || !(g.w > 1e-4f)) continue;
@@ -89,6 +132,6 @@
 -        if (n > 30 && std::fabs(dn) > 1e-12 * n * n) { ol_B = (float)((n * sxy - sx * sy) / dn); ol_A = (float)((sy - ol_B * sx) / n); ol_fit = true; }
 -    }
 +    ol_fit_gv();
-     for (const Job& t : queue) {
-         if (t.cls != 2 || !t.toon) continue;
-         const ToonGrp* g = nullptr;
+     gr_tu[0] = b3 ? 1.0f : 0.0f; gr_tu[1] = bt3n ? 1.0f : 0.0f; gr_tu[2] = TOON_FILL; gr_tu[3] = TOON_WRAP;
+     gr_tu[4] = TOON_BOUNCE; gr_tu[5] = bolt_k > 0 ? bolt_k : 0.0f; gr_tu[6] = vE; gr_tu[7] = vR;
+     for (int j = 0; j < 3; j++) { gr_tu[8 + j] = bolt_dir[j]; gr_tu[12 + j] = bolt_rgb[j]; gr_tu[16 + j] = vL[j]; gr_tu[20 + j] = vC[j]; }
