@@ -234,7 +234,14 @@ El usuario prefiere terminarla del todo, pensando en un posible modo de 120 fps.
 - [ ] Nombre del rival sobre su barra pequeña: arreglado, falta verlo en el teléfono (con upstream llega su propio arreglo).
 - [ ] Volver de segundo plano con el juego vivo (registro `ciclo:`): en el último registro el sistema cerró la app.
 - [ ] Mando Bluetooth genérico del usuario (`gamecontrollerdb.txt`, `input: mapeo supuesto`).
-- [ ] Asignar teclas/botones desde el menú táctil (hoy se edita `controls.cfg`).
+- [x] Asignar teclas/botones desde el menú táctil (2026-12-05): Controles > Táctil (más vibración del mando: intensidad y
+      prueba), Combate, Especiales, Menús, Historia. Fila «Asignaciones de»: mando o teclado y ratón (por defecto el mando si
+      hay uno). Tocar una fila (o Aceptar) espera el botón que la sustituye; «+» (o derecha) añade, «-» (o izquierda) quita la
+      última; 5 s, un toque o Esc cancelan. Teclas y botones también por evento; sticks, gatillos y ratón por sondeo (como
+      `ov_cap_step` de PC). Nombres y descripciones de las acciones movidos de `overlay.h` a `ui/action_names.h` (compartidos;
+      en un merge, los cambios de upstream a esa tabla van ahí). Probado en Termux con teclado (asignar, añadir, quitar,
+      cancelar). Falta en el teléfono: mando Bluetooth real y teclado físico. La compilación de Windows no se probó (solo
+      se movió la tabla).
 - [ ] `GL_TEXTURE_LOD_BIAS` no existe en ES: emular el sesgo en el shader si se nota.
 - [ ] GPU: atmósfera ~16 %, bloom ~15 %, contorno del juego ~5 %, sombras ~3 %.
 - [ ] Red (fase 6): sockets BSD y libcurl; falta el permiso INTERNET en el manifiesto.

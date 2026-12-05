@@ -19,11 +19,11 @@ Like the PC version, this is not an emulator. The game code is translated ahead 
 - Everything from the PC version that is not Windows-specific: 60 fps mode, higher resolutions, BT3-style select screen, mods.
 - Up to date with TTTRecomp 1.1.0 (Kaio-ken levels, Master CPU level, BT3 camera, animation effects, new songs from mods...).
 - Online play over the same server as the PC version, LAN play and the mod library (download, update and publish mods), using libcurl. Steam sign-in and installing mods from the library were tested on the phone; full online and LAN matches have not been tested yet.
+- Controller and keyboard bindings can be changed in the touch menu (Controls tab), like in the PC F1 menu.
 
 **Not working yet / untested:**
 - Online and LAN matches: ported, not yet tested in a real match. Discord is not available on Android.
 - Bluetooth controllers: mapping support is there but has not been tested with a real controller.
-- Remapping buttons from the touch menu (for now, edit `controls.cfg`).
 - Other phones and GPUs (Mali, older Adreno): unknown. A phone with a recent Snapdragon is recommended.
 
 ## Requirements

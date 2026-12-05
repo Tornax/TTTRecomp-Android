@@ -4,12 +4,13 @@
 // The menu is the PC's F1 menu (ui/overlay.h) rebuilt for touch screens: the same pieces of the game's own UI and the
 // same settings (graphics.cfg through ui/graphics.h, settings.cfg), with larger rows that are tapped and dragged. The
 // game is frozen while it is open. Opened with the touch menu button, the Android back button, F1, the
-// controller's Guide button or Start + Select. The PC-only pages (key bindings, mod manager and library, modding tools)
-// are not part of it; the on-screen controls have their own page instead.
+// controller's Guide button or Start + Select. The Controls tab has the on-screen controls and the key and button
+// bindings of controls.cfg (the PC menu's Controls pages); the PC-only pages (mod manager, modding tools) are not part of it.
 
 #include <functional>
 #include <map>
 #include "disc/mods.h"
+#include "ui/action_names.h"
 
 static int _putenv_s(const char* k, const char* v) { return *v ? setenv(k, v, 1) : unsetenv(k); }
 #include "ui/graphics.h"
@@ -247,6 +248,7 @@ struct MnTab { const char* en; const char* es; };
 static const MnTab MN_TABS[] = {{"System", "Sistema"}, {"Graphics", "Gráficos"}, {"Game", "Juego"}, {"Sound", "Sonido"}, {"Controls", "Controles"}};
 static const MnTab MN_SUBS[] = {{"Display", "Pantalla"}, {"Effects", "Efectos"}, {"Characters", "Personajes"}, {"Renders", "Renders"}, {"Performance", "Rendimiento"}};
 static const MnTab MN_GSUBS[] = {{"Gameplay", "Jugabilidad"}, {"HUD", "HUD"}, {"Menus", "Menús"}};
+static const MnTab MN_CSUBS[] = {{"Touch", "Táctil"}, {"Battle", "Combate"}, {"Special", "Especiales"}, {"Menus", "Menús"}, {"Story", "Historia"}};
 enum { MN_NTABS = 5, MN_TAB_GFX = 1, MN_TAB_GAME = 2, MN_TAB_SND = 3, MN_TAB_CTL = 4 };
 
 static bool mn_es() { settings_load(); return language == 3; }
@@ -263,7 +265,7 @@ static bool lib_need_restart() { return false; }
 #endif
 static bool mn_need_restart() { return (gw_loaded && gw_needs_restart()) || (lang_boot && language != lang_boot) || lib_need_restart(); }
 
-enum { MK_HEAD, MK_VALUE, MK_ACTION };
+enum { MK_HEAD, MK_VALUE, MK_ACTION, MK_BIND };
 struct MnRow {
     int kind = MK_VALUE;
     const char* en = "";
@@ -273,6 +275,7 @@ struct MnRow {
     std::vector<std::string> names;
     std::function<void()> act;
     bool restart = false, on = true;
+    int action = -1;   // MK_BIND: the input action (input.h ACT)
 };
 static std::vector<std::string> mn_names(std::initializer_list<std::pair<const char*, const char*>> l) {
     std::vector<std::string> v;
@@ -294,8 +297,165 @@ static MnRow mn_act(const char* en, const char* es, std::function<void()> act, b
 }
 static void mn_close();
 static void mn_edit_begin();
-static int mn_nsubs() { return mn_tab == MN_TAB_GFX ? 5 : mn_tab == MN_TAB_GAME ? 3 : 0; }
-static const MnTab& mn_subname(int i) { return mn_tab == MN_TAB_GAME ? MN_GSUBS[i] : MN_SUBS[i]; }
+static int mn_nsubs() { return mn_tab == MN_TAB_GFX || mn_tab == MN_TAB_CTL ? 5 : mn_tab == MN_TAB_GAME ? 3 : 0; }
+static const MnTab& mn_subname(int i) { return mn_tab == MN_TAB_GAME ? MN_GSUBS[i] : mn_tab == MN_TAB_CTL ? MN_CSUBS[i] : MN_SUBS[i]; }
+
+// ---- key and button bindings (controls.cfg), as the PC menu's Controls pages (ui/overlay.h): one page per section, for
+// the controller or for the keyboard and mouse. A row tapped (or Accept) waits for the button that replaces its binding;
+// "+" (or Right) adds one more, "-" (or Left) removes the last. 5 s without a press, a tap or Esc cancel
+static void mn_input_poll();   // window_sdl.inc: copies the devices (the game's input step does not run while the menu is open)
+static int mn_cdev = -1;       // device edited: 0 keyboard and mouse, 1 controller (-1: the controller when one is connected)
+static bool mn_pad() { if (mn_cdev < 0) mn_cdev = xi_present ? 1 : 0; return mn_cdev == 1; }
+static std::string mn_u8(const wchar_t* w) {
+    std::string o;
+    for (; *w; w++) {
+        uint32_t c = (uint32_t)*w;
+        if (c < 0x80) o += (char)c;
+        else if (c < 0x800) { o += (char)(0xC0 | c >> 6); o += (char)(0x80 | (c & 63)); }
+        else if (c < 0x10000) { o += (char)(0xE0 | c >> 12); o += (char)(0x80 | (c >> 6 & 63)); o += (char)(0x80 | (c & 63)); }
+        else { o += (char)(0xF0 | c >> 18); o += (char)(0x80 | (c >> 12 & 63)); o += (char)(0x80 | (c >> 6 & 63)); o += (char)(0x80 | (c & 63)); }
+    }
+    return o;
+}
+static std::string mn_code(uint32_t c) { wchar_t b[64]; code_name(c, b, 64, true); return mn_u8(b); }
+static const OvActTxt* mn_acttxt(int a) {
+    for (const OvActTxt& t : OV_ACTS) if (!strcmp(t.id, ACT[a].id)) return &t;
+    return nullptr;
+}
+static bool mn_editable(int a, bool pad) { return pad ? pad_editable(a) : kb_editable(a); }
+// what a row shows (the PC menu's ov_seq, as text): 1 its own bindings, 0 made of other actions' (not edited here),
+// -1 nothing on this device (no row)
+static int mn_seq(int a, bool pad, std::string& s) {
+    const Action& A = ACT[a];
+    s.clear();
+    auto first = [&](int b) { const uint32_t* l = binds_of(b, pad); for (int k = 0; k < N_BINDS; k++) if (l[k]) return mn_code(l[k]); return std::string(mn_s("(none)", "(nada)")); };
+    if (pad && a >= A_S_SK1 && a <= A_S_DETR) {   // the controller's special moves are combinations of the battle buttons
+        int m = a <= A_S_DEX ? A_B_GUARD : a <= A_S_AT3 ? A_B_BLAST : a <= A_S_FU3 ? A_B_FUSION : -1;
+        if (m >= 0) { s = first(A_B_CHARGE); if (A.dir) s += " + " + mn_code(C_PAD(P_RSU + A.dir - 1)); s += " + " + first(m); }
+        else { s = first(A_B_TRANSF); if (A.dir) s += " + " + mn_code(C_PAD(P_LSU + A.dir - 1)); }
+        return 0;
+    }
+    if (pad && a == A_B_GRAB) { s = first(A_B_DASH) + " x2"; return 0; }
+    int kind = pad ? A.k_pad : A.k_kb, from = pad ? A.from_pad : A.from_kb, mod = pad ? A.mod_pad : A.mod_kb;
+    if (kind == K_NONE && from < 0) return -1;
+    if (from >= 0) { s = first(from); if (kind == K_DOUBLE) s += " x2"; return 0; }
+    if (mod >= 0) s = first(mod) + " + ";
+    const uint32_t* l = binds_of(a, pad);
+    bool any = false;
+    for (int k = 0; k < N_BINDS; k++) {
+        if (!l[k]) continue;
+        if (any) s += " / ";
+        s += mn_code(l[k]);
+        any = true;
+    }
+    if (!any) s += mn_s("(none)", "(nada)");
+    return 1;
+}
+static MnRow mn_bindrow(int a, bool pad) {
+    MnRow r; r.kind = MK_BIND; r.action = a; r.en = ACT[a].id; r.es = ACT[a].id;
+    if (const OvActTxt* t = mn_acttxt(a)) { r.en = t->en; r.es = t->es; }
+    r.on = mn_editable(a, pad);
+    return r;
+}
+
+static int mn_cap = -1;                  // action waiting for its button
+static bool mn_cap_pad = false, mn_cap_add = false;
+static unsigned mn_cap_until = 0;
+static std::vector<uint32_t> mn_cap_cand;
+static std::vector<float> mn_cap_base;
+static void mn_cfg_done(int a, bool pad) {   // as the PC menu's ov_cfg_done
+    static const int KEEP[6] = {A_M_UP, A_M_DOWN, A_M_LEFT, A_M_RIGHT, A_M_ACCEPT, A_M_BACK};   // the menus can always be navigated
+    for (int b : KEEP) {
+        uint32_t* l = pad ? cfg.pad[b] : cfg.kb[b];
+        bool any = false;
+        for (int k = 0; k < N_BINDS; k++) if (l[k]) any = true;
+        if (!any) { memcpy(l, pad ? ACT[b].pad_def : ACT[b].kb_def, sizeof(uint32_t) * N_BINDS); printf("ajustes: control %s sin asignar, vuelve al predeterminado\n", ACT[b].id); }
+    }
+    cfg_save();
+    if (a >= 0) {
+        const uint32_t* l = pad ? cfg.pad[a] : cfg.kb[a];
+        printf("ajustes: control %s (%s):", ACT[a].id, pad ? "mando" : "teclado");
+        for (int k = 0; k < N_BINDS; k++) if (l[k]) printf(" %08X", l[k]);
+        printf("\n");
+    }
+}
+static void mn_cap_cancel() { if (mn_cap >= 0) printf("ajustes: asignacion de %s cancelada\n", ACT[mn_cap].id); mn_cap = -1; }
+static void mn_cap_assign(uint32_t c) {
+    if (mn_cap < 0) return;
+    uint32_t* l = mn_cap_pad ? cfg.pad[mn_cap] : cfg.kb[mn_cap];
+    if (!mn_cap_add) memset(l, 0, sizeof(uint32_t) * N_BINDS);
+    bool dup = false;
+    for (int k = 0; k < N_BINDS; k++) if (l[k] == c) dup = true;
+    if (!dup) {
+        int k = 0;
+        while (k < N_BINDS && l[k]) k++;
+        if (k == N_BINDS) { memmove(l, l + 1, sizeof(uint32_t) * (N_BINDS - 1)); k = N_BINDS - 1; }
+        l[k] = c;
+    }
+    int a = mn_cap;
+    mn_cap = -1;
+    mn_cfg_done(a, mn_cap_pad);
+}
+static bool mn_cap_key_ok(int v) {   // keys that can be bound (the PC menu's list: Esc cancels, F1 opens this menu)
+    return !(v == VK_SHIFT || v == VK_CONTROL || v == VK_MENU || v == VK_ESCAPE || v == VK_DELETE || (v >= VK_F1 && v <= VK_F1 + 23) ||
+             v == VK_LBUTTON || v == VK_RBUTTON || v == VK_MBUTTON || v == VK_XBUTTON1 || v == VK_XBUTTON2 || v == 0x5B || v == 0x5C);
+}
+static void mn_cap_start(int a, bool add) {
+    bool pad = mn_pad();
+    if (!mn_editable(a, pad)) return;
+    mn_cap_cand.clear();
+    if (!pad) {
+        for (int v = 0x08; v < 0xFF; v++) if (mn_cap_key_ok(v)) mn_cap_cand.push_back(C_KEY(v));
+        for (int v = 1; v <= 5; v++) mn_cap_cand.push_back(C_MOUSE(v));   // the wheel (6, 7) comes as an event
+    } else for (int v = 0; v < N_PADCODES; v++) mn_cap_cand.push_back(C_PAD(v));
+    mn_input_poll();
+    pad_update_locked(true);
+    mn_cap_base.resize(mn_cap_cand.size());
+    for (size_t i = 0; i < mn_cap_cand.size(); i++) mn_cap_base[i] = code_strength(mn_cap_cand[i], true, true);   // held now: only after a release
+    mn_cap = a; mn_cap_pad = pad; mn_cap_add = add;
+    mn_cap_until = mn_ms() + 5000;
+    printf("ajustes: esperando %s para %s\n", pad ? "un boton del mando" : "una tecla", ACT[a].id);
+}
+// every frame of the menu: sticks, triggers and mouse buttons (keys and controller buttons also come as events, below)
+static void mn_cap_step() {
+    if (mn_cap < 0) return;
+    if (mn_ms() > mn_cap_until) { mn_cap_cancel(); return; }
+    mn_input_poll();
+    pad_update_locked(true);
+    for (size_t i = 0; i < mn_cap_cand.size(); i++) {
+        float v = code_strength(mn_cap_cand[i], true, true);
+        if (v >= 0.6f && mn_cap_base[i] < 0.3f) { mn_cap_assign(mn_cap_cand[i]); return; }
+        if (v < mn_cap_base[i]) mn_cap_base[i] = v;
+    }
+}
+static void mn_unbind(int a) {
+    bool pad = mn_pad();
+    if (!mn_editable(a, pad)) return;
+    uint32_t* l = pad ? cfg.pad[a] : cfg.kb[a];
+    for (int k = N_BINDS - 1; k >= 0; k--) if (l[k]) { l[k] = 0; break; }
+    mn_cfg_done(a, pad);
+}
+static void mn_bind_page(std::vector<MnRow>& r, int sub) {
+    static const int TABS[4] = {TAB_BATTLE, TAB_SPECIAL, TAB_MENU, TAB_STORY};
+    int tab = TABS[std::max(0, std::min(3, sub - 1))];
+    bool pad = mn_pad();
+    r.push_back(mn_val("Bindings of", "Asignaciones de", [] { return mn_pad() ? 0 : 1; }, [](int v) { mn_cdev = v == 0 ? 1 : 0; },
+                       mn_names({{pad_family == 2 ? "Controller (PlayStation)" : pad_family == 3 ? "Controller (generic)" : "Controller (Xbox)",
+                                  pad_family == 2 ? "Mando (PlayStation)" : pad_family == 3 ? "Mando (genérico)" : "Mando (Xbox)"},
+                                 {"Keyboard and mouse", "Teclado y ratón"}})));
+    std::string t;
+    for (int a = 0; a < N_ACTIONS; a++) {
+        if (ACT[a].tab != tab || a == A_B_RISEF || a == A_B_FALLF || a == A_M_ACCSTART) continue;
+        if (mn_seq(a, pad, t) < 0) continue;   // nothing for this device
+        r.push_back(mn_bindrow(a, pad));
+    }
+    r.push_back(mn_act("Restore defaults", "Restaurar predeterminados", [tab] {
+        bool pd = mn_pad();
+        for (int a = 0; a < N_ACTIONS; a++) if (ACT[a].tab == tab) memcpy(pd ? cfg.pad[a] : cfg.kb[a], pd ? ACT[a].pad_def : ACT[a].kb_def, sizeof(uint32_t) * N_BINDS);
+        printf("ajustes: controles predeterminados (seccion %d, %s)\n", tab, pd ? "mando" : "teclado");
+        mn_cfg_done(-1, pd);
+    }));
+}
 
 int psp_cr_pak();   // Character Reference mod installed (hooks/char_ref.inc)
 static std::vector<MnRow> mn_page() {
@@ -317,6 +477,8 @@ static std::vector<MnRow> mn_page() {
                            lv({{"Original stereo", "Estéreo original"}, {"3D stereo", "Estéreo 3D"}, {"Wide 3D stereo", "Estéreo 3D amplio"}})));
         r.push_back(mn_gw("Underwater sound", "Sonido bajo el agua", &g.sndw, OFF()));
         if (psp_cr_pak() >= 0) r.push_back(mn_gw("Voice on character select", "Voz al elegir personaje", &g.selv, OFF()));
+    } else if (mn_tab == MN_TAB_CTL && mn_sub > 0) {
+        mn_bind_page(r, mn_sub);
     } else if (mn_tab == MN_TAB_CTL) {
         r.push_back(mn_head("On-screen controls", "Controles en pantalla"));
         r.push_back(mn_val("Show controls", "Mostrar controles", [] { return tcfg.show == 1 ? 1 : tcfg.show == 0 ? 2 : 0; },
@@ -329,6 +491,10 @@ static std::vector<MnRow> mn_page() {
         r.push_back(mn_val("Tap vibration", "Vibración al pulsar", [] { return tcfg.vibrate; }, [](int v) { tcfg.vibrate = v; tcfg_save(); }, OFF()));
         r.push_back(mn_act("Move controls...", "Mover controles...", [] { mn_edit_begin(); }));
         r.push_back(mn_act("Reset positions", "Restablecer posiciones", [] { memset(tcfg.off, 0, sizeof(tcfg.off)); tcfg_save(); touch_layout.clear(); }));
+        r.push_back(mn_head("Controller", "Mando"));
+        r.push_back(mn_val("Rumble intensity", "Intensidad de la vibración", [] { return std::min(4, (cfg.rumble + 12) / 25); },
+                           [](int v) { cfg.rumble = v * 25; rumble_pct = cfg.rumble; cfg_save(); }, lv({{"Off", "No"}, {"25 %", "25 %"}, {"50 %", "50 %"}, {"75 %", "75 %"}, {"100 %", "100 %"}})));
+        r.push_back(mn_act("Test rumble", "Probar vibración", [] { psp_window_rumble(1.0f, 1.0f, 300); }, cfg.rumble > 0));
     } else if (mn_tab == MN_TAB_GAME && mn_sub == 0) {   // Game tab: as the PC menu's ov_game_page
         r.push_back(mn_head("Battle", "Combate"));
         r.push_back(mn_gw("Mid-air floating", "Flotar en el aire", &g.floating, OFF()));
@@ -508,6 +674,10 @@ static const MnDesc MN_DESC[] = {
     {"FPS counter", "Shows the frames per second in a corner of the screen.", "Muestra los cuadros por segundo en una esquina de la pantalla."},
     {"Sound", "Original stereo or 3D stereo that places the sounds around you.", "Estéreo original o estéreo 3D que ubica los sonidos a tu alrededor."},
     {"Underwater sound", "Muffles the sound when the camera is under the water.", "Amortigua el sonido cuando la cámara está bajo el agua."},
+    {"Bindings of", "Which bindings this page shows and changes: the controller's or the keyboard and mouse's.", "Qué asignaciones muestra y cambia esta página: las del mando o las del teclado y el ratón."},
+    {"Rumble intensity", "Strength of the controller's vibration.", "Fuerza de la vibración del mando."},
+    {"Test rumble", "Makes the controller vibrate with the chosen intensity.", "Hace vibrar el mando con la intensidad elegida."},
+    {"Restore defaults", "Puts back the default bindings of this section for the device shown.", "Vuelve a las asignaciones predeterminadas de esta sección para el dispositivo mostrado."},
 };
 static const MnDesc* mn_desc(const char* en) {
     for (const MnDesc& d : MN_DESC) if (!strcmp(d.key, en)) return &d;
@@ -541,7 +711,10 @@ static float mn_layout(const std::vector<MnRow>& rows, std::vector<float>& ys) {
 static int mn_first(const std::vector<MnRow>& rows) { for (size_t i = 0; i < rows.size(); i++) if (rows[i].kind != MK_HEAD) return (int)i; return -1; }
 static void mn_tab_set(int t) { mn_subs_t[mn_tab] = mn_sub; mn_tab = (t + MN_NTABS) % MN_NTABS; mn_sub = mn_subs_t[mn_tab]; mn_scroll = 0; mn_row = mn_first(mn_page()); }
 static void mn_sub_set(int i) { int n = std::max(1, mn_nsubs()); mn_sub = (i + n) % n; mn_scroll = 0; mn_row = mn_first(mn_page()); }
+static void mn_cap_start(int a, bool add);
+static void mn_unbind(int a);
 static void mn_change(const MnRow& r, int d) {
+    if (r.kind == MK_BIND) { if (r.on) { if (d > 0) mn_cap_start(r.action, true); else mn_unbind(r.action); } return; }
     if (!r.on || r.kind != MK_VALUE || r.names.empty()) return;
     int n = (int)r.names.size(), v = ((r.get() + d) % n + n) % n;
     r.set(v);
@@ -551,6 +724,7 @@ static void mn_press(const MnRow& r) {
     if (!r.on) return;
     if (r.kind == MK_ACTION && r.act) r.act();
     else if (r.kind == MK_VALUE) mn_change(r, 1);
+    else if (r.kind == MK_BIND) mn_cap_start(r.action, false);
 }
 
 // ---- pause: the clock the game reads stops while the menu holds the thread
@@ -654,6 +828,7 @@ static void mn_tap(float x, float y) {
         const MnRow& it = rows[r];
         float vx = L.lx + L.lw - 170;
         if (it.kind == MK_VALUE && x >= vx) mn_change(it, x < vx + 85 ? -1 : 1);
+        else if (it.kind == MK_BIND && x >= L.lx + L.lw - 44) mn_change(it, x < L.lx + L.lw - 22 ? 1 : -1);   // "+" adds, "-" removes the last
         else mn_press(it);
         return;
     }
@@ -744,6 +919,32 @@ static void mn_key(int what) {   // 0 accept 1 back 2/3 tab left/right 4/5 sub-t
     else if (what == 6 || what == 7) mn_change(rows[mn_row], what == 6 ? -1 : 1);
 }
 
+// a key or controller button pressed while waiting (a quick tap can fall between two polls)
+static bool mn_cap_event(const SDL_Event& ev) {
+    switch (ev.type) {
+    case SDL_FINGERUP: mn_cap_cancel(); mn_touches.clear(); return true;
+    case SDL_KEYDOWN:
+        if (ev.key.repeat) return true;
+        if (ev.key.keysym.scancode == SDL_SCANCODE_ESCAPE || ev.key.keysym.scancode == SDL_SCANCODE_AC_BACK) { mn_cap_cancel(); return true; }
+        if (!mn_cap_pad)
+            for (int v = 0x08; v < 0xFF; v++)
+                if (mn_cap_key_ok(v) && vk_scancode(v) == ev.key.keysym.scancode) { mn_cap_assign(C_KEY(v)); break; }
+        return true;
+    case SDL_CONTROLLERBUTTONDOWN: {
+        static const int MAP[SDL_CONTROLLER_BUTTON_DPAD_RIGHT + 1] = {P_SOUTH, P_EAST, P_WEST, P_NORTH, P_SELECT, -1, P_START, P_L3, P_R3, P_L1, P_R1, P_DUP, P_DDOWN, P_DLEFT, P_DRIGHT};
+        int b = ev.cbutton.button;
+        if (mn_cap_pad && b >= 0 && b <= SDL_CONTROLLER_BUTTON_DPAD_RIGHT && MAP[b] >= 0) mn_cap_assign(C_PAD(MAP[b]));
+        return true;
+    }
+    case SDL_MOUSEWHEEL:
+        if (!mn_cap_pad && ev.wheel.y) mn_cap_assign(C_MOUSE(ev.wheel.y > 0 ? 6 : 7));
+        return true;
+    case SDL_FINGERDOWN: case SDL_FINGERMOTION: case SDL_KEYUP: case SDL_TEXTINPUT: case SDL_TEXTEDITING: case SDL_CONTROLLERBUTTONUP:
+    case SDL_CONTROLLERAXISMOTION: case SDL_MOUSEBUTTONDOWN: case SDL_MOUSEBUTTONUP: case SDL_MOUSEMOTION:
+        return true;
+    default: return false;
+    }
+}
 // true when the event belongs to the menu, the editor or the keyboard (eventos() skips it)
 static bool mn_capture(const SDL_Event& ev) {
     if (osk_on && !mn_open) {
@@ -774,6 +975,7 @@ static bool mn_capture(const SDL_Event& ev) {
 #ifdef TTT_CURL
     if (mn_mode == 2) return lib_capture(ev);
 #endif
+    if (mn_cap >= 0 && mn_mode == 0) return mn_cap_event(ev);
     switch (ev.type) {
     case SDL_KEYDOWN:
         switch (ev.key.keysym.scancode) {
@@ -860,6 +1062,7 @@ static void mn_dirs() {
         else if (B(SDL_CONTROLLER_BUTTON_DPAD_LEFT) || ax < -0.6f) d = 3; else if (B(SDL_CONTROLLER_BUTTON_DPAD_RIGHT) || ax > 0.6f) d = 4;
     }
     unsigned now = mn_ms();
+    if (mn_cap >= 0) { prev = d; next = now + 380; return; }   // waiting for a binding: the d-pad and stick are being assigned
     bool fire = d && (d != prev || now >= next);
     if (d != prev) next = now + 380; else if (fire) next = now + 90;
     prev = d;
@@ -915,8 +1118,23 @@ static void mn_draw_panel() {
         float a = it.on ? 1.0f : 0.45f, vx = lx + lw - 170;
         mn_spr(on ? MP_ROW_ON : MP_ROW_OFF, lx, y, lw, MN_RH, a);
         if (on) mn_spr(MP_CURSOR, lx, y + 1, lw, MN_RH - 2, pulse * 0.6f);
-        float lend = it.kind == MK_ACTION ? lx + lw - 6 : vx - 6;
+        float lend = it.kind == MK_ACTION ? lx + lw - 6 : it.kind == MK_BIND ? vx - 56 : vx - 6;
         mn_txt(0, MN_TS, mn_s(it.en, it.es), lx + 14, y, lend - lx - 14, MN_RH, 0, on ? 0xFFF379 : 0xFFFFFF, a);
+        if (it.kind == MK_BIND) {   // bindings on the right, then "+" and "-"
+            float bx = lx + lw - 44;
+            bool cap = it.action == mn_cap;
+            std::string t;
+            if (cap) {
+                int left = std::max(0, (int)((mn_cap_until - mn_ms() + 999) / 1000));
+                t = std::string(mn_cap_pad ? mn_s("Press a button...", "Pulsa un botón...") : mn_s("Press a key...", "Pulsa una tecla...")) + " " + std::to_string(left) + " s";
+            } else mn_seq(it.action, mn_pad(), t);
+            mn_txt(0, MN_TS * 0.9f, t, vx - 50, y, bx - (vx - 50) - 4, MN_RH, 2, cap ? 0xFFFFFF : 0x95F1FF, cap ? 0.6f + 0.4f * pulse : a);
+            if (it.on && !cap) for (int k = 0; k < 2; k++) {
+                mn_spr(MP_BUTTON, bx + k * 22, y + 2, 20, MN_RH - 4, 0.85f);
+                mn_txt(0, MN_TS, k == 0 ? "+" : "-", bx + k * 22, y + 2, 20, MN_RH - 4, 1, 0xFFFFFF);
+            }
+            continue;
+        }
         if (it.kind != MK_VALUE) continue;
         if (it.on) { mn_spr(MP_ARROW_L, vx + 4, y + 3, 14, 14); mn_spr(MP_ARROW_R, lx + lw - 30, y + 3, 14, 14); }
         int v = it.get();
@@ -930,7 +1148,18 @@ static void mn_draw_panel() {
     }
     mn_rect(L.px + 12, L.dy - 3, L.pw - 24, 1, 0x95F1FF, 0.22f);
     const char* d = nullptr;
-    if (mn_row >= 0 && mn_row < (int)rows.size() && rows[mn_row].kind != MK_HEAD) { const MnDesc* od = mn_desc(rows[mn_row].en); if (od) d = mn_s(od->en, od->es); }
+    std::string bd;
+    if (mn_cap >= 0) d = mn_cap_pad ? mn_s("Press the controller button to assign. Wait 5 s or tap the screen to cancel.", "Pulsa el botón del mando que quieres asignar. Espera 5 s o toca la pantalla para cancelar.")
+                                    : mn_s("Press the key or mouse button to assign. Esc, waiting 5 s or a tap cancel.", "Pulsa la tecla o el botón del ratón que quieres asignar. Esc, esperar 5 s o tocar la pantalla cancelan.");
+    else if (mn_row >= 0 && mn_row < (int)rows.size() && rows[mn_row].kind == MK_BIND) {
+        const MnRow& b = rows[mn_row];
+        const OvActTxt* t = mn_acttxt(b.action);
+        bd = t ? mn_s(t->den, t->des) : "";
+        bd += b.on ? mn_s(" Tap to change, + to add another, - to remove the last.", " Toca para cambiar, + para añadir otra, - para quitar la última.")
+                   : mn_s(" Made of other bindings: change those.", " Se forma con otras asignaciones: cambia esas.");
+        d = bd.c_str();
+    }
+    else if (mn_row >= 0 && mn_row < (int)rows.size() && rows[mn_row].kind != MK_HEAD) { const MnDesc* od = mn_desc(rows[mn_row].en); if (od) d = mn_s(od->en, od->es); }
     if (d) {
         std::vector<std::string> ls = mn_wrap(d, MN_DS, L.pw - 30, 2);
         for (size_t i = 0; i < ls.size(); i++) mn_txt(0, MN_DS, ls[i], L.px + 14, L.dy + i * 12, L.pw - 28, 12, 0, 0xD8E4F4);
@@ -1079,6 +1308,7 @@ static void mn_run() {
     pause_begin();
     while (mn_open && abierta) {
         if (!eventos()) break;
+        mn_cap_step();
         mn_dirs();
 #ifdef TTT_CURL
         if (mn_mode == 2) lib_step();
@@ -1087,6 +1317,7 @@ static void mn_run() {
         SDL_Delay(12);
     }
     pause_end();
+    mn_cap = -1;
     if (mn_mode == 1) mn_edit_end(false);
 #ifdef TTT_CURL
     if (mn_mode == 2) ov_close();

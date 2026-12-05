@@ -716,6 +716,12 @@ static void input_compute() {
     if (blk) { botones = 0; stick_x = 128; stick_y = 128; }
 }
 
+// the menu's binding pages (menu_sdl.inc): the devices copied while the menu holds the game (input_compute does not run)
+static void mn_input_poll() {
+    if (!input_listo) { input_init(); rumble_pct = cfg.rumble; input_listo = true; }
+    input_sdl_poll(pads, 4, foco ? ventana : nullptr, raton_visto && foco && cursor_dentro && !touch_on());
+}
+
 static void alternar_completa() {
     if (!ventana) return;
     completa = !completa;

@@ -64,7 +64,8 @@ APK 22:38 sin probar en el teléfono. Detalle en `android/PENDIENTE.md` (secció
 - [x] Audio: cola de SDL (`SDL_QueueAudio`) en lugar de `waveOut`.
 - [x] Partidas y rutas de archivos en UTF-8: fuera de Windows las rutas ya son UTF-8 de punta a punta (`fopen`, `u8path`);
       probado arrancando desde `…/año_ñandú/TTT_Pokémon/…` y cargando la partida.
-- [ ] Pendiente menor: asignar teclas/botones desde el menú táctil (hoy se edita `controls.cfg`; el editor de PC es Win32).
+- [x] Asignar teclas/botones desde el menú táctil (2026-12-05): pestaña Controles con subpestañas Táctil, Combate, Especiales,
+      Menús e Historia, como el menú F1 de PC (`menu_sdl.inc`); probado en Termux con teclado, falta mando real en el teléfono.
 
 ### Fase 3: correr en Termux:X11
 - [x] Prueba mínima SDL+EGL+GL en Termux:X11 con llvmpipe: contexto, shaders, contexto compartido por hilo.
