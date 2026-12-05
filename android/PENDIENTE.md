@@ -71,6 +71,10 @@ Hecho (commits locales, sin cambio visual):
       combate. Ahora es una sola expresión vectorial con `ki_q` precalculado en la CPU: **-2/7 %** (media 3-5 %) frente al
       bucle; 0 decisiones distintas en 8 M puntos float32 aleatorios; el cálculo de la luz no cambia. El recorte por dibujo
       ayudaría poco: el radio de corte (~22 radios de la luz) cubre casi todo el mapa.
+- [x] 2026-12-05: la luz del ki en sí con los mismos vectores (r2 = den - rr, coseno desde -P.fn/2 - p.fn): **-2/11 %**
+      más en combate. Cerca del centro de una luz esa forma pierde precisión (|P|^2 y |p|^2 se cancelan: hasta 94 pasos de
+      error en un píxel), así que dentro de r2 < 1e-4 (|P|^2 + rr + |p|^2) va el bucle de antes: diferencia máxima 0,05
+      de paso de 8 bits en 36 M canales float32 aleatorios (modelo en C++, scratchpad `kv3.cpp`).
 - Siguientes candidatos: efectos 3D (6-9 %), luz del ki aún 16-20 % (10 de luz real cerca; el test por píxel ~7 %: se
   podría saltar por dibujo con cajas en la CPU), escalado final (Catmull 9 lecturas + nitidez 4).
 

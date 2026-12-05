@@ -1062,14 +1062,21 @@ static const char* GLR_FS =
     // ki_a: per light the most it can add (strength x brightest channel x gain; 0 = unused slot; the lights come packed first); where all
     // of them together add less than ki_cut (half a step of 8 bits) the light cannot change the pixel and the rest is skipped (far scenery).
     // That sum (ka rr / (rr + r2) per light) as one vector expression from ki_q (see glr_flush_queue): -3/5 % of GPU in battle against
-    // a loop over the lights; 0 different decisions in 8 M random float32 points
+    // a loop over the lights; 0 different decisions in 8 M random float32 points.
+    // The light itself from the same vectors (r2 = den - rr, the cosine from -P.fn/2 - p.fn): -2/11 % more. That form loses
+    // precision near a light's centre (big |P|^2 and |p|^2 cancelling), so within r2 < 1e-4 (|P|^2 + rr + |p|^2) of any light
+    // the per-light loop runs as before: largest difference 0.05 of an 8-bit step in 36 M random float32 channels
     "  if(vpo.w > 0.5 && toon_px.z > 0.5){\n"
     "    vec3 qx = dFdx(vpo.xyz), qy = dFdy(vpo.xyz);\n"
-    "    vec4 den = max(ki_q[0] + ki_q[1]*vpo.x + ki_q[2]*vpo.y + ki_q[3]*vpo.z + dot(vpo.xyz, vpo.xyz), ki_q[4]); float kb = dot(ki_q[5], 1.0/den);\n"
+    "    float pp = dot(vpo.xyz, vpo.xyz); vec4 den = max(ki_q[0] + ki_q[1]*vpo.x + ki_q[2]*vpo.y + ki_q[3]*vpo.z + pp, ki_q[4]); float kb = dot(ki_q[5], 1.0/den);\n"
     "    if(kb >= ki_cut){\n"
     "    vec3 fn = cross(qx, qy); float fl = dot(fn,fn); fn = fl > 1e-20 ? fn*inversesqrt(fl) : vec3(0.0); if(dot(fn, vpo.xyz) > 0.0) fn = -fn;\n"
     "    vec3 kl = vec3(0.0);\n"
-    "    for(int i=0;i<4;i++){ if(ki_a[i] <= 0.0) continue; vec3 d = fx_lp[i].xyz - vpo.xyz; float r2 = dot(d,d), rr = fx_lp[i].w*fx_lp[i].w;\n"
+    "    vec4 r2q = den - ki_q[4];\n"
+    "    if(all(greaterThanEqual(r2q, 1e-4*(ki_q[0] + pp)))){ vec4 fd = -0.5*(ki_q[1]*fn.x + ki_q[2]*fn.y + ki_q[3]*fn.z) - dot(fn, vpo.xyz);\n"
+    "      vec4 w = vec4(fx_lc[0].w, fx_lc[1].w, fx_lc[2].w, fx_lc[3].w) * (0.35 + 0.65*clamp(fd*inversesqrt(max(r2q, 1e-12)), 0.0, 1.0)) * ki_q[4]/den;\n"
+    "      kl = fx_lc[0].rgb*w.x + fx_lc[1].rgb*w.y + fx_lc[2].rgb*w.z + fx_lc[3].rgb*w.w; }\n"
+    "    else for(int i=0;i<4;i++){ if(ki_a[i] <= 0.0) continue; vec3 d = fx_lp[i].xyz - vpo.xyz; float r2 = dot(d,d), rr = fx_lp[i].w*fx_lp[i].w;\n"
     "      float wr = 0.35 + 0.65*max(dot(fn, d*inversesqrt(max(r2,1e-12))), 0.0); kl += fx_lc[i].rgb * (fx_lc[i].w * wr * rr/(rr + r2)); }\n"
     "    vec3 kc = col.rgb + min(kl*toon_px.w, vec3(1.0))*(0.35 + 0.65*col.rgb);\n"
     "    vec3 ov = max(kc - 0.75, 0.0); col.rgb = max(min(kc, vec3(0.75)) + ov/(1.0 + ov*4.0), col.rgb);\n"
@@ -1218,14 +1225,21 @@ static const char* GLR_FS_LITE =
     // ki_a: per light the most it can add (strength x brightest channel x gain; 0 = unused slot; the lights come packed first); where all
     // of them together add less than ki_cut (half a step of 8 bits) the light cannot change the pixel and the rest is skipped (far scenery).
     // That sum (ka rr / (rr + r2) per light) as one vector expression from ki_q (see glr_flush_queue): -3/5 % of GPU in battle against
-    // a loop over the lights; 0 different decisions in 8 M random float32 points
+    // a loop over the lights; 0 different decisions in 8 M random float32 points.
+    // The light itself from the same vectors (r2 = den - rr, the cosine from -P.fn/2 - p.fn): -2/11 % more. That form loses
+    // precision near a light's centre (big |P|^2 and |p|^2 cancelling), so within r2 < 1e-4 (|P|^2 + rr + |p|^2) of any light
+    // the per-light loop runs as before: largest difference 0.05 of an 8-bit step in 36 M random float32 channels
     "  if(vpo.w > 0.5 && toon_px.z > 0.5){\n"
     "    vec3 qx = dFdx(vpo.xyz), qy = dFdy(vpo.xyz);\n"
-    "    vec4 den = max(ki_q[0] + ki_q[1]*vpo.x + ki_q[2]*vpo.y + ki_q[3]*vpo.z + dot(vpo.xyz, vpo.xyz), ki_q[4]); float kb = dot(ki_q[5], 1.0/den);\n"
+    "    float pp = dot(vpo.xyz, vpo.xyz); vec4 den = max(ki_q[0] + ki_q[1]*vpo.x + ki_q[2]*vpo.y + ki_q[3]*vpo.z + pp, ki_q[4]); float kb = dot(ki_q[5], 1.0/den);\n"
     "    if(kb >= ki_cut){\n"
     "    vec3 fn = cross(qx, qy); float fl = dot(fn,fn); fn = fl > 1e-20 ? fn*inversesqrt(fl) : vec3(0.0); if(dot(fn, vpo.xyz) > 0.0) fn = -fn;\n"
     "    vec3 kl = vec3(0.0);\n"
-    "    for(int i=0;i<4;i++){ if(ki_a[i] <= 0.0) continue; vec3 d = fx_lp[i].xyz - vpo.xyz; float r2 = dot(d,d), rr = fx_lp[i].w*fx_lp[i].w;\n"
+    "    vec4 r2q = den - ki_q[4];\n"
+    "    if(all(greaterThanEqual(r2q, 1e-4*(ki_q[0] + pp)))){ vec4 fd = -0.5*(ki_q[1]*fn.x + ki_q[2]*fn.y + ki_q[3]*fn.z) - dot(fn, vpo.xyz);\n"
+    "      vec4 w = vec4(fx_lc[0].w, fx_lc[1].w, fx_lc[2].w, fx_lc[3].w) * (0.35 + 0.65*clamp(fd*inversesqrt(max(r2q, 1e-12)), 0.0, 1.0)) * ki_q[4]/den;\n"
+    "      kl = fx_lc[0].rgb*w.x + fx_lc[1].rgb*w.y + fx_lc[2].rgb*w.z + fx_lc[3].rgb*w.w; }\n"
+    "    else for(int i=0;i<4;i++){ if(ki_a[i] <= 0.0) continue; vec3 d = fx_lp[i].xyz - vpo.xyz; float r2 = dot(d,d), rr = fx_lp[i].w*fx_lp[i].w;\n"
     "      float wr = 0.35 + 0.65*max(dot(fn, d*inversesqrt(max(r2,1e-12))), 0.0); kl += fx_lc[i].rgb * (fx_lc[i].w * wr * rr/(rr + r2)); }\n"
     "    vec3 kc = col.rgb + min(kl*toon_px.w, vec3(1.0))*(0.35 + 0.65*col.rgb);\n"
     "    vec3 ov = max(kc - 0.75, 0.0); col.rgb = max(min(kc, vec3(0.75)) + ov/(1.0 + ov*4.0), col.rgb);\n"
