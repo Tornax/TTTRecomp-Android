@@ -448,7 +448,8 @@ static void list_dir_raw(const std::string& folder, std::vector<DirEntry>& out) 
     out.insert(out.end(), v.begin(), v.end());
     std::lock_guard<std::mutex> g(lx_mx);
     lx_miss++;
-    lx_rec[k] = std::move(v);
+    // empty is not recorded: the keys ignore case, and a lowercase spelling that a case-sensitive disk cannot open would hide the real folder
+    if (!v.empty()) lx_rec[k] = std::move(v);
 }
 static std::string lx_file() { return lx_dir + "/cache/ls_index.bin"; }
 static void lx_drop(const char* why) {
@@ -575,7 +576,7 @@ static void ls_prefetch(std::vector<std::string> dirs, bool tree = false) {
                     dprof[35].n++;
                     if (tree) for (auto& x : v) if (x.dir) sub.push_back(f + "/" + x.name);
                     std::lock_guard<std::mutex> g(ls_mx);
-                    ls_memo.emplace(k, std::move(v));
+                    if (!v.empty()) ls_memo.emplace(k, std::move(v));   // same reason as in list_dir_raw
                 }
                 std::lock_guard<std::mutex> g(q->mx);
                 for (auto& x : sub) q->q.push_back(std::move(x));
