@@ -3,6 +3,17 @@
 Actualizado: 2026-12-05. Rama `android-port`: commits locales (sin push desde la fase 6). Detalle de cada tema en `PLAN_HILO_GE.md`, `NOTAS.md` y
 `ROADMAP_ANDROID.md`. Orden sugerido de arriba abajo.
 
+## 000000. Merge con upstream 5e74a2c y APK instaladora 0.3.0-alpha (2026-12-08)
+
+22 commits (batallas PD, mecánicas SZ, cambio de cuerpos, efectos de animación con evento propio). Adaptaciones en el commit
+del merge. Termux: assets 0 fallos, benchmark a 60 fps con 0 errores GL. Instalación desde cero simulada con el contenido de
+la APK (6 min, `libmain.so` sin símbolos pendientes). APK personal y datos en `/sdcard/TTTRecomp` (registro anterior:
+`run_android.2155.log`). Release v0.3.0-alpha. El borrador v0.2.0-alpha (sin APK) sigue ahí.
+- [ ] Teléfono: APK personal (combate normal; una batalla PD desde Entrenamiento o Batalla libre; menú táctil > Juego).
+- [ ] Teléfono: instalación completa con la instaladora 0.3.0 (no se prueba desde la 0.1.0).
+- [ ] Batallas PD con toques: el cambio manual pide mando (L3+R3) o teclado (X); falta un botón táctil.
+- [ ] El perfil PGO es de antes del merge: regrabar si se nota en la CPU. La instaladora no usa PGO.
+
 ## 00000. Registro del 2026-12-07 y APK 14:41
 
 `run_android.2238.log` (APK 22:38, ~46 min): 60 fps en combate casi todo el tiempo; GPU 75-94 % ocupada a 600-967 de
