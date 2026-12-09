@@ -4,8 +4,8 @@
      game is built on the phone (CompilarService), then loaded from the app's storage by TTTActivity. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.tornax.tttrecomp"
-    android:versionCode="2"
-    android:versionName="0.2.0-alpha">
+    android:versionCode="3"
+    android:versionName="0.3.0-alpha">
 
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="34" />
     <uses-feature android:glEsVersion="0x00030002" android:required="true" />
