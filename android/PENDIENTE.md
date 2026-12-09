@@ -11,7 +11,15 @@ la APK (6 min, `libmain.so` sin símbolos pendientes). APK personal y datos en `
 `run_android.2155.log`). Release v0.3.0-alpha. El borrador v0.2.0-alpha (sin APK) sigue ahí.
 - [ ] Teléfono: APK personal (combate normal; una batalla PD desde Entrenamiento o Batalla libre; menú táctil > Juego).
 - [ ] Teléfono: instalación completa con la instaladora 0.3.0 (no se prueba desde la 0.1.0).
-- [ ] Batallas PD con toques: el cambio manual pide mando (L3+R3) o teclado (X); falta un botón táctil.
+- [x] Batallas PD con toques: botón CAMBIO (`TC_PD`), solo durante la batalla PD con 2+ miembros; tocar cambia, deslizar
+      arriba/abajo elige; se quita/añade en Ajustes > Controles > Mover controles (`pd` en `android.cfg`). Probado en
+      Termux. No está en la release 0.3.0-alpha.
+- [ ] Sin probar: mantener + deslizar con el mod de barras SZ (no está instalado).
+- [x] Termux (disco con mayúsculas distintas), `SELECT_3D=1` y sin cachés: `disc: falta Menus/menu_title.pak` y el juego leía
+      la ISO sin parches (el selector PD de Batalla libre no se veía). La precarga guardaba vacía la carpeta pedida en
+      minúsculas. Arreglado en `disc.h`. En `/sdcard` (no distingue mayúsculas) no pasaba.
+- [ ] Termux/Zink: el destello solar (`FX_SUN`) llena el combate de bloques de colores (también con llvmpipe bajo Zink);
+      el merge no toca el efecto. Ver si en el teléfono sale.
 - [ ] El perfil PGO es de antes del merge: regrabar si se nota en la CPU. La instaladora no usa PGO.
 
 ## 00000. Registro del 2026-12-07 y APK 14:41

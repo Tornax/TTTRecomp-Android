@@ -97,7 +97,7 @@ static int modo_vista() {
 }
 // android.cfg: on-screen controls and the widest picture, set from the menu (Controls, Graphics > Display). The
 // environment variables give the starting values; the file, once written, wins
-enum { TG_FACE, TG_STICK, TG_DPAD, TG_L, TG_R, TG_SELECT, TG_START, TG_MENU, TG_N };
+enum { TG_FACE, TG_STICK, TG_DPAD, TG_L, TG_R, TG_SELECT, TG_START, TG_MENU, TG_PD, TG_N };   // android.cfg saves the numbers: add at the end
 struct TouchCfg {
     int show = 2;              // TTT_TOUCH: 2 after the first touch, 1 always, 0 never
     float scale = 1.0f;        // TTT_TOUCH_SCALE
@@ -105,6 +105,7 @@ struct TouchCfg {
     int floating = 1;          // TTT_TOUCH_FLOAT
     int vibrate = 1;           // TTT_TOUCH_VIBRATE
     float aspect = 16.0f / 9.0f;   // TTT_MAX_ASPECT
+    int pd_btn = 1;            // the switch button of PD battles (drawn only during one); removed or added in the editor
     float off[TG_N][2] = {};   // where each group was moved to (screen height units)
 };
 static TouchCfg tcfg;
@@ -125,6 +126,7 @@ static void tcfg_load() {
             else if (sscanf(l, "alpha %f", &a) == 1) tcfg.alpha = a;
             else if (sscanf(l, "float %d", &g) == 1) tcfg.floating = g != 0;
             else if (sscanf(l, "vibrate %d", &g) == 1) tcfg.vibrate = g != 0;
+            else if (sscanf(l, "pd %d", &g) == 1) tcfg.pd_btn = g != 0;
             else if (sscanf(l, "max_aspect %f", &a) == 1) tcfg.aspect = a;
         }
         fclose(f);
@@ -137,6 +139,7 @@ static void tcfg_save() {
     FILE* f = fopen("android.cfg", "w");
     if (!f) return;
     fprintf(f, "show %d\nscale %.2f\nalpha %.2f\nfloat %d\nvibrate %d\nmax_aspect %.4f\n", tcfg.show, tcfg.scale, tcfg.alpha, tcfg.floating, tcfg.vibrate, tcfg.aspect);
+    fprintf(f, "pd %d\n", tcfg.pd_btn);
     for (int g = 0; g < TG_N; g++) if (tcfg.off[g][0] != 0.0f || tcfg.off[g][1] != 0.0f) fprintf(f, "pos %d %.4f %.4f\n", g, tcfg.off[g][0], tcfg.off[g][1]);
     fclose(f);
 }
@@ -446,12 +449,16 @@ static void pads_close(SDL_JoystickID id) {
 // lands and follows it anywhere), a finger on the face buttons slides between them (between two it presses both, as
 // PPSSPP does), the d-pad has 8 directions. When the picture leaves black bars at the sides, L and R and the menu button
 // go into them, off the game's HUD. Size, opacity, positions and the rest come from android.cfg (tcfg), set in the menu
-enum { TC_BTN = 0, TC_STICK = 1, TC_DPAD = 2, TC_FACE = 3, TC_MENU = 4 };
+enum { TC_BTN = 0, TC_STICK = 1, TC_DPAD = 2, TC_FACE = 3, TC_MENU = 4, TC_PD = 5 };
 struct TouchBtn { float x, y, r; uint32_t bit; int kind; int sym; int grp; };   // sym: 1 tri 2 circle 3 cross 4 square 5 pill 6 menu
 static bool touch_seen = false;
 static bool mn_req_touch = false;   // the menu button was pressed (window_sdl.inc opens the menu)
 static std::vector<TouchBtn> touch_layout;
-struct Finger { SDL_FingerID id; float x, y; float x0, y0; int on; };   // on: the control (index in touch_layout) or -1
+struct Finger { SDL_FingerID id; float x, y; float x0, y0; int on; bool out = false, swiped = false; };   // on: the control (index in touch_layout) or -1
+// the PD switch button: what it does now (psp_pd_touch_mode, 0 = hidden) and whether a finger is on it
+static int touch_pd_mode = 0;
+static bool touch_pd_down = false, touch_pd_swiped = false;
+static void touch_pd_cancel() { touch_pd_down = false; pd_tc_held = 0; }
 static std::vector<Finger> fingers;
 static float t_stick_x = 0, t_stick_y = 0, t_stick_cx = -1, t_stick_cy = -1;
 static uint32_t touch_bits = 0, touch_prev = 0;
@@ -497,6 +504,10 @@ static void touch_build(int cw, int ch) {
     touch_layout.push_back({W * 0.5f - 0.11f, 1.0f - 0.035f - rm, rm, PB_SELECT, TC_BTN, 5, TG_SELECT});
     touch_layout.push_back({W * 0.5f + 0.11f, 1.0f - 0.035f - rm, rm, PB_START, TC_BTN, 5, TG_START});
     touch_layout.push_back({mx, my, rmn, 0, TC_MENU, 6, TG_MENU});
+    // PD switch (only during a PD battle): in the right bar under the menu button, else above the face buttons
+    float rp = 0.055f * k, ppx = face_cx + s, ppy = 0.66f - s - rb - rp - 0.03f;
+    if (bar >= 0.12f) { rp = std::min(rp, bar * 0.44f); ppx = W - bar * 0.5f; ppy = my + rmn + rp + 0.035f; }
+    touch_layout.push_back({ppx, ppy, rp, 0, TC_PD, 0, TG_PD});
     for (auto& b : touch_layout) {   // moved by the player (menu > Controls > Move controls), kept on screen
         b.x = std::max(b.r * 0.5f, std::min(W - b.r * 0.5f, b.x + tcfg.off[b.grp][0]));
         b.y = std::max(b.r * 0.5f, std::min(1.0f - b.r * 0.5f, b.y + tcfg.off[b.grp][1]));
@@ -509,6 +520,7 @@ static int touch_pick(float hx, float hy) {
     int best = -1; float bd = 1e9f;
     for (int i = 0; i < (int)touch_layout.size(); i++) {
         const TouchBtn& b = touch_layout[i];
+        if (b.kind == TC_PD && !touch_pd_mode) continue;
         float d = hypotf(hx - b.x, hy - b.y);
         float reach = b.kind == TC_FACE ? b.r + face_s * 0.55f : b.kind == TC_STICK ? b.r * 1.5f : b.kind == TC_DPAD ? b.r * 1.35f : b.kind == TC_MENU ? b.r * 1.5f : b.r * 1.6f;
         if (d < reach && d / reach < bd) { bd = d / reach; best = i; }
@@ -525,12 +537,12 @@ static int touch_pick(float hx, float hy) {
 static void touch_eval(int cw, int ch) {
     if (touch_layout.empty()) touch_build(cw, ch);
     float a = touch_a;
-    uint32_t bits = 0; float sx = 0, sy = 0; bool stick = false;
+    uint32_t bits = 0; float sx = 0, sy = 0; bool stick = false, pd = false;
     for (auto& f : fingers) {
         float hx = f.x * a, hy = f.y;
         if (f.on == -2) {
             f.on = touch_pick(hx, hy);
-            if (f.on >= 0 && touch_layout[f.on].kind == TC_STICK) { f.x0 = hx; f.y0 = hy; }
+            if (f.on >= 0 && (touch_layout[f.on].kind == TC_STICK || touch_layout[f.on].kind == TC_PD)) { f.x0 = hx; f.y0 = hy; }
             if (f.on >= 0 && touch_layout[f.on].kind == TC_MENU) { mn_req_touch = true; f.on = -1; }
         }
         if (f.on < 0) continue;
@@ -541,6 +553,18 @@ static void touch_eval(int cw, int ch) {
             if (m > 1.0f) { vx /= m; vy /= m; m = 1.0f; }
             if (m < 0.12f) vx = vy = 0;                            // dead zone
             sx = vx; sy = vy; stick = true; t_stick_cx = cx; t_stick_cy = cy;
+        } else if (b.kind == TC_PD) {
+            if (!touch_pd_mode) continue;
+            // a tap switches; sliding off the spot where the finger landed picks: a slot of the team panel (SZ bars:
+            // left, up, right, down) or the previous / next candidate (up / down)
+            float dx = hx - f.x0, dy = hy - f.y0, m = std::max(fabsf(dx), fabsf(dy));
+            if (!f.out && m > 0.055f) {
+                f.out = f.swiped = true;
+                bool side = fabsf(dx) > fabsf(dy);
+                if (touch_pd_mode == 1) pd_tc_slot = side ? (dx < 0 ? 1 : 3) : (dy < 0 ? 2 : 4);
+                else if (!side) pd_tc_pick = dy < 0 ? -1 : 1;
+            } else if (m < 0.03f) f.out = false;
+            pd = true; touch_pd_swiped = f.swiped;
         } else if (b.kind == TC_DPAD) {
             float dx = hx - b.x, dy = hy - b.y;
             if (hypotf(dx, dy) > b.r * 0.22f) {
@@ -565,7 +589,12 @@ static void touch_eval(int cw, int ch) {
     // a short tap of the phone's vibrator on every new press (main thread: SDL's haptics go through Java)
     uint32_t fresh = bits & ~touch_prev;
     touch_prev = bits;
-    if (fresh) {
+    // the switch button sends no PSP button: held (opens the panel) with SZ bars, a switch on release otherwise
+    bool pd_new = pd && !touch_pd_down;
+    if (!pd && touch_pd_down && !touch_pd_swiped && touch_pd_mode == 2) pd_tc_tap = 1;
+    touch_pd_down = pd;
+    pd_tc_held = pd && touch_pd_mode == 1;
+    if (fresh || pd_new) {
         if (touch_hap_state == 0 && tcfg.vibrate) {
             touch_hap_state = 2;
             if (SDL_InitSubSystem(SDL_INIT_HAPTIC) == 0 && SDL_NumHaptics() > 0) {
@@ -647,6 +676,7 @@ static void touch_draw_all(int cw, int ch, bool force, bool editing) {
         glDrawArrays(GL_TRIANGLES, 0, 3);
     };
     for (auto& b : touch_layout) {
+        if (b.kind == TC_PD && !(tcfg.pd_btn && (editing || touch_pd_mode))) continue;
         float r = 1, g = 1, bl = 1;
         if (b.bit == PB_TRI) { r = 0.3f; g = 0.9f; bl = 0.6f; }
         else if (b.bit == PB_CIR) { r = 1.0f; g = 0.35f; bl = 0.4f; }
@@ -663,7 +693,7 @@ static void touch_draw_all(int cw, int ch, bool force, bool editing) {
             static const uint32_t D[4] = {PB_UP, PB_RIGHT, PB_DOWN, PB_LEFT};
             static const float DX[4] = {0, 1, 0, -1}, DY[4] = {-1, 0, 1, 0};
             for (int i = 0; i < 4; i++) disc(b.x + DX[i] * b.r * 0.6f, b.y + DY[i] * b.r * 0.6f, b.r * 0.26f, 0, r, g, bl, (held & D[i]) ? 0.85f : 0.4f);
-        } else disc(b.x, b.y, b.r, b.sym, r, g, bl, (b.bit && (held & b.bit)) ? 0.85f : 0.4f);
+        } else disc(b.x, b.y, b.r, b.sym, r, g, bl, ((b.bit && (held & b.bit)) || (b.kind == TC_PD && touch_pd_down && !editing)) ? 0.85f : 0.4f);
     }
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
@@ -705,6 +735,8 @@ static void input_compute() {
     input_sdl_poll(pads, 4, foco ? ventana : nullptr, mouse_real);
     bool ton = touch_on();
     touch_b_out = ton ? touch_bits : 0u;
+    touch_pd_mode = ton && tcfg.pd_btn && ctx_last == CTX_BATTLE ? psp_pd_touch_mode() : 0;
+    if (!touch_pd_mode) touch_pd_cancel();
     if (ton && (t_stick_x != 0 || t_stick_y != 0)) {
         float sx = std::max(-1.0f, std::min(1.0f, t_stick_x)), sy = std::max(-1.0f, std::min(1.0f, t_stick_y));
         touch_s_out = (uint16_t)(std::lround(128.0f + sx * 127.0f) | std::lround(128.0f + sy * 127.0f) << 8);
@@ -845,7 +877,7 @@ static bool eventos() {
         default: break;
         }
     }
-    if (mn_open || osk_on) { fingers.clear(); touch_bits = 0; t_stick_x = t_stick_y = 0; return abierta; }
+    if (mn_open || osk_on) { fingers.clear(); touch_bits = 0; t_stick_x = t_stick_y = 0; touch_pd_cancel(); return abierta; }
     if (touched || !fingers.empty()) touch_eval(cw, ch);
     else if (touch_bits || t_stick_x || t_stick_y) { touch_bits = 0; t_stick_x = t_stick_y = 0; }
     if (mn_req_touch) { mn_req_touch = false; mn_req = true; }

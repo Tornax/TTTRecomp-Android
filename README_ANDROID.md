@@ -24,7 +24,7 @@ Like the PC version, this is not an emulator. The game code is translated ahead 
 **Not working yet / untested:**
 - Online and LAN matches: ported, not yet tested in a real match. Discord is not available on Android.
 - Bluetooth controllers: mapping support is there but has not been tested with a real controller.
-- PD team battles: switching members by hand needs a controller (L3 + R3) or a keyboard (X); there is no touch button for it yet.
+- PD team battles: a **SWAP** button appears on screen during the fight (not in release 0.3.0-alpha yet). Tap it to switch; slide up or down from it to pick the team mate (with the SZ HUD mod: hold it and slide towards the one you want). It can be removed or added back in Settings > Controls > Move controls.
 - Other phones and GPUs (Mali, older Adreno): unknown. A phone with a recent Snapdragon is recommended.
 
 ## Requirements

@@ -291,6 +291,23 @@ int psp_input_pd_slot(int j) {
     pd_slot.store(o * 8 + j);
     return 1;
 }
+#ifndef _WIN32
+// port, on-screen switch button (ui/window_sdl.inc): 0 the local player has nobody to switch to, 1 SZ bars (holding opens
+// the team panel), 2 other bars (a press switches to the candidate)
+int psp_pd_touch_mode() {
+    if (!pd_live) return 0;
+    uint32_t tb = psp_l32(0x08A7DBC8u), b = guest_ptr(tb) ? psp_l32(tb + 4) : 0;
+    int n = guest_ptr(tb) ? (int)psp_l32(tb) : 0;
+    if (!guest_ptr(b) || n <= 0 || n > 8) return 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t f = b + i * 0x1A90u;
+        if ((int)psp_l32(f + 0x2C) != local_slot_cache || !psp_l32(f + 0xC)) continue;
+        int t = (int)psp_l32(f + 4);
+        return t >= 0 && t <= 1 && pd_t[t].n >= 2 ? (pd_sz_bars() ? 1 : 2) : 0;
+    }
+    return 0;
+}
+#endif
 static int pd_bench(const PdTeam& T, int j) {   // j-th bench member in team order (the active one left out)
     for (int k = 0; k < T.n; k++) if (k != T.act && !T.m[k].gone && j-- == 0) return k;
     return -1;

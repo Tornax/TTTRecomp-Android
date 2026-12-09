@@ -615,7 +615,7 @@ static const MnDesc MN_DESC[] = {
     {"Opacity", "How visible the on-screen buttons are.", "Qué tan visibles son los botones en pantalla."},
     {"Floating stick", "The stick centres where the thumb lands. Off: it stays in its place.", "El stick se centra donde apoyas el pulgar. Desactivado: se queda en su sitio."},
     {"Tap vibration", "A short vibration on every press of an on-screen button.", "Una vibración corta al pulsar cada botón en pantalla."},
-    {"Move controls...", "Drag the on-screen controls to where they suit your hands.", "Arrastra los controles en pantalla adonde te queden cómodos."},
+    {"Move controls...", "Drag the on-screen controls to where they suit your hands, and add or remove the PD switch button.", "Arrastra los controles a tu gusto y añade o quita el botón de cambio de las batallas PD."},
     {"Reset positions", "Puts every on-screen control back in its original place.", "Devuelve cada control en pantalla a su lugar original."},
     {"Image fit", "How the image fills the screen: black bars keep the original shape, stretch fills it and widen shows more of the 3D scene.", "Cómo llena la imagen la pantalla: bandas negras conserva la forma original, estirar la llena y ampliar muestra más de la escena 3D."},
     {"Widest image", "How wide the widened view gets. Past 16:9 some menus show empty corners.", "Hasta dónde se ensancha la vista ampliada. Más allá de 16:9 algunos menús muestran esquinas vacías."},
@@ -764,16 +764,19 @@ static void mn_confirm_do(bool yes) {
 
 // ---- on-screen controls editor: every group of controls is dragged to its place
 static float mn_edit_saved[TG_N][2];
+static int mn_edit_saved_pd = 1;
 static int mn_edit_grp = -1;
 static float mn_edit_fx = 0, mn_edit_fy = 0, mn_edit_ox = 0, mn_edit_oy = 0;
 static SDL_FingerID mn_edit_fid = 0;
-static void mn_edit_begin() { memcpy(mn_edit_saved, tcfg.off, sizeof(tcfg.off)); mn_mode = 1; mn_edit_grp = -1; touch_layout.clear(); }
+static void mn_edit_begin() { memcpy(mn_edit_saved, tcfg.off, sizeof(tcfg.off)); mn_edit_saved_pd = tcfg.pd_btn; mn_mode = 1; mn_edit_grp = -1; touch_layout.clear(); }
 static void mn_edit_end(bool keep) {
-    if (keep) tcfg_save(); else memcpy(tcfg.off, mn_edit_saved, sizeof(tcfg.off));
+    if (keep) tcfg_save(); else { memcpy(tcfg.off, mn_edit_saved, sizeof(tcfg.off)); tcfg.pd_btn = mn_edit_saved_pd; }
     touch_layout.clear(); mn_mode = 0; mn_edit_grp = -1;
 }
-// editor bar: three buttons centred at the top of the screen (game pixels)
-static void mn_edit_btn(int i, float* x, float* y, float* w, float* h) { *w = 78; *h = 18; *x = mn_vw * 0.5f - 123 + i * 84; *y = 30; }
+// editor bar: three buttons centred at the top of the screen and, under them, add / remove the PD switch (game pixels)
+static void mn_edit_btn(int i, float* x, float* y, float* w, float* h) {
+    *w = i < 3 ? 78 : 246; *h = 18; *x = mn_vw * 0.5f - 123 + (i < 3 ? i * 84 : 0); *y = i < 3 ? 30 : 51;
+}
 
 // ---- player-name keyboard (the game's Osk dialog): the system keyboard types into a field drawn over the game
 static std::mutex osk_mx;
@@ -848,10 +851,11 @@ static void mn_tap(float x, float y) {
 }
 
 static void mn_edit_down(SDL_FingerID id, float x, float y) {
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         float bx, by, bw, bh; mn_edit_btn(i, &bx, &by, &bw, &bh);
         if (mn_in(x, y, bx, by, bw, bh)) {
-            if (i == 0) mn_edit_end(true);
+            if (i == 3) { tcfg.pd_btn = !tcfg.pd_btn; mn_edit_grp = -1; }
+            else if (i == 0) mn_edit_end(true);
             else if (i == 1) { memset(tcfg.off, 0, sizeof(tcfg.off)); touch_layout.clear(); }
             else mn_edit_end(false);
             return;
@@ -862,6 +866,7 @@ static void mn_edit_down(SDL_FingerID id, float x, float y) {
     int best = -1; float bd = 1e9f;
     for (int i = 0; i < (int)touch_layout.size(); i++) {
         const TouchBtn& b = touch_layout[i];
+        if (b.kind == TC_PD && !tcfg.pd_btn) continue;
         float reach = b.kind == TC_FACE ? b.r + face_s * 0.6f : b.kind == TC_BTN ? b.r * 1.8f : b.r * 1.2f;
         float d = hypotf(hx - b.x, hy - b.y);
         if (d < reach && d / reach < bd) { bd = d / reach; best = i; }
@@ -1201,7 +1206,7 @@ static void mn_draw_editor() {
     touch_draw_all(mn_cw, mn_ch, true, true);
     mn_gl_begin(mn_cw, mn_ch);
     float w = 270, x = mn_vw * 0.5f - w * 0.5f;
-    mn_spr(MP_DIALOG, x, 4, w, 52);
+    mn_spr(MP_DIALOG, x, 4, w, 73);
     mn_txt(0, MN_DS, mn_s("Drag each control to its place", "Arrastra cada control a su sitio"), x + 8, 10, w - 16, 14, 1, 0xFFFFFF);
     static const char* B[3][2] = {{"Done", "Listo"}, {"Reset", "Restablecer"}, {"Cancel", "Cancelar"}};
     for (int i = 0; i < 3; i++) {
@@ -1209,6 +1214,10 @@ static void mn_draw_editor() {
         mn_spr(MP_BUTTON, bx, by, bw, bh, i == 0 ? 1.0f : 0.6f);
         mn_txt(0, MN_TS, mn_s(B[i][0], B[i][1]), bx, by, bw, bh, 1, i == 0 ? 0xEF3300 : 0xFFFFFF);
     }
+    float bx, by, bw, bh; mn_edit_btn(3, &bx, &by, &bw, &bh);
+    mn_spr(MP_BUTTON, bx, by, bw, bh, 0.6f);
+    mn_txt(0, MN_DS, tcfg.pd_btn ? mn_s("Remove the switch button (PD battles)", "Quitar el botón de cambio (batallas PD)")
+                                 : mn_s("Add the switch button (PD battles)", "Añadir el botón de cambio (batallas PD)"), bx, by, bw, bh, 1, 0xFFFFFF);
 }
 static void osk_draw() {
     float w = 250, x = mn_vw * 0.5f - w * 0.5f, y = 8;
@@ -1296,11 +1305,13 @@ static void touch_labels(int cw, int ch, float alpha) {
     if (!mn_gl_begin(cw, ch)) return;
     for (const TouchBtn& b : touch_layout) {
         const char* s = b.bit == PB_L ? "L" : b.bit == PB_R ? "R" : b.bit == PB_SELECT ? "SELECT" : b.bit == PB_START ? "START" : nullptr;
+        bool pd = b.kind == TC_PD && tcfg.pd_btn && ((mn_open && mn_mode == 1) || touch_pd_mode);
+        if (pd) s = mn_s("SWAP", "CAMBIO");
         if (!s) continue;
-        float h = b.r * 0.9f * ch / mn_fs, w = b.r * 3.0f * ch / mn_fs;   // game pixels
+        float h = b.r * 0.9f * ch / mn_fs, w = b.r * (pd ? 1.75f : 3.0f) * ch / mn_fs;   // game pixels
         float x = b.x * ch / mn_fs - w * 0.5f, y = b.y * ch / mn_fs - h * 0.5f;
         float size = std::min(h / 13.0f, s[1] ? 0.55f * h / 11.0f : h / 12.0f);
-        bool held = (botones.load() & b.bit) != 0;
+        bool held = pd ? touch_pd_down : (botones.load() & b.bit) != 0;
         mn_txt(0, size, s, x, y, w, h, 1, 0xFFFFFF, std::min(1.0f, (held ? 0.95f : 0.6f) * alpha));
     }
     mn_gl_end();

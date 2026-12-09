@@ -23,6 +23,11 @@ int psp_input_switch();
 int psp_input_pick(int dir);
 int psp_input_pd_panel(int held, int dev);
 int psp_input_pd_slot(int j);
+#ifndef _WIN32
+// touch screens: the on-screen switch button of PD battles (ui/window_sdl.inc), applied by player 1's engine
+int psp_pd_touch_mode();
+static std::atomic<int> pd_tc_held{0}, pd_tc_slot{0}, pd_tc_tap{0}, pd_tc_pick{0};   // slot 1..4 left up right down; pick -1 / 1
+#endif
 static int input_log = -1;
 static bool input_log_on() { if (input_log < 0) { const char* e = getenv("TTT_INPUT_LOG"); input_log = e ? atoi(e) : 0; } return input_log > 0; }
 
@@ -797,6 +802,10 @@ static void engine(int ctx, bool focused, bool mouse_ok, uint32_t* b, float* sx,
     static bool pd_prev = false, pd_fired = false;
     bool pd_held = ctx == CTX_BATTLE && eng == eng_st && ((padv_main[P_L3] >= 0.5f && padv_main[P_R3] >= 0.5f) || (focused && (GetAsyncKeyState('X') & 0x8000)));
     bool pd_padh = padv_main[P_L3] >= 0.5f && padv_main[P_R3] >= 0.5f;
+#ifndef _WIN32
+    // the on-screen button held (SZ bars) counts as the pad: the team panel shows stick directions
+    if (ctx == CTX_BATTLE && eng == eng_st && pd_tc_held.load()) pd_held = pd_padh = true;
+#endif
     bool pd_pan = eng == eng_st && psp_input_pd_panel(pd_held ? 1 : 0, pd_padh ? 0 : 1) != 0;
     if (eng == eng_st) pd_pan_input(pd_pan, pd_padh ? 0 : 1, focused, mouse_ok);
     if (!pd_held) pd_fired = false;
@@ -804,6 +813,16 @@ static void engine(int ctx, bool focused, bool mouse_ok, uint32_t* b, float* sx,
     else if (!pd_prev && psp_input_switch()) pd_fired = true;
     if (pd_fired) tw_zk = tw_r3 = false;
     pd_prev = pd_held;
+#ifndef _WIN32
+    if (eng == eng_st) {   // what the finger did since the last read: a panel slot, a tap (switch), a swipe (candidate)
+        int sl = pd_tc_slot.exchange(0), tap = pd_tc_tap.exchange(0), pk = pd_tc_pick.exchange(0);
+        if (ctx == CTX_BATTLE) {
+            if (sl) { if (!pd_pan) psp_input_pd_panel(1, 0); psp_input_pd_slot(sl - 1); }   // slid and lifted within one read
+            if (tap) psp_input_switch();
+            if (pk) psp_input_pick(pk);
+        }
+    }
+#endif
     if (eng == eng_st) tw_input(tw_zk, tw_r3, focused, mouse_ok, clash);
     for (int a = 0; a < N_ACTIONS; a++) {
         const Action& A = ACT[a];
