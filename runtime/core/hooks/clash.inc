@@ -23,12 +23,19 @@ static void gc_regions() {
 // a 0x6B / 0x6C mix (BT3 0x48, story only) = aerial clash (flag 0x86, actions 0x10A/0x10B, states 0xB..0xD). With both fighters in
 // sparking (flag 0x13) one of them shows 0x6C for this check. Gameplay: always on in network battles
 static bool ac_f(uint32_t cb, int n) { return (psp_l8(cb + 0xDC8u + n) | psp_l8(cb + 0xF6Au + n)) != 0; }
-static void ac_check(Ctx& c, void (*orig)(Ctx&)) {
+// aerial clash exchange window by CPU level: easy up to Normal, medium Strong/Very strong and between humans, hard Maestro
+static int rv_cpu_level(int k);
+static int pw_st[4];
+static int si_logs = 0;
+static bool ac_on() {
     static int on = 1, n = 0;
     if ((n++ & 63) == 0) { const char* e = getenv("TTT_AIR_CLASH"); on = e && *e ? atoi(e) : 1; }
-    uint32_t md = psp_l32(0x08B48A28u), t = psp_l32(0x08A7DBC8u);
-    bool net = md >= 11 && md <= 13;
-    if ((!on && !net) || t < 0x08800000u || t >= 0x10000000u) { orig(c); return; }
+    uint32_t md = psp_l32(0x08B48A28u);
+    return on || (md >= 11 && md <= 13);
+}
+static void ac_check(Ctx& c, void (*orig)(Ctx&)) {
+    uint32_t t = psp_l32(0x08A7DBC8u);
+    if (!ac_on() || t < 0x08800000u || t >= 0x10000000u) { orig(c); return; }
     uint32_t cnt = psp_l32(t), base = psp_l32(t + 4), sw[4];
     int ns = 0;
     for (uint32_t i = 0; i < cnt && i < 4; i++) {
@@ -84,7 +91,31 @@ static void ac_manager(Ctx& c, void (*orig)(Ctx&), uint32_t t, uint32_t st) {
     if (af_cnt) { if (psp_l32(af_cnt) != af_cv) psp_s32(af_cnt, af_cv); af_cnt = 0; }
 }
 
+static int32_t si_level(uint32_t t) {
+    uint32_t cnt = psp_l32(t), b = psp_l32(t + 4);
+    int lv = -1;
+    for (uint32_t i = 0; i < cnt && i < 8; i++) {
+        uint32_t f = b + 0x1A90u * i, a = psp_l32(f + 0x984);
+        if (psp_l32(f + 0xC) && (a == 0x10A || a == 0x10B) && psp_l8(f + 0x1690) && psp_l32(f) < 4u) lv = std::max(lv, rv_cpu_level((int)psp_l32(f)));
+    }
+    return lv < 0 ? 1 : lv == 0 ? 0 : lv == 3 ? 2 : 1;
+}
+static void clash_manager_in(Ctx& c, void (*orig)(Ctx&));
 static void clash_manager(Ctx& c, void (*orig)(Ctx&)) {
+    uint32_t t = psp_l32(0x08A7DBC8u);
+    bool ok = t >= 0x08800000u && t < 0x10000000u;
+    uint32_t st = ok ? psp_l32(t + 0x40) : 0;
+    int32_t lv = ok && st >= 0xB && st <= 0xD && ac_on() ? si_level(t) : -1;
+    if (lv >= 0) {
+        static uint32_t st_prev = 0;
+        if (st_prev != st && st == 0xB && si_logs < 30) { si_logs++; printf("choque: nivel del intercambio %d -> %d\n", (int)psp_l32(t + 0xB0), lv); }
+        st_prev = st;
+        psp_s32(t + 0xB0, (uint32_t)lv);
+    }
+    clash_manager_in(c, orig);
+    if (lv >= 0) psp_s32(t + 0xB0, (uint32_t)lv);
+}
+static void clash_manager_in(Ctx& c, void (*orig)(Ctx&)) {
     int modo = gc_modo();
     uint32_t t = psp_l32(0x08A7DBC8u);
     bool ok = t >= 0x08800000u && t < 0x10000000u;

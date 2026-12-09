@@ -501,7 +501,14 @@ static std::vector<MnRow> mn_page() {
         r.push_back(mn_gw("Transform wait", "Espera de transformación", &g.trwait, lv({{"Off", "No"}, {"Until loaded", "Hasta cargar"}, {"Loaded + 1 s", "Cargado + 1 s"}, {"Loaded + 2 s", "Cargado + 2 s"}, {"Loaded + 3 s", "Cargado + 3 s"}})));
         r.push_back(mn_gw("Quick blast recovery (fix)", "Recuperación rápida de ráfaga (fix)", &g.blastend, OFF()));
         r.push_back(mn_gw("Aerial clash", "Choque aéreo", &g.aclash, OFF()));
+        r.push_back(mn_gw("Kaio-ken by levels", "Kaio-ken por niveles", &g.kaioken, OFF()));
+        r.push_back(mn_gw("Real body change", "Cambio de cuerpos real", &g.bodych, OFF()));
         r.push_back(mn_gw("Two-phase charge (SZ)", "Carga en dos fases (SZ)", &g.chg2, OFF()));
+        r.push_back(mn_head("SZ mechanics", "Mecánicas SZ"));
+        r.push_back(mn_gw("Revenge Counter", "Revenge Counter", &g.szrev, OFF()));
+        r.push_back(mn_gw("Super Perception", "Super Perception", &g.szper, OFF()));
+        r.push_back(mn_gw("Smash reflect", "Devolver con golpetazo", &g.szsmash, OFF()));
+        r.push_back(mn_gw("Power Impact", "Power Impact", &g.szpow, OFF()));
         r.push_back(mn_head("Camera", "Cámara"));
         r.push_back(mn_gw("BT3 camera", "Cámara BT3", &g.bt3cam, OFF()));
         r.push_back(mn_gw("Original close-cam silhouette", "Silueta original en cámara cercana", &g.camsil, OFF()));
@@ -656,6 +663,12 @@ static const MnDesc MN_DESC[] = {
     {"Two-phase charge (SZ)", "Ki charge in two phases with its own effects, based on Sparking Zero. Experimental.", "Carga de ki en dos fases con sus propios efectos, basada en Sparking Zero. Experimental."},
     {"Voice on character select", "The character says one of its lines when you choose it (Character Reference mod).", "El personaje dice una de sus frases al elegirlo (mod Character Reference)."},
     {"Aerial clash", "Two fighters in Sparking mode colliding in a dash start BT3's aerial clash.", "Dos luchadores en modo Sparking que chocan en acometida inician el choque aéreo de BT3."},
+    {"Real body change", "Ginyu's Body Change really swaps both fighters when he wins or ties the struggle.", "El Cambio de cuerpo de Ginyu intercambia de verdad a ambos luchadores si gana o empata el forcejeo."},
+    {"Kaio-ken by levels", "Using Kaio-ken again raises it up to x20: stronger at every level, with a higher cost.", "Usar el Kaio-ken otra vez lo sube hasta x20: más fuerte en cada nivel, con un costo mayor."},
+    {"Revenge Counter", "Transform button while taking a combo: counterattack for 2 energy. Always on online.", "Botón de transformar mientras recibes un combo: contraataque por 2 de energía. Siempre activo en línea."},
+    {"Super Perception", "Hold Guard + Ki blast: dodges the next melee hit or sends a ki blast back, for 1 energy. Drains ki.", "Mantén Guardia + Ráfaga: esquiva el siguiente golpe o devuelve una ráfaga, por 1 de energía. Consume ki."},
+    {"Smash reflect", "A charged smash attack sends back ki blasts that hit it from the front. Always on online.", "El golpetazo (golpe cargado) devuelve las ráfagas que le llegan de frente. Siempre activo en línea."},
+    {"Power Impact", "Both fighters grabbing at once start a struggle; the winner lands a stunning blow. Always on online.", "Si los dos agarran a la vez, forcejean y el ganador da un golpe que aturde. Siempre activo en línea."},
     {"Impact frame", "Animations can turn the screen into a manga style frame or leave only the effects on black.", "Las animaciones pueden volver la pantalla un cuadro estilo manga o dejar solo los efectos sobre negro."},
     {"Aura outline", "Animations can surround the fighter with a soft colored outline.", "Las animaciones pueden rodear al luchador con un contorno suave de color."},
     {"Afterimage trail", "Animations can leave translucent copies of the fighter while moving.", "Las animaciones pueden dejar copias translúcidas del luchador al moverse."},

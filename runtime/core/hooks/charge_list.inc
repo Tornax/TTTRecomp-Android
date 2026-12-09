@@ -147,6 +147,7 @@ static void cl_fill(const Ctx& c, uint32_t o) {
                 sk = b;
             }
         }
+        if (i < 2) sn = kai_list_name(cl_f, i, sn);   // Kaio-ken: the next multiplier
         v[nv++] = {cl_kind(sk), i, sn, sk};
     }
     if (six && nv < 6) { uint32_t dk, dn; cl_dex(&dk, &dn); v[nv++] = {cl_kind(dk), 99, dn, dk}; }
@@ -203,6 +204,7 @@ static void cl_costs(const Ctx& c) {
         else if (cl_type[r] == 0 && i >= 0 && i <= 1) { cost = (int)hud_guest(c, 0x089A42B0u, cl_f, (uint32_t)i); lock = en < cost; }
         else if (cl_type[r] == 1 && i >= 2 && i <= 3) { cost = (int)hud_guest(c, 0x089A25D8u, cl_f, (uint32_t)i); lock = ki < cost; }
         else cl_type[r] = 2;
+        if (cl_type[r] == 0 && kai_blocked(cl_f, i)) { cost = 0; lock = true; }   // Kaio-ken at x20 or locked: no cost digits
         cl_cost[r] = cost; cl_lock[r] = lock;
         int key = cost * 2 + lock;
         if (key != seen[r] && logs < 60) {
@@ -560,7 +562,8 @@ static uint32_t nm_text(const Ctx& c, uint32_t f, bool* player) {
     }
     uint32_t ent = psp_l32(0x08B61178u + 4 * psp_l32(f + 0x2C));
     if (!ent) return 0;
-    uint32_t g = hud_guest(c, 0x08852B58u, psp_l32(ent + 8)) & 0xFF;
+    uint32_t ch = gb_name_of(f);
+    uint32_t g = hud_guest(c, 0x08852B58u, ch != 0xFFFFFFFFu ? ch : psp_l32(ent + 8)) & 0xFF;
     if (g == 0xFF) return 0;
     uint32_t id = psp_l32(ro_name_tab_b() + 4 * g), a1 = psp_l8(hud_guest(c, 0x08858698u, (uint32_t)t, (uint32_t)m) + 0xC);
     if (id == 0x43C && a1) id = 0x496;
@@ -590,7 +593,11 @@ static void nm_draw(const Ctx& c, uint32_t o) {
     int tw = (int)hud_guest(c, 0x08831F68u, font, str);
     if (tw <= 0) return;
     if (w > 0 && tw * sx > w) sx = (float)w / tw;
-    if (idx >= 2) x = bx + bw - nm_dl - (int)lroundf(tw * sx);
+    if (idx >= 2) {   // right bars: anchored right, by the drawn width (the measure adds ~1.9 px per glyph)
+        int nc = 0;
+        while (nc < 64 && psp_l16(str + 2 * (uint32_t)nc)) nc++;
+        x = bx + bw - nm_dl - (int)lroundf((tw - 1.9f * nc) * sx);
+    } else x -= 2;   // left bars: 2 units closer, the same gap as the right ones
     static int logs = 0;
     if (logs < 8) { logs++; printf("hud: nombre en la barra %d (%s), x %d y %d ancho %d, escala %.2f\n", idx, player ? "jugador" : "personaje", x, y, tw, sx); }
     uint32_t st = nm_mem;
@@ -622,7 +629,16 @@ static bool cl_partner_bar() {
 
 static bool cl_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
     if (dir == 0x089E6604u) {                 // bar name: never in the original HUD (it would name the opponents of 0x45 bars)
-        if (!bh_on) return !nm_want();   // original bars: the game's own name over the opponents' floating bars
+        if (!hud_on) {   // original bars: the game's own name over the opponents' floating bars; Original (Full) names every bar below
+            if (!nm_want()) return true;
+            uint32_t f = psp_l32(c.r[4] + 0x6C), ch = guest_ptr(f) ? gb_name_of(f) : 0xFFFFFFFFu, ent = ch != 0xFFFFFFFFu ? psp_l32(0x08B61178u + 4 * psp_l32(f + 0x2C)) : 0;
+            if (!ent) return false;
+            uint32_t old = psp_l32(ent + 8);   // body change (item 89): the name of the side's own character
+            psp_s32(ent + 8, ch);
+            orig(c);
+            psp_s32(ent + 8, old);
+            return true;
+        }
         if (hud_on && (nm_want() || net_online_on())) nm_draw(c, c.r[4]);
         return true;
     }

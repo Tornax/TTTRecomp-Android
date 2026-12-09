@@ -423,7 +423,7 @@ static void mpm_loaded(const Ctx& c, uint32_t w) {
     av_pak57_loaded(pak, 126 + lang);
     uint32_t t = mpm_tab();
     static const int titles[5] = {104, 118, 132, 167, 174};
-    for (int i = 0; i < 5; i++) { psp_s32(t + 16 * i, titles[i]); psp_s32(t + 16 * i + 4, titles[i] + 1 + lang); psp_s32(t + 16 * i + 8, 0); psp_s32(t + 16 * i + 12, 0); }
+    for (int i = 0; i < 5; i++) { int ti = titles[i]; psp_s32(t + 16 * i, ti); psp_s32(t + 16 * i + 4, ti + 1 + lang); psp_s32(t + 16 * i + 8, 0); psp_s32(t + 16 * i + 12, 0); }
     mpm_hdr = ac_boot == 1 ? 0 : mpm_alloc(c, 0x1FC);
     if (mpm_hdr) { mpm_call(c, 0x08A2D7B4u, mpm_hdr, pak, 74, 75, t, 5); mpm_call(c, 0x089D0310u, w, mpm_hdr, 0x80, 0); }
     mpm_nav_n = mpm_hdr_t = -1;
@@ -613,7 +613,7 @@ static void mpm_w_anim(Ctx& c) {
             static const char* sn[7] = {"submenu", "seleccion local", "en linea", "crear sala", "sala", "cuenta", "ajustes de cuenta"};
             printf("menu: pantalla %s\n", sn[mpm_scr]);
         } else {
-            static const char* names[10] = {"", "LAN", "atras", "local", "", "", "", "", "", "batalla en linea"};
+            static const char* names[13] = {"", "LAN", "atras", "local", "", "", "", "", "", "batalla en linea", "", "", "modo de batalla"};
             printf("menu: elegido %s\n", names[mpm_next]);
             mpm_act = mpm_next;
         }
@@ -1261,8 +1261,11 @@ static bool mpm_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
         uint32_t s = c.r[5];
         if (s == 1 && (ac_opt == 2 || ac_back_opt)) psp_gpu_blackout(true);
         if (s == 0 || s == 2) mpm_fb_off = 1;
-        if (s == 1 && lmp_cfg_on && !mpm_battle) { mpm_back_local = 1; printf("menu: local, atras desde la seleccion de personajes: vuelve a la seleccion local\n"); }
+        bool from_battle = c.r[31] - 8 == 0x0885B2D8u;   // the scene after a battle (0x0885AF2C: pause or end menu "main menu")
+        if (s == 1 && lmp_cfg_on && !mpm_battle && from_battle) printf("menu: local, sale del combate al menu principal: termina el multijugador local\n");
+        if (s == 1 && lmp_cfg_on && !mpm_battle && !from_battle) { mpm_back_local = 1; printf("menu: local, atras desde la seleccion de personajes: vuelve a la seleccion local\n"); }
         else if ((s == 1 && !mpm_battle) || (s == 4 && !mpm_back_local)) { psp_local_join(0); lmp_cfg_on = 0; mpm_back_local = 0; }
+        if (c.r[31] - 8 == 0x08A82D7Cu) pd_choice = 0;   // main menu request: the mode is chosen again (item 90)
         static int n = 0;
         if (n++ < 40) printf("menu: escena -> %u (desde 0x%08X), actual %u, pagina inicial %u\n", s, c.r[31] - 8, psp_l32(c.r[4] + 0x10), psp_l32(c.r[4] + 0x14));
         orig(c);

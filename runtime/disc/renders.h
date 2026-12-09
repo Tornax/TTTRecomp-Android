@@ -1100,6 +1100,23 @@ bool psp_sel_small(int menu, std::vector<uint32_t>& px, int* w, int* h) {
     px = c.px; *w = c.w; *h = c.h;
     return true;
 }
+// PD bench piece (Original bars): the generated HUD portrait (64x32 x quality, masked) of a menu number and colour, as the bar shows it
+bool psp_hud1_face(int menu, int col, std::vector<uint32_t>& px, int* w, int* h) {
+    int s = gr::sys_of_menu(menu), q = gr::on_q();
+    if (s < 0 || q <= 0) return false;
+    int c = col >= 0 && col < gr::DMG && gr::have(s, col, q) ? col : 0;
+    if (!gr::have(s, c, q)) return false;
+    auto g = gr::file_img(q, s, c, gr::K_HUD1, false);
+    if (!g || !g->w || !g->h) return false;
+    px = g->px; *w = g->w; *h = g->h;
+    return true;
+}
+// PD fusions: the select menu number of a game character (-1 when it has none)
+int psp_menu_of_chara(int c) {
+    if (c < 0) return -1;
+    for (int n = 0; n < roster::K_OLD; n++) if (roster::VANILLA[n] == c) return n;
+    return c < roster::ALL && !roster::vanilla(c) && roster::find(c) ? roster::menu_of(c) : -1;
+}
 // Sparking select grid: the mid render of a menu number, the generated one first (Graphics > Renders), else the atlas cell
 bool psp_sel_mid(int menu, std::vector<uint32_t>& px, int* w, int* h) {
     static std::mutex m;

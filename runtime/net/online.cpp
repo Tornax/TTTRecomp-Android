@@ -257,7 +257,7 @@ static std::atomic<bool> on_list_busy{false};
 static std::string on_room_id, on_acc_name, on_acc_key, on_acc_id, on_mods = "0", on_mods_rank = "0", on_cfg = "online.cfg";
 static std::vector<OnRoomInfo> on_list;
 static std::atomic<int> on_game_mode{0}, on_game_cust{0};
-void net_online_set_game_mode(int m, int cust) { on_game_mode = m ? 1 : 0; on_game_cust = cust ? 1 : 0; }
+void net_online_set_game_mode(int m, int cust) { on_game_mode = m >= 0 && m <= 2 ? m : 0; on_game_cust = cust ? 1 : 0; }
 static std::mutex on_sm;
 static uint64_t on_turn_ms = 0;
 
@@ -493,7 +493,7 @@ static void on_join_thread(int gen, std::string id, std::string pw) {
     std::string info;
     int ist = on_get("/rooms/" + on_q(id) + "?v=" + std::string(ON_PROTO), info);
     if (ist == 404) { on_fail(gen, 404, "la sala no existe"); return; }
-    if (ist == 200) { OnRoomInfo r = on_room_parse(info); std::lock_guard<std::mutex> g(on_sm); on_joined = r; on_joined_ok = r.id[0] != 0; on_rank_room = r.id; on_rank_n = 0; on_rank_now = r.rank != 0; on_rank_kind = r.mode == 1 ? 1 : 0; }
+    if (ist == 200) { OnRoomInfo r = on_room_parse(info); std::lock_guard<std::mutex> g(on_sm); on_joined = r; on_joined_ok = r.id[0] != 0; on_rank_room = r.id; on_rank_n = 0; on_rank_now = r.rank != 0; on_rank_kind = r.mode >= 0 && r.mode <= 2 ? r.mode : 0; }
     if (on_rank_now) on_log("la sala %s es clasificatoria", id.c_str());
     OnPeer* p = on_agent(gen, "anfitrion", "");
     if (!p) { on_fail(gen, -2, "union cancelada"); return; }
@@ -913,7 +913,7 @@ void net_online_refresh() {
     on_list_state = 1;
     std::thread([] {
         std::string b;
-        int st = on_get("/rooms?v=" + std::string(ON_PROTO), b);
+        int st = on_get("/rooms?v=" + std::string(ON_PROTO) + "&pd=1", b);
         std::vector<OnRoomInfo> v;
         if (st == 200) {
             for (const std::string& o : js_objects(b)) {
@@ -972,8 +972,9 @@ static int on_rank_post(const std::string& fields, const char* what) {
 }
 int net_online_rank_free(int res, int team, int np) {
     char f[96], w[64];
-    snprintf(f, sizeof(f), "\"mode\":\"free\",\"res\":%d,\"team\":%d,\"np\":%d", res, team, np);
-    snprintf(w, sizeof(w), "batalla libre %s, equipo %c, %d humanos", res == 1 ? "ganado" : "perdido", team ? 'B' : 'A', np);
+    bool pd = on_rank_kind.load() == 2;
+    snprintf(f, sizeof(f), "\"mode\":\"%s\",\"res\":%d,\"team\":%d,\"np\":%d", pd ? "pd" : "free", res, team, np);
+    snprintf(w, sizeof(w), "%s %s, equipo %c, %d humanos", pd ? "batalla PD" : "batalla libre", res == 1 ? "ganado" : "perdido", team ? 'B' : 'A', np);
     return on_rank_post(f, w);
 }
 int net_online_rank_surv(int waves, int np) {
@@ -984,11 +985,13 @@ int net_online_rank_surv(int waves, int np) {
 }
 
 // global ranking: GET /ranking -> {top:[{name,elo,w,l}], me:{pos,elo,w,l}}; me.pos 0 = no ranked games yet
-static std::vector<OnRankRow> on_rk[2];
-static OnRankRow on_rk_me[2];
-static bool on_rk_has_me[2] = {};
-static std::atomic<int> on_rk_state[2];
-static std::atomic<bool> on_rk_busy[2];
+static std::vector<OnRankRow> on_rk[3];
+static OnRankRow on_rk_me[3];
+static bool on_rk_has_me[3] = {};
+static std::atomic<int> on_rk_state[3];
+static std::atomic<bool> on_rk_busy[3];
+static const char* ON_BOARD[3] = {"free", "surv", "pd"};
+static const char* ON_BOARD_ES[3] = {"batalla libre", "supervivencia", "batalla PD"};
 // value of a top-level array/object member, brackets matched outside strings
 static std::string on_js_member(const std::string& j, const char* key) {
     std::string k = std::string("\"") + key + "\"";
@@ -1029,12 +1032,12 @@ static OnRankRow on_rk_parse(const std::string& o) {
     return r;
 }
 void net_online_ranking_refresh(int bd) {
-    bd = bd ? 1 : 0;
+    bd = bd >= 0 && bd <= 2 ? bd : 0;
     if (!on_init() || on_rk_busy[bd].exchange(true)) return;
     on_rk_state[bd] = 1;
     std::thread([bd] {
         std::string b;
-        int st = on_get("/ranking?v=" + std::string(ON_PROTO) + "&board=" + (bd ? "surv" : "free") + on_auth(), b);
+        int st = on_get("/ranking?v=" + std::string(ON_PROTO) + "&board=" + ON_BOARD[bd] + on_auth(), b);
         std::vector<OnRankRow> v;
         OnRankRow me = {};
         bool has = false;
@@ -1045,13 +1048,13 @@ void net_online_ranking_refresh(int bd) {
         }
         { std::lock_guard<std::mutex> g(on_sm); if (st == 200) { on_rk[bd] = v; on_rk_me[bd] = me; on_rk_has_me[bd] = has; } }
         static int logs = 0;
-        if (logs++ < 20) on_log("clasificacion %s: %d jugadores, mi posicion %d (%d %d %d), codigo %d", bd ? "supervivencia" : "batalla libre", (int)v.size(), me.pos, me.elo, me.w, me.l, st);
+        if (logs++ < 20) on_log("clasificacion %s: %d jugadores, mi posicion %d (%d %d %d), codigo %d", ON_BOARD_ES[bd], (int)v.size(), me.pos, me.elo, me.w, me.l, st);
         on_rk_state[bd] = st == 200 ? 2 : 3;
         on_rk_busy[bd] = false;
     }).detach();
 }
 int net_online_ranking(int bd, OnRankRow* out, int max, int* state, OnRankRow* me) {
-    bd = bd ? 1 : 0;
+    bd = bd >= 0 && bd <= 2 ? bd : 0;
     std::lock_guard<std::mutex> g(on_sm);
     if (state) *state = on_rk_state[bd];
     if (me) { *me = on_rk_me[bd]; if (!on_rk_has_me[bd]) me->elo = -1; }
@@ -1068,13 +1071,14 @@ void net_online_host(const char* name, const char* pw, int maxp, int pub) {
     std::thread(on_host_thread, (int)on_gen, std::string(name ? name : ""), std::string(pw ? pw : ""), maxp, pub, std::string()).detach();
 }
 
-void net_online_host_mm(const char* mid, int np, int surv) {
+void net_online_host_mm(const char* mid, int np, int kind) {
     net_online_stop();
     if (!on_init()) { on_err = -1; on_status = OS_FAILED; return; }
-    on_game_mode = surv ? 1 : 0; on_game_cust = 0;
+    kind = kind >= 0 && kind <= 2 ? kind : 0;
+    on_game_mode = kind; on_game_cust = 0;
     on_status = OS_BUSY;
     on_mode = 1;
-    on_log("emparejamiento: crea la sala de la partida %s (%d jugadores, %s)", mid, np, surv ? "supervivencia" : "batalla libre");
+    on_log("emparejamiento: crea la sala de la partida %s (%d jugadores, %s)", mid, np, ON_BOARD_ES[kind]);
     std::thread(on_host_thread, (int)on_gen, std::string("Ranked"), std::string(), np, 0, std::string(mid ? mid : "")).detach();
 }
 
@@ -1093,7 +1097,7 @@ static OnMatch on_mm_parse(const std::string& b, int code) {
     auto num = [&](const char* k) { std::string v; return js_get(b, k, v) ? atoi(v.c_str()) : 0; };
     m.s = num("s"); m.win = num("win"); m.n = num("n"); m.grp = num("grp"); m.back = num("back");
     m.team = num("team"); m.ord = num("ord"); m.np = num("np"); m.map = num("map"); m.full = num("full"); m.rn = num("rn"); m.fmt = num("fmt");
-    if (js_get(b, "mode", s)) m.mode = s == "surv";
+    if (js_get(b, "mode", s)) m.mode = s == "surv" ? 1 : s == "pd" ? 2 : 0;
     if (js_get(b, "role", s)) m.host = s == "host";
     if (js_get(b, "mid", s)) snprintf(m.mid, sizeof(m.mid), "%s", s.c_str());
     if (js_get(b, "room", s)) snprintf(m.room, sizeof(m.room), "%s", s.c_str());
@@ -1151,9 +1155,11 @@ static void on_mm_start(const std::string& path, const std::string& body, bool f
     std::thread(on_mm_thread, gen, path, body, follow).detach();
 }
 
-void net_mm_queue(int surv, int fmt) {
-    on_log("emparejamiento: busca %s %s", surv ? "supervivencia" : "batalla libre", surv ? "" : fmt == 2 ? "2vs2" : "1vs1");
-    on_mm_start("/mm/queue?v=" + std::string(ON_PROTO), "{" + on_authj() + ",\"mode\":\"" + (surv ? "surv" : "free") + "\",\"fmt\":" + std::to_string(fmt) + "}");
+void net_mm_queue(int kind, int fmt) {
+    kind = kind >= 0 && kind <= 2 ? kind : 0;
+    if (kind == 2) fmt = 1;
+    on_log("emparejamiento: busca %s %s", ON_BOARD_ES[kind], kind == 1 ? "" : fmt == 2 ? "2vs2" : "1vs1");
+    on_mm_start("/mm/queue?v=" + std::string(ON_PROTO), "{" + on_authj() + ",\"mode\":\"" + ON_BOARD[kind] + "\",\"fmt\":" + std::to_string(fmt) + "}");
 }
 
 void net_mm_follow() { on_mm_start("/mm/poll?v=" + std::string(ON_PROTO), "{" + on_authj() + "}", true); }

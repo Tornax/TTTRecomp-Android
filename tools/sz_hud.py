@@ -7,10 +7,10 @@ BASE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
 ROOT = 'WBP_MainGame_HUD'
 SKIP = ('StyleAll', 'StylePanel', 'StyleSet', 'CommandGuide', 'PLMatch', 'TTR_HUD', 'SubTitle', 'Impact', 'IMP_', 'Brast', 'Crash',
         'Power', 'Speed', 'BBoost', 'DBEv', 'WM_', 'Emo', 'Boost', 'Button')
-EXTRA = ('WBP_Rep_TimeCount', 'WBP_Rep_MainGauge_P1', 'WBP_Rep_MainGauge_P2', 'WBP_Rep_ComboSet_P1', 'WBP_Rep_ComboSet_P2', 'WBP_Rep_BBoost_1P', 'WBP_Rep_SkillGuideSet_P1', 'WBP_Rep_SkillGuideSet_P2')   # widgets SZ adds at runtime (the battle timer with its start effect)
+EXTRA = ('WBP_Rep_TimeCount', 'WBP_Rep_MainGauge_P1', 'WBP_Rep_MainGauge_P2', 'WBP_Rep_ComboSet_P1', 'WBP_Rep_ComboSet_P2', 'WBP_Rep_BBoost_1P', 'WBP_Rep_SkillGuideSet_P1', 'WBP_Rep_SkillGuideSet_P2', 'WBP_Rep_TeamSet_P1', 'WBP_Rep_TeamSet_P2', 'WBP_Rep_TeamGauge_P1', 'WBP_Rep_TeamGauge_P2')   # widgets SZ adds at runtime (the battle timer with its start effect)
 TEX = ('T_UI_HUD_Debuff_01', 'T_UI_SkillGuide_Num_00', 'T_UI_NumMask', 'T_UI_SpIcon', 'T_UI_SkillGuide_Base_TypeA_01', 'T_UI_SkillGuide_Base_TypeB_01', 'T_UI_SkillGuide_Base_TypeC_01',
        'T_UI_SkillGuide_Base_TypeC_EF', 'T_UI_SkillGuide_Base_TypeC_Mask', 'T_UI_SkillGuide_Ef_00', 'T_UI_SkillGuide_Ef_TypeA_20', 'T_UI_SkillGuide_Ef_TypeA_20_Mask',
-       'T_UI_SkillGuide_Ef_TypeA_24_Mask')   # textures the port sets at runtime (lowered stats), with their numbered family
+       'T_UI_SkillGuide_Ef_TypeA_24_Mask', 'T_UI_Team_Icon_HPGuage_Color', 'T_UI_Team_Icon_HPGuage_Mask')   # textures the port sets at runtime (lowered stats), with their numbered family
 TICK = 60000.0
 CH = {'Translation': 'tr.x', 'Translation[1]': 'tr.y', 'Scale': 'sc.x', 'Scale[1]': 'sc.y', 'Shear': 'sh.x', 'Shear[1]': 'sh.y',
       'Rotation': 'rot', 'FloatCurve': 'f', 'RedCurve': 'r', 'GreenCurve': 'g', 'BlueCurve': 'b', 'AlphaCurve': 'a'}

@@ -92,6 +92,11 @@ struct SmSide { int row = -1, pad = 0, st = SM_GRID, pos = 0, form = 0, col = 0,
 // up to 4 slots (rows); seq = more than 2: one slot picks at a time in ord (his design 93.5); vis = the slot each side of the screen shows
 struct SmMenu { bool on = false, ret = false, seq = false; uint32_t w = 0, drv = 0; int last = -1, shown = 0, logs = 0, hide = 0, n = 0, act = -1, ord[4] = {0, 1, 2, 3}, vis[2] = {0, 1}; SmSide s[4]; };
 static SmMenu sm;
+// item 90 PD (BT3 TeamSel, decomp menu_e_b.c): each side edits member cur of its team; DONE = its strip, fin = team closed
+struct SmPd { int n = 0, cur = 0; bool fin = false; float t = -1, to = -1, fon = -1, fok = -1; SmSide m[5], bk; };   // t / to: the strip came in / left
+static SmPd sm_pt[2];
+static bool sm_pdm = false, sm_pd_kept = false;
+static bool sm_fin(int k) { const SmSide& d = sm.s[k]; return d.st == SM_DONE && (!sm_pdm || sm_pt[d.team & 1].fin); }
 // item 81 step 10 part 3: net select 56_38 with the port lockstep. Each machine announces its style (command 2); rows of a port style
 // keep their cursor frozen in states 1..4 on every machine and their choice arrives as command 3, applied everywhere at the same
 // lockstep frame through the state 4 callback (ready byte + room), as a customize confirm; from the room on the game runs as is
@@ -109,7 +114,7 @@ static void sn_clock_bt3(float x0, float y0, float a);
 static int sm_voice_k = -1;   // slot whose character voice plays (scene3d.inc: lip sync)
 // BT3 movie timings (PZS3US1 file 0x1C1: side reels 23/24, plates 31/32, main 14), in 60 Hz frames since each event
 enum { SB_NONE, SB_COL_IN, SB_COL_OUT, SB_SWAP, SB_SWAP_BACK, SB_CUS_OK, SB_CUS_IN, SB_CUS_OUT };
-struct SmAnim { float in = -1, out = -1, row = -1, wipe = -1, on = -1, off = -1, ok = -1, box = -1; int rdir = 0, rold = 0, offi = -1, bev = 0; bool wforms = false, wait = false; };
+struct SmAnim { bool oforms = false; float in = -1, out = -1, row = -1, wipe = -1, on = -1, off = -1, ok = -1, box = -1; int rdir = 0, rold = 0, offi = -1, bev = 0; bool wforms = false, wait = false; };
 static SmAnim sm_an[4];
 static float sm_now = 0, sm_t0 = -1;
 enum { MP_GRID, MP_BGM, MP_PANEL };
@@ -176,7 +181,7 @@ static void sm_probe_inst(const Ctx& c) {
 static bool bm_style_on();
 static void bm_pick(Ctx& c);
 static bool bm_map(Ctx& c);
-static int sm_style() { if (bm_style_on()) return 1; const char* e = getenv("TTT_SEL_STYLE"); return e && *e ? atoi(e) : 0; }
+static int sm_style() { if (bm_style_on()) return 1; const char* e = getenv("TTT_SEL_STYLE"); int s = e && *e ? atoi(e) : 0; return s == 0 && pd_choice == 1 && pd_menu_on() && !lmp_cfg_on ? 1 : s; }   // PD: the Original style uses BT3
 static bool sm_new() { int s = sm_style(); return s == 1 || s == 2; }   // 1 BT3, 2 modern (its map select first, then the characters)
 struct MzRow { int kind, idx; };   // rules tab: 0 time, 1 senzu (team), 2 team header, 3 CPU level (index)
 struct MzState { bool on = false, done = false, train = false; int tab = 1, cur[3] = {}, top[3] = {}, song = 0, tsel = 0, sz[2] = {}, ncpu = 0, crow[4] = {}, cteam[4] = {}, cnum[4] = {}, lv[4] = {}, lock = 0, pm = -1, tdir = 0, adir = 0; float t0 = 0, mt = -99, tt = -99, at = -99, nt = -99, xt = -1, ftop[3] = {}; std::vector<int> cells; std::vector<std::vector<int>> vars; std::vector<int> vsel; std::vector<MzRow> rules; };
@@ -256,10 +261,17 @@ static void sm_write(Ctx& c, int k) { if (sn.on && sm.w == sn.w && !sn_wr) retur
 // BT3 CharSel: the Random cell draws a cell that is a character, then one of its forms (decomp menu_c_e.c, the last confirm)
 static int sm_rand(int n);
 static bool sm_open(int pos);
+static int sm_pd_eff(const SmSide& m) { return sm_random(m.pos) && m.rp >= 0 ? m.rp : m.pos; }
+static bool sm_pd_dup(const SmSide& d, int pos) {   // BT3 rule for every style: one form of a character per team (TeamSel_IsCharaFree)
+    if (!sm_pdm || sm_random(pos)) return false;
+    const SmPd& P = sm_pt[d.team & 1];
+    for (int i = 0; i < P.n; i++) if (i != P.cur && sm_pd_eff(P.m[i]) == pos) return true;
+    return false;
+}
 static bool sm_rdraw(SmSide& d, int n) {
     int p = d.pos;
-    for (int t = 0; t < 64 && (sm_random(p) || !sm_open(p)); t++) p = sm_rand(n);
-    if (sm_random(p) || !sm_open(p)) return false;
+    for (int t = 0; t < 64 && (sm_random(p) || !sm_open(p) || sm_pd_dup(d, p)); t++) p = sm_rand(n);
+    if (sm_random(p) || !sm_open(p) || sm_pd_dup(d, p)) return false;
     d.rp = p; d.rf = sm_rand(sm_cell(p).n);
     return true;
 }
@@ -275,7 +287,7 @@ static void sm_show(int k) { sm.shown = k; }
 static bool sm_turn(int k) {
     if (sm.s[k].pad != 0) return true;
     int first = -1, last = -1;
-    for (int j = 0; j < sm.n; j++) if (sm.s[j].pad == 0) { if (first < 0 && sm.s[j].st != SM_DONE) first = j; last = j; }
+    for (int j = 0; j < sm.n; j++) if (sm.s[j].pad == 0) { if (first < 0 && !sm_fin(j)) first = j; last = j; }
     return k == (first >= 0 ? first : last);
 }
 static int sm_prev0(int k) {
@@ -283,7 +295,7 @@ static int sm_prev0(int k) {
     return -1;
 }
 static bool sn_mine(int k) { return !(sn.on && sm.w == sn.w) || sm.s[k].drv == sn.me; }   // net: the local human and the COM rows he chooses for
-static int sm_cur() { for (int i = 0; i < sm.n; i++) if (sn_mine(sm.ord[i]) && sm.s[sm.ord[i]].st != SM_DONE) return sm.ord[i]; return -1; }
+static int sm_cur() { for (int i = 0; i < sm.n; i++) if (sn_mine(sm.ord[i]) && !sm_fin(sm.ord[i])) return sm.ord[i]; return -1; }
 static bool sm_act(int k) { return sm.seq ? k == sm_cur() : sm_turn(k); }
 static int sm_prev(int k) {
     if (!sm.seq) return sm_prev0(k);
@@ -291,7 +303,9 @@ static int sm_prev(int k) {
     return -1;
 }
 static uint32_t sm_go_o = 0, sm_go_vb = 0;   // Survival / Battle 100: the cursor that started the battle (-1 then = battle, not the mission list)
+static void sm_pd_publish(Ctx& c);
 static void sm_finish(Ctx& c) {
+    if (sm_pdm) sm_pd_publish(c);
     if (sm_surv(sm.w)) { sm_go_o = sm.drv; sm_go_vb = psp_l32(0x08A78E14u); }
     uint32_t o = sm.drv, pg = psp_l32(o + 0x12C), vt = sm_gp(pg) ? psp_l32(pg + 0x40) : 0;
     sm.on = false;
@@ -345,6 +359,7 @@ static void sm_ev(int k, const SmSide& o, bool up) {
         return;
     }
     sm_sel_voice(k, o.st);
+    if (d.st == SM_DONE) a.oforms = o.st >= SM_FORM;   // the reel leaves as it was: Start on the grid never shows the forms
     if (d.st == SM_DONE && o.st != SM_CUSTOM) {   // Start: straight to done
         if (o.st < SM_COLOR) a.ok = t;
         else box(SB_COL_OUT);
@@ -460,10 +475,142 @@ static void sm_input0(Ctx& c, int k) {
         break;
     }
 }
+// ---- item 90 PD: the team strip (BT3 TeamSel ST_TEAM / Sparking slots)
+static void sm_pd_put(SmSide& d, const SmSide& s) { d.pos = s.pos; d.form = s.form; d.col = s.col; d.dmg = s.dmg; d.cus = s.cus; d.rp = s.rp; d.rf = s.rf; d.cm = s.cm; }
+static int sm_pd_pick(const SmPd& P) { return P.cur >= P.n ? (P.cur > 4 ? 0 : P.n - 1) : P.cur; }   // the member a side shows: under the cursor, FIN = the first
+static void sm_pd_show(Ctx& c, int k) {
+    SmSide& d = sm.s[k];
+    const SmPd& P = sm_pt[d.team & 1];
+    if (!P.n) return;
+    sm_pd_put(d, P.m[sm_pd_pick(P)]);
+    sm_write(c, k);
+}
+static void sm_pd_log(int k, const char* what) {
+    const SmPd& P = sm_pt[sm.s[k].team & 1];
+    if (sm.logs++ < 300) printf("sel81: pd: equipo %d %s: %d miembros, cursor %d%s\n", sm.s[k].team, what, P.n, P.cur, P.fin ? ", cerrado" : "");
+}
+static void sm_pd_edit(Ctx& c, int k) {   // confirm on a slot: the reel of that member (a new one starts on the first cell)
+    SmSide& d = sm.s[k];
+    SmPd& P = sm_pt[d.team & 1];
+    if (P.cur < P.n) { P.bk = P.m[P.cur]; sm_pd_put(d, P.bk); }
+    else { sm_pd_put(d, SmSide()); P.bk = d; }
+    d.st = SM_GRID; d.foc = 0; P.fin = false; P.to = sm_now;
+    sm_write(c, k); sm_pd_log(k, "elige miembro");
+}
+static void sm_pd_remove(Ctx& c, int k) {   // Back on the strip: one member less (TeamSel ST_TEAM)
+    SmSide& d = sm.s[k];
+    SmPd& P = sm_pt[d.team & 1];
+    auto rm = [&](int i) { for (int j = i; j < P.n - 1; j++) P.m[j] = P.m[j + 1]; P.m[P.n - 1] = SmSide(); };
+    if (P.n == 1) { P.bk = P.m[0]; sm_pd_put(d, P.m[0]); P.n = 0; P.cur = 0; d.st = SM_GRID; d.foc = 0; P.fin = false; P.to = sm_now; sm_write(c, k); sm_pd_log(k, "quita el ultimo"); return; }
+    if (P.cur > 4) rm(P.n - 1);
+    else if (P.cur == P.n) { rm(P.cur - 1); P.cur--; }
+    else rm(P.cur);
+    P.n--;
+    sm_pd_show(c, k); sm_pd_log(k, "quita");
+}
+static void sm_pd_commit(Ctx& c, int k) {   // the member's last confirm: back to the strip, a new member moves the cursor on (TeamSel ST_COLOR)
+    SmSide& d = sm.s[k];
+    SmPd& P = sm_pt[d.team & 1];
+    if (P.cur > 4) return;
+    P.m[P.cur] = d;
+    if (P.cur == P.n) { P.n++; P.cur = P.n; }
+    if (P.cur > 4) P.fon = sm_now;
+    if (sm_style() == 2) { P.fin = true; if (P.cur > 4) P.cur = 4; }
+    P.t = sm_now;
+    sm_pd_show(c, k); sm_pd_log(k, "miembro listo");
+}
+static bool sm_pd_input(Ctx& c, int k) {   // BT3: the strip and Back on the reel; true = handled
+    SmSide& d = sm.s[k];
+    SmPd& P = sm_pt[d.team & 1];
+    uint32_t pad = 0x08B4E990u + 0x58u * (uint32_t)d.pad, rep = psp_l32(pad + 0x34), edge = psp_l32(pad + 0x30);
+    bool ok = edge & psp_l32(0x08A793D4u), bk = edge & psp_l32(0x08A793D0u), L = rep & 1, R = rep & 2;
+    if (d.st == SM_GRID) {
+        if ((ok || (edge & 0x1000)) && sm_pd_dup(d, d.pos)) { mpm_sfx(c, 1, 0); return true; }
+        if (!bk) return false;
+        if (P.n > 0) { sm_show(k); d.st = SM_DONE; P.t = sm_now; sm_pd_show(c, k); mpm_sfx(c, 1, 0); sm_pd_log(k, "vuelve a la fila"); return true; }
+        if (d.team == 1) for (int j = 0; j < sm.n; j++) if (sm.s[j].team == 0 && sm.s[j].pad == d.pad && sm_pt[0].n) { sm_pt[0].fin = false; sm_pt[0].t = sm_now; sm_show(j); mpm_sfx(c, 1, 0); sm_pd_log(j, "vuelve al equipo"); return true; }
+        return false;
+    }
+    if (d.st != SM_DONE || P.fin) return false;
+    if (!(L || R || ok || bk)) return true;
+    sm_show(k);
+    if (L || R) {
+        int lim = P.n < 5 ? P.n : 4;
+        if (L) P.cur = P.cur > 4 ? lim : P.cur == 0 ? 5 : P.cur - 1;
+        else P.cur = P.cur > 4 ? 0 : P.cur + 1 > lim ? 5 : P.cur + 1;
+        if (P.cur > 4) P.fon = sm_now;
+        sm_pd_show(c, k); mpm_sfx(c, 1, 3);
+    } else if (ok) {
+        if (P.cur < 5) { sm_pd_edit(c, k); mpm_sfx(c, 1, 6); }
+        else if (P.n) { P.fin = true; P.to = sm_now; P.fok = sm_now; sm_pd_show(c, k); mpm_sfx(c, 1, 6); sm_pd_log(k, "fin"); }
+    } else if (bk && P.n) { sm_pd_remove(c, k); mpm_sfx(c, 1, 0); }
+    return true;
+}
+static bool sm_pd_mc(Ctx& c, int k, bool ok, bool bk, bool L, bool R, bool st) {   // Sparking: the 5 slots always shown, the cursor never past the first free one
+    SmSide& d = sm.s[k];
+    SmPd& P = sm_pt[d.team & 1];
+    if (d.st == SM_GRID && (ok || st) && sm_pd_dup(d, d.pos)) { mpm_sfx(c, 1, 0); return true; }
+    int lim = std::min(P.n, 4);
+    if (d.st == SM_GRID && bk && P.n > 0) { d.st = SM_DONE; P.fin = true; P.cur = std::min(P.cur, lim); sm_pd_show(c, k); mpm_sfx(c, 1, 0); sm_pd_log(k, "vuelve a la fila"); return true; }
+    if (d.st != SM_DONE) return false;
+    if (L || R) { int q = std::max(0, std::min(lim, P.cur + (L ? -1 : 1))); if (q != P.cur) { P.cur = q; sm_pd_show(c, k); mpm_sfx(c, 1, 3); } }
+    else if (ok) { sm_pd_edit(c, k); mc.mt = sm_now; mpm_sfx(c, 1, 6); }
+    else if (bk && P.n) { sm_pd_remove(c, k); P.fin = P.n > 0; P.cur = std::min(P.cur, std::min(P.n, 4)); mpm_sfx(c, 1, 0); }
+    return true;
+}
+static bool sm_pd_on(uint32_t w, const int* cnt) { return pd_choice == 1 && pd_menu_on() && cnt[0] == 1 && cnt[1] == 1 && !sm_surv(w) && !(sn.on && sn.w == w) && !lmp_cfg_on; }
+static void sm_pd_begin(bool ret) {   // Back from the map or a new select after a PD battle keeps both teams (BT3 reopens the last strip); Sparking starts with one member
+    if (!sm_pdm) { sm_pd_kept = false; return; }
+    bool sz = sm_style() == 2, keep = ret || (sm_pd_kept && sm_pt[0].n && sm_pt[1].n);
+    for (int k = 0; k < sm.n; k++) {
+        SmSide& d = sm.s[k];
+        SmPd& P = sm_pt[d.team & 1];
+        if (!keep) {
+            P = SmPd();
+            if (!sz) continue;
+            P.m[0] = d; P.n = 1; P.cur = 0;
+        }
+        if (!P.n) continue;
+        d.st = SM_DONE;
+        if (sz) { P.fin = true; P.cur = std::min(P.cur, std::min(P.n, 4)); }
+        else { P.fin = ret && d.team == 0; P.cur = 5; P.fon = sm_now; }
+        sm_pd_put(d, P.m[sm_pd_pick(P)]);
+    }
+    printf("sel81: pd: seleccion de equipos (%s), equipos de %d y %d%s\n", sz ? "Sparking" : "BT3", sm_pt[0].n, sm_pt[1].n, keep ? ", conservados" : "");
+}
+static void sm_pd_publish(Ctx& c) {   // the bench for pd_battle.inc; the game's rows get member 0
+    char b[320];
+    int o = snprintf(b, sizeof b, "sel81: pd: equipos listos (sistema/color):");
+    for (int k = 0; k < sm.n; k++) {
+        SmSide& d = sm.s[k];
+        int t = d.team & 1;
+        SmPd& P = sm_pt[t];
+        if (!P.n) continue;
+        pd_sel_n[t] = P.n - 1;
+        for (int i = 0; i < 5; i++) pd_sel_mi[t][i] = -1;
+        for (int i = 0; i < P.n; i++) {
+            const SmSide& m = P.m[i];
+            bool rd = sm_random(m.pos) && m.rp >= 0;
+            const RosterCell& cl = sm_cell(rd ? m.rp : m.pos);
+            int f = rd ? m.rf : m.form;
+            int sys = s3d_sys_of_menu(cl.ids[f < cl.n ? f : 0]), col = rd ? 0 : m.col;
+            pd_sel_mi[t][i] = cl.ids[f < cl.n ? f : 0];
+            if (i) { pd_sel_ch[t][i - 1] = (uint32_t)(sys < 0 ? 0 : sys); pd_sel_co[t][i - 1] = (uint32_t)col; }
+            else pd_sel_m0[t] = sys;
+            if (o < (int)sizeof b - 24) o += snprintf(b + o, sizeof b - o, "%s%d/%d", i ? ", " : t ? " ; " : " ", sys, col);
+        }
+        sm_pd_put(d, P.m[0]); d.st = SM_DONE; sm_write(c, k);
+    }
+    sm_pd_kept = true;
+    printf("%s\n", b);
+}
 static void sm_input(Ctx& c, int k) {
     SmSide o[4] = {sm.s[0], sm.s[1], sm.s[2], sm.s[3]};
     bool up = psp_l32(0x08B4E990u + 0x58u * (uint32_t)sm.s[k].pad + 0x34) & 8;
-    sm_input0(c, k);
+    if (!(sm_pdm && sm_pd_input(c, k))) {
+        sm_input0(c, k);
+        if (sm_pdm && o[k].st != SM_DONE && sm.s[k].st == SM_DONE) sm_pd_commit(c, k);
+    }
     for (int j = 0; j < sm.n; j++) sm_ev(j, o[j], up);
 }
 static bool sm_rows(uint32_t w, int rows[2][2], int* cnt) {   // active rows per team; 1 or 2 each (1 vs 1 .. 2 vs 2)
@@ -558,6 +705,8 @@ static bool sm_begin(uint32_t w, uint32_t o) {
         else for (int k = 1; k >= 0; k--) if (sm.s[k].pad == 0 || sm.s[k].human) { sm.s[k].st = sm_back_st(sm.s[k]); if (sm.s[k].pad == 0) break; }
         for (int t = 0; t < 2; t++) for (int i = 0; i < n; i++) if (sm.s[sm.ord[i]].team == t) sm.vis[t] = sm.ord[i];
     } else for (int t = 0; t < 2; t++) sm.vis[t] = cnt[t] ? sl[t][0] : -1;   // net: a team of COMs has no side
+    sm_pdm = sm_pd_on(w, cnt);
+    sm_pd_begin(sm.ret);
     sm.act = sm.seq ? sm_cur() : -1;
     for (int k = 0; k < n; k++) {
         SmAnim& a = sm_an[k];
@@ -599,7 +748,7 @@ static const int MP_COLS = 6, MP_BGM_COL = 6;
 static uint32_t mp_blk() { return sm_dat(sm.w) + 0x214; }
 // CPU level of each COM row (game room 0x08A09BF4: row +0x50, 0..4, -1 "standing" only in training; battle setup maps it with 0x089CE9D4)
 static int mp_lvmin() { return mp.train ? -1 : 0; }
-static int mp_pbase() { return mp.train ? 0 : 3; }
+static int mp_pbase() { return mp.train ? 0 : sm_pdm ? 1 : 3; }   // PD: no senzu rows
 static int mp_prows() { return mp_pbase() + mp.ncpu; }
 static uint32_t mp_crow(int i) { return sm_row(sm.w, mp.crow[i]); }
 static void mp_cpu_scan() {
@@ -878,7 +1027,7 @@ static void mz_open(Ctx& c) {
         for (int i = 0; i < mz.ncpu; i++) if (mz.cteam[i] == tm) mz.cnum[i] = ++n;
         if (mz.train && !n) continue;
         mz.rules.push_back({2, tm});
-        if (!mz.train) mz.rules.push_back({1, tm});
+        if (!mz.train && !sm_pdm) mz.rules.push_back({1, tm});   // PD: no senzu
         for (int i = 0; i < mz.ncpu; i++) if (mz.cteam[i] == tm) mz.rules.push_back({3, i});
     }
     mz.tab = 1; mz.cur[0] = 0; mz.cur[2] = mz.song;
@@ -937,7 +1086,7 @@ static const int MC_C = 6, MC_R = 5;
 static int mc_next(int from) {
     int i0 = 0;
     for (int i = 0; i < sm.n; i++) if (sm.ord[i] == from) i0 = i + 1;
-    for (int j = 0; j < sm.n; j++) { int k = sm.ord[(i0 + j) % sm.n]; if (sn_mine(k) && sm.s[k].st != SM_DONE) return k; }
+    for (int j = 0; j < sm.n; j++) { int k = sm.ord[(i0 + j) % sm.n]; if (sn_mine(k) && !sm_fin(k)) return k; }
     return -1;
 }
 static void mc_set(int k, int dir) {
@@ -972,7 +1121,7 @@ static void mc_input(Ctx& c) {
         mc.lock = 0;
     }
     bool all = !sn.on;   // net: no Start hold, the choice goes as a command (sn_frame)
-    for (int k = 0; k < sm.n; k++) if (sm.s[k].st != SM_DONE) all = false;
+    for (int k = 0; k < sm.n; k++) if (!sm_fin(k)) all = false;
     if (all != mc.all) { mc.all = all; mc.rel = false; mc.ht = -1; if (all) printf("sel81: sparking: todos listos, mantener Start\n"); }
     if (all) {
         if (!(held0 & 0x1000)) { mc.rel = true; mc.ht = -1; }
@@ -987,6 +1136,7 @@ static void mc_input(Ctx& c) {
     }
     bool ok = edge & psp_l32(0x08A793D4u), bk = edge & psp_l32(0x08A793D0u);
     int L = rep & 1, R = rep & 2, D = rep & 4, U = rep & 8;
+    if (sm_pdm && sm_pd_mc(c, mc.k, ok, bk, L, R, edge & 0x1000)) return;
     if (d.st == SM_DONE && bk) {   // back into a done slot: its forms, else the grid (never colour or customize)
         d.st = sm_back_st(d); mpm_sfx(c, 1, 0); sm_write(c, mc.k); sm_log(mc.k, "vuelve");
         return;
@@ -996,7 +1146,8 @@ static void mc_input(Ctx& c) {
             if (sm_random(d.pos) && !sm_rdraw(d, sm_cells())) return;
             d.form = 0; d.col = 0; d.dmg = 0; d.foc = 0; d.cus = 0; d.st = SM_DONE;
             mpm_sfx(c, 2, 7); sm_write(c, mc.k); sm_log(mc.k, "start: listo directo");
-            int nx = sn.on ? -1 : mc_next(mc.k); if (nx >= 0) mc_set(nx, 1);
+            if (sm_pdm) sm_pd_commit(c, mc.k);
+            else { int nx = sn.on ? -1 : mc_next(mc.k); if (nx >= 0) mc_set(nx, 1); }
         } else if (L || R || U || D) mc_grid(c, mc.k, L, R, U);
         else if (ok) {
             const RosterCell& cl = sm_cell(d.pos);
@@ -1013,7 +1164,8 @@ static void mc_input(Ctx& c) {
     }
     int st0 = d.st;
     sm_input0(c, mc.k);
-    if (d.st == SM_DONE && st0 != SM_DONE && !sn.on) { int nx = mc_next(mc.k); if (nx >= 0) mc_set(nx, 1); }
+    if (sm_pdm && d.st == SM_DONE && st0 != SM_DONE) sm_pd_commit(c, mc.k);
+    else if (d.st == SM_DONE && st0 != SM_DONE && !sn.on) { int nx = mc_next(mc.k); if (nx >= 0) mc_set(nx, 1); }
 }
 static bool sm_menu_live() { return (sm.on && mc.go < 0) || (mz.on && mz.xt < 0); }
 
@@ -1305,6 +1457,14 @@ static void sn_tick() {   // local, every vblank: the select stopped drawing (ba
     if (sm.on && sm.w == sn.w) sm.on = false;
     sm_release("red: el selector ya no se dibuja"); sm_hold = true;
 }
+// a new select page: nothing of the previous select (its battle hold, hidden pages, map phase, cursor) may outlive it
+static void sm_page_new() {
+    printf("sel81: pagina nueva: antes activo %d, oculto %d, retenido %d, espera de batalla %d, fase de mapa %d/%d, mapas Sparking %d/%d, vuelta %d, ultimo %d, selector 0x%08X, W 0x%08X\n",
+           (int)sm.on, (int)sm_masked, (int)sm_hold, (int)(mc.go >= 0), (int)mp.on, (int)mp.leave, (int)mz.on, (int)mz.done, (int)sm.ret, sm.last, sm.drv, sm.w);
+    sm.on = false; sm.w = 0; sm.drv = 0; sm.last = -1; sm.ret = false;
+    sm_masked = false; sm_hold = false; mc.go = -1;
+    mp = SmMap(); mz.on = mz.done = false; mz.xt = -1;
+}
 static void sm_cursor(Ctx& c, void (*orig)(Ctx&)) {
     uint32_t o = c.r[4], w = psp_l32(o + 0x12C);
     if (sm_gp(w) && sm_net_w(w)) { sn_cursor(c, orig); return; }
@@ -1325,7 +1485,7 @@ static void sm_cursor(Ctx& c, void (*orig)(Ctx&)) {
             for (int k = 0; k < sm.n; k++) turn[k] = sm_act(k);
             for (int k = 0; k < sm.n && sm.on; k++) if (turn[k]) { if (k0 < 0) k0 = k; sm_input(c, k); }
             bool all = sm.on;
-            for (int k = 0; k < sm.n; k++) if (sm.s[k].st != SM_DONE) all = false;
+            for (int k = 0; k < sm.n; k++) if (!sm_fin(k)) all = false;
             if (all) sm_finish(c);
             else if (sm.on) { sm_handover(); if (k0 >= 0 && !sm.s[k0].human && sm.shown != k0) sm_show(k0); }
             if (sm_probe_on()) sm_probe(o);
@@ -1347,7 +1507,9 @@ static void sm_cursor(Ctx& c, void (*orig)(Ctx&)) {
         sm_mask(w, sm_new() && sm_vt_ok(w) && sm_rows(w, rows, cnt) && !list);
     }
     if (!sm_gp(w) || sm.on || !sm_new() || !sm_vt_ok(w)) return;
-    if (sm.w != w) { sm.w = w; sm.drv = 0; sm.last = -1; sm.ret = false; }
+    bool stale = sm.w == w && sm.drv && sm.drv != sm_cu(w, 0) && sm.drv != sm_cu(w, 1) && sm.drv != sm_cu(w, 2) && sm.drv != sm_cu(w, 3);
+    if (stale) printf("sel81: el selector 0x%08X de una seleccion anterior ya no esta en W 0x%08X (nueva pagina en la misma direccion): se empieza de cero\n", sm.drv, w);
+    if (sm.w != w || stale) { sm.w = w; sm.drv = 0; sm.last = -1; sm.ret = false; }
     uint32_t mc = sm.drv ? sm.drv : sm_cu(w, 0);
     int now = (int)psp_l32(o + 0x78);
     if (o == mc) {
@@ -1931,6 +2093,126 @@ static void sm_box_cus(int k, float bx, float al) {   // the game's customize pa
         sm_bt(sm_text(b, 1, 160, 16, 1), bx, by, rx + 24, ry + 7, 160, 16, ca);
     }
 }
+// ---- item 90 PD, BT3 team strip (TeamSel), drawn by the port at the reel's place: 5 plates with their number tab, then FIN
+static float pd_rr(float x, float y, float x0, float y0, float x1, float y1, float r) {   // rounded box distance
+    float qx = fabsf(x - (x0 + x1) / 2) - ((x1 - x0) / 2 - r), qy = fabsf(y - (y0 + y1) / 2) - ((y1 - y0) / 2 - r);
+    float ax = std::max(qx, 0.0f), ay = std::max(qy, 0.0f);
+    return sqrtf(ax * ax + ay * ay) + std::min(std::max(qx, qy), 0.0f) - r;
+}
+static float pd_mx(float a, float b, float t) { return a + (b - a) * t; }
+static uint32_t pd_px(float r, float g, float b, float a) {
+    auto u = [](float v) { return (uint32_t)(v < 0 ? 0 : v > 255 ? 255 : v + 0.5f); };
+    return u(a * 255) << 24 | u(b) << 16 | u(g) << 8 | u(r);
+}
+static const BhTex* pd_plate(int t) {
+    return sm_get(t ? "pd:plate1" : "pd:plate0", [t](std::vector<uint32_t>& px, int* w, int* h) {
+        static const float MT[2][6] = {{184, 200, 214, 104, 122, 146}, {196, 170, 196, 116, 90, 122}}, IN[2][6] = {{18, 36, 140, 64, 98, 226}, {70, 6, 24, 168, 22, 52}};
+        static const float OL[2][3] = {{36, 46, 72}, {58, 30, 58}};
+        const float S = 4, W = 58, H = 45.6f;
+        *w = (int)(W * S); *h = (int)(H * S); px.assign((size_t)*w * *h, 0);
+        for (int j = 0; j < *h; j++) for (int i = 0; i < *w; i++) {
+            float x = (i + 0.5f) / S, y = (j + 0.5f) / S;
+            float tab = std::max(std::max(-y, y - 11.0f), std::max((6.4f - 0.458f * y - x) * 0.909f, (x - 34.0f - 1.146f * y) * 0.657f));
+            float d = std::min(tab, pd_rr(x, y, 0, 9.6f, W, H, 3)), a = sm_cl(0.5f - d * S);
+            if (a <= 0) continue;
+            float gy = y / H, r = pd_mx(MT[t][0], MT[t][3], gy), g = pd_mx(MT[t][1], MT[t][4], gy), b = pd_mx(MT[t][2], MT[t][5], gy);
+            float ko = sm_cl((d + 0.8f) / 0.5f);
+            r = pd_mx(r, OL[t][0], ko); g = pd_mx(g, OL[t][1], ko); b = pd_mx(b, OL[t][2], ko);
+            float di = pd_rr(x, y, 5.6f, 14, 54.3f, 41.2f, 1.5f);
+            if (di < 0.5f / S) {
+                float gi = sm_cl((y - 14) / 27.2f), ki = sm_cl(0.5f - di * S), sh = di > -0.7f ? 0.55f : 1.0f;
+                r = pd_mx(r, pd_mx(IN[t][0], IN[t][3], gi) * sh, ki); g = pd_mx(g, pd_mx(IN[t][1], IN[t][4], gi) * sh, ki); b = pd_mx(b, pd_mx(IN[t][2], IN[t][5], gi) * sh, ki);
+            }
+            px[(size_t)j * *w + i] = pd_px(r, g, b, a);
+        }
+        return true;
+    });
+}
+static const BhTex* pd_ring() {
+    return sm_get("pd:ring", [](std::vector<uint32_t>& px, int* w, int* h) {
+        const float S = 4, W = 52.7f, H = 31.2f;
+        *w = (int)(W * S); *h = (int)(H * S); px.assign((size_t)*w * *h, 0);
+        for (int j = 0; j < *h; j++) for (int i = 0; i < *w; i++) {
+            float x = (i + 0.5f) / S, y = (j + 0.5f) / S, d = fabsf(pd_rr(x, y, 2, 2, W - 2, H - 2, 1.5f)) - 0.9f;
+            float a = std::max(sm_cl(0.5f - d * S), 0.35f * sm_cl(1 - d / 1.4f));
+            if (a > 0) px[(size_t)j * *w + i] = pd_px(255, 226, 64, a);
+        }
+        return true;
+    });
+}
+static const BhTex* pd_fin(int on) {
+    return sm_get(on ? "pd:fin1" : "pd:fin0", [on](std::vector<uint32_t>& px, int* w, int* h) {
+        const float S = 4, W = 146, H = 26;
+        *w = (int)(W * S); *h = (int)(H * S); px.assign((size_t)*w * *h, 0);
+        for (int j = 0; j < *h; j++) for (int i = 0; i < *w; i++) {
+            float x = (i + 0.5f) / S, y = (j + 0.5f) / S, d = pd_rr(x, y, 0, 0, W, H, H / 2), a = sm_cl(0.5f - d * S);
+            if (a <= 0) continue;
+            float gy = y / H, r, g, b;
+            if (on) { r = gy < 0.5f ? pd_mx(255, 245, gy * 2) : pd_mx(245, 190, gy * 2 - 1); g = gy < 0.5f ? pd_mx(250, 215, gy * 2) : pd_mx(215, 150, gy * 2 - 1); b = gy < 0.5f ? pd_mx(150, 40, gy * 2) : pd_mx(40, 10, gy * 2 - 1); }
+            else { r = pd_mx(200, 120, gy); g = pd_mx(200, 120, gy); b = pd_mx(210, 135, gy); }
+            if (pd_rr(x, y, 5, 3, W - 5, H * 0.48f, 8) < 0) { r = pd_mx(r, 255, 0.3f); g = pd_mx(g, 255, 0.3f); b = pd_mx(b, 255, 0.3f); }
+            float kr = sm_cl((d + 1.8f) / 0.4f), ko = sm_cl((d + 0.6f) / 0.4f);
+            r = pd_mx(pd_mx(r, 240, kr), 70, ko); g = pd_mx(pd_mx(g, 240, kr), 70, ko); b = pd_mx(pd_mx(b, 245, kr), 80, ko);
+            px[(size_t)j * *w + i] = pd_px(r, g, b, a);
+        }
+        return true;
+    });
+}
+static void sm_pd_strip(int k) {   // BT3 fl_in: after the reel's fl_out the pieces fade in one by one (team A from FIN, from above; B from plate 1, from below), fl_out the reverse
+    const SmSide& d = sm.s[k];
+    int t = d.team & 1, l = sm_lang();
+    const SmPd& P = sm_pt[t];
+    bool leaving = P.to > P.t && (d.st != SM_DONE || P.fin);
+    float dir = t ? 1.0f : -1.0f, y0 = (t ? SM_BOT : SM_TOP) - 5.6f;
+    auto q_of = [&](int e) {   // e: 0..4 plates, 5 FIN
+        int o = t ? e : 5 - e;
+        if (leaving) return 1 - sm_cl((sm_now - P.to - 3.0f * o) / 8);
+        return P.t < 0 ? 1.0f : sm_cl((sm_now - P.t - 24 - 4.5f * o) / 9);
+    };
+    bool act = !P.fin && !leaving && sm_act(k);
+    const BhTex* pl = sm_piece(t ? "team_plate_com" : "team_plate_p1");
+    const BhTex* cu = sm_piece("team_cursor");
+    for (int i = 0; i < 5; i++) {
+        float q = q_of(i);
+        if (q <= 0) continue;
+        float x = 15 + 60.0f * i + (1 - q) * 8, y = y0 + (1 - q) * 12 * dir;
+        uint32_t A = sm_a(q);
+        sm_at(pl ? pl : pd_plate(t), x, y, 58, 45.6f, A);
+        char nb[16];
+        snprintf(nb, sizeof nb, "team_num_%d", i + 1);
+        if (const BhTex* np = sm_piece(nb)) sm_at(np, x + 6.4f, y, 27.6f, 11, A);
+        else if (const BhTex* tn = sm_text(std::to_string(i + 1), 0, 16, 12, 1)) sm_text_at(tn, x + 12, y - 0.5f, 16, 12, sm_a(q, t ? 0x502846u : 0x5A2A1Eu));
+        if (i < P.n) {
+            const SmSide& m = P.m[i];
+            const RosterCell& cl = sm_cell(m.pos);
+            int mi = sm_random(m.pos) ? cl.ids[0] : cl.ids[m.form < cl.n ? m.form : 0];
+            if (const BhTex* f = sm_small(mi)) {
+                float span = std::min((float)f->oh, f->ow * 27.2f / 48.7f), v0 = (f->oh - span) / 2;
+                bh_quad(f, 0, (float)f->ow, v0, v0 + span, x + 5.6f, x + 54.3f, y + 14, y + 41.2f, A);
+            }
+        }
+        if (act && P.cur == i) sm_at(cu ? cu : pd_ring(), x + 3.6f, y + 12, 52.7f, 31.2f, A);
+    }
+    float q = q_of(5);
+    if (q <= 0) return;
+    bool on = P.cur > 4;
+    float fx = 313 + (1 - q) * 8, fy = y0 + 12 + (1 - q) * 12 * dir;
+    uint32_t A = sm_a(q);
+    char fn[24];
+    snprintf(fn, sizeof fn, "team_fin%s_%s", on ? "_on" : "", l ? "es" : "en");
+    float ts = 1;   // BT3 mc_menu_plate: fl_on_start grows the text and pulses 1.2 / 1.1, fl_ok as the chips
+    if (on && P.fok >= 0 && P.fok >= P.fon) { float u = sm_now - P.fok; ts = u >= 10 ? 1.2f : u <= 5 ? 1.2f - 0.04f * u : 1.0f + 0.04f * (u - 5); }
+    else if (on && P.fon >= 0) ts = sm_on_s(sm_now - P.fon);
+    float cx = fx + 73, cy = fy + 13;
+    const BhTex* fp = sm_piece(fn);
+    char tn[24];
+    snprintf(tn, sizeof tn, "team_fin_text_%s", l ? "es" : "en");
+    const BhTex* tp = sm_piece(tn);
+    sm_at(fp ? fp : pd_fin(on), fx, fy, 146, 26, A);
+    if (fp && !tp) return;   // text drawn inside the piece
+    if (tp) { sm_at(tp, cx - 40 * ts, cy - 10 * ts, 80 * ts, 20 * ts, A); return; }
+    if (const BhTex* tf = sm_text(l ? "FIN" : "END", 0, 80, 20, 1)) sm_text_at(tf, cx - 40 * ts, cy - 10 * ts, 80 * ts, 20 * ts, sm_a(q, on ? 0x2880FFu : 0x6E325Au));
+}
 static void sm_side_draw(const Ctx& c, int k) {
     SmSide& d = sm.s[k];
     SmAnim& a = sm_an[k];
@@ -1972,7 +2254,7 @@ static void sm_side_draw(const Ctx& c, int k) {
         }
         // chips: fl_reel_up/down = rows slide one strip in 8 frames; fl_form = window closes right to left in 17 frames, contents swap, opens in 17
         float L = (top ? 70.0f : 24.0f) + rx, R = L + 56 * 7, cx0 = -1e4f, cx1 = 1e4f, cy0 = -1e4f, cy1 = 1e4f;
-        bool forms = sm_forms(d), plain = false;
+        bool forms = d.st == SM_DONE ? a.oforms && sm_cell(d.pos).n > 1 && !sm_random(d.pos) : sm_forms(d), plain = false;
         float wt = sm_now - a.wipe;
         if (a.wipe >= 0 && wt < 34) {
             cx1 = wt < 17 ? R - (R - L) * wt / 17 : L + (R - L) * (wt - 17) / 17;
@@ -1984,16 +2266,18 @@ static void sm_side_draw(const Ctx& c, int k) {
         float sc, scur;
         sm_chip_s(a, sc, scur);
         int cur = forms ? f : d.pos % 7;
-        auto chip = [&](int mi, int i, float y, float s, float s2, bool cursor) {
+        auto chip = [&](int mi, int i, float y, float s, float s2, bool cursor, bool dim = false) {
+            uint32_t cc = dim ? sm_a(rq, 0x505050) : ca;   // BT3: darkened, not faded
             float x = L + 56 * i, ccx = x + 25, ccy = y + 17;
             auto q = [&](const BhTex* t, float x0, float y0, float w, float h, float ss) {
                 if (!t) return;
                 if (w < 0) { w = (float)t->ow; h = (float)t->oh; }
                 float X0 = ccx + (x0 - ccx) * ss, X1 = ccx + (x0 + w - ccx) * ss, Y0 = ccy + (y0 - ccy) * ss, Y1 = ccy + (y0 + h - ccy) * ss;
-                sm_qc(t, 0, (float)t->ow, 0, (float)t->oh, X0, X1, Y0, Y1, ca, cx0, cx1, cy0, cy1);
+                sm_qc(t, 0, (float)t->ow, 0, (float)t->oh, X0, X1, Y0, Y1, cc, cx0, cx1, cy0, cy1);
             };
             if (mi == -1) q(sm_piece("cell_x"), x + 2, y + 2, -1, -1, s);
             else q(sm_small(mi == -3 ? SM_LOCKED : mi), x + 2, y + 2, 46, 30, s);
+            cc = ca;   // only the face darkens, not its frame nor the cursor
             q(sm_piece("cell_frame"), x, y, -1, -1, s);
             if (cursor) q(sm_piece("cursor"), x - 2, y - 2, -1, -1, s2);
         };
@@ -2010,7 +2294,7 @@ static void sm_side_draw(const Ctx& c, int k) {
                 float s = 1;
                 if (isc) s = sc;
                 else if (!plain && !waiting && i == a.offi && a.off >= 0 && sm_now - a.off < 4) s = 1.16f - 0.04f * (sm_now - a.off);
-                chip(mi, i, sy + 3 + dy, s, scur, isc);
+                chip(mi, i, sy + 3 + dy, s, scur, isc, !forms && mi >= 0 && sm_pd_dup(d, r0 + i));
             }
         if (d.st == SM_GRID && !waiting && !forms && !plain && n > 7) {   // the rows go on: TTT arrows over and under the middle chip, bobbing outward
             const BhTex* au = sm_piece_rot("arrow_l", true);
@@ -2020,6 +2304,7 @@ static void sm_side_draw(const Ctx& c, int k) {
             if (ad) { float w = ad->ow * 1.0f, h = ad->oh * 1.0f; sm_at(ad, ax - w / 2, sy + 40 - h * 0.45f + bob, w, h, ca); }
         }
     }
+    if (sm_pdm && sm_pt[d.team & 1].n && ((d.st == SM_DONE && !sm_pt[d.team & 1].fin) || sm_now - sm_pt[d.team & 1].to < 30)) sm_pd_strip(k);   // FIN or a slot chosen: the strip leaves
     // colour and customize boxes slide 232 toward the side's edge with their alpha
     float q0 = sm_box_q(d, a, 0), q1 = sm_box_q(d, a, 1), bx = top ? 4.0f : 476.0f - SM_BW, tr = SM_BW + 8;
     if (q0 > 0.01f) sm_box_col(c, k, bx + (1 - q0) * tr * dir, q0);
@@ -2243,7 +2528,8 @@ static void mp_draw(const Ctx& c) {
         const BhTex* ri = cpu ? nullptr : ic[r ? 1 : 0];
         if (ri) { float ih = 16 * S, iw = ih * ri->ow / ri->oh; sm_at(ri, PX + 9 * S, ry + 2 * S, iw, ih, pa); }
         std::string lb;
-        if (cpu) { const SmSide& d = sm.s[mp.cside[r - pb]]; lb = sm_random(d.pos) ? (l ? "Aleatorio" : "Random") : sm_name(c, sm_cell(d.pos).ids[d.form < sm_cell(d.pos).n ? d.form : 0]); }
+        if (cpu && sm_pdm) lb = "CPU";   // PD: the rival is a team, not one fighter
+        else if (cpu) { const SmSide& d = sm.s[mp.cside[r - pb]]; lb = sm_random(d.pos) ? (l ? "Aleatorio" : "Random") : sm_name(c, sm_cell(d.pos).ids[d.form < sm_cell(d.pos).n ? d.form : 0]); }
         else lb = LB[r];
         sm_text_at(sm_text(lb, 3, 70, 14, 0), PX + (ri ? 28 : 12) * S, ry + 3 * S, 70 * S, 14 * S, pa);
         if (!cpu && !r && mp.tsel == 4 && inf) { float ih = 12 * S, iw = ih * inf->ow / inf->oh; sm_at(inf, PX + 120 * S - iw / 2, ry + 4 * S, iw, ih, pa); }
@@ -2561,6 +2847,34 @@ static void sn_ex_draw(bool bt3) {   // net: the exit question over the local me
         }
     }
 }
+static void mc_pd_slots(float a, float t) {   // Sparking PD: the 5 slots of each team (A left, B right), the first free one "+", the rest locked
+    static const uint32_t TC[2] = {0x9FD4FF, 0xFFB08A};
+    int l = sm_lang();
+    for (int k = 0; k < sm.n; k++) {
+        const SmSide& s2 = sm.s[k];
+        int tm = s2.team & 1;
+        const SmPd& P = sm_pt[tm];
+        bool act = k == mc.k;
+        if (!act) continue;   // SZ: only the team being chosen shows its slots (A left, B right)
+        float ta = a;
+        bool rt = tm && s2.st == SM_DONE;   // SZ: team B on the right, above the grid on the left while a slot is chosen
+        for (int i = 0; i < 5; i++) {
+            float x = rt ? 426 - 44.0f * (4 - i) : 14 + 44.0f * i;
+            bool on = act && i == P.cur, ed = on && s2.st != SM_DONE;
+            float y = 9 - (on ? 1.5f * sm_cl((t - mc.kt) / 6) : 0);
+            if (i < P.n || ed) {
+                int mm = mc_menu(ed ? s2 : P.m[i]);
+                if (mm >= 0) sm_at(mc_mid(mm), x + 3, y + 2, 34, 24, sm_a(ta));
+                else mz_txt("?", 2, x + 3, y + 3, 34, 22, 1, sm_a(ta), 20);
+                sm_at(mz_piece("slot"), x, y, 40, 28, sm_a(ta));
+            } else sm_at(mz_piece("slot_empty"), x, y, 40, 28, sm_a(ta * (i == P.n ? 1 : 0.35f)));
+            if (on) sm_at(mz_piece("slot_on"), x - 2, y - 2, 44, 32, sm_a(ta * (0.85f + 0.15f * sinf(t / 20 * 3.1416f))));
+            sm_at(mz_piece("slot_bar"), x, y + 29, 40, 3, sm_a(ta, TC[tm]));
+        }
+        std::string tg = s2.human ? (l ? "J" : "P") + std::to_string(s2.pad + 1) : "COM";
+        mz_txt(tg, 3, rt ? 250 : 14, 42, 216, 6, rt ? 2 : 0, sm_a(ta));
+    }
+}
 static void mc_draw(const Ctx& c, float xa = -1) {   // xa >= 0: the battle starts, only the menu fading over the hold's 3D
     static const float GX = 16.5f, GY = 72, PX = 35, PY = 25.5f, CW = 32, CH = 22.5f;
     static const uint32_t TC[2] = {0x9FD4FF, 0xFFB08A};
@@ -2580,7 +2894,8 @@ static void mc_draw(const Ctx& c, float xa = -1) {   // xa >= 0: the battle star
         bh_quad(mt, u0, u1, v0, v1, 0, 480, 0, SM_BAR);
     }
     // the slots of the battle, the active one raised
-    for (int i = 0; i < sm.n; i++) {
+    if (sm_pdm) mc_pd_slots(a, t);
+    else for (int i = 0; i < sm.n; i++) {
         int k = sm.ord[i];
         if (!sn_mine(k)) continue;   // net: only my slots (mine and my COM rows)
         const SmSide& s2 = sm.s[k];
@@ -2601,7 +2916,8 @@ static void mc_draw(const Ctx& c, float xa = -1) {   // xa >= 0: the battle star
         mz_txt(tg, 3, x, y + 33, 40, 6, 1, sm_a(a * (on ? 1 : 0.75f)));
     }
     // the grid (the forms of the cell in the form step)
-    sm_at(mz_piece("grid_panel"), 10, 61, 220, 150, W);
+    bool grid = !(sm_pdm && d.st == SM_DONE);   // PD: the grid only while a slot is chosen (SZ)
+    if (grid) sm_at(mz_piece("grid_panel"), 10, 61, 220, 150, W);
     bool forms = d.st == SM_FORM;
     const RosterCell& cl = sm_cell(d.pos);
     int n = forms ? cl.n : sm_cells(), cur = forms ? d.form : d.pos, rows = (n + MC_C - 1) / MC_C;
@@ -2614,11 +2930,11 @@ static void mc_draw(const Ctx& c, float xa = -1) {   // xa >= 0: the battle star
     mc.ftop += (mc.top - mc.ftop) * 0.35f;
     if (fabsf(mc.ftop - mc.top) < 0.01f) mc.ftop = (float)mc.top;
     float ga = d.st == SM_GRID || forms ? 1 : 0.55f;
-    for (int i = std::max(0, ((int)mc.ftop - 1) * MC_C); i < n && i < ((int)mc.ftop + MC_R + 1) * MC_C; i++) {
+    for (int i = std::max(0, ((int)mc.ftop - 1) * MC_C); grid && i < n && i < ((int)mc.ftop + MC_R + 1) * MC_C; i++) {
         float r = i / MC_C - mc.ftop, x = GX + PX * (i % MC_C), y = GY + PY * r;
         float edge = sm_cl(std::min(r + 1, MC_R - r));
         if (edge <= 0.003f) continue;
-        uint32_t C = sm_a(a * ga * edge);
+        uint32_t C = sm_a(a * ga * edge, !forms && sm_pd_dup(d, i) ? 0x505050 : 0xFFFFFF);
         int m = forms ? cl.ids[i] : (sm_random(i) ? -1 : sm_cell(i).ids[0]);
         bool open = forms || sm_open(i);
         if (m >= 0 && open) sm_at(mc_mid(m), x + 2, y + 1.5f, 28, 19.5f, C);
@@ -2626,7 +2942,7 @@ static void mc_draw(const Ctx& c, float xa = -1) {   // xa >= 0: the battle star
         else sm_at(mz_piece("cell_locked"), x + 2, y + 1.5f, 28, 19.5f, C);
         sm_at(mz_piece("cell"), x, y, CW, CH, C);
     }
-    if (n > MC_C * MC_R) {
+    if (grid && n > MC_C * MC_R) {
         sm_at(mz_piece("scroll_track"), 224, GY + 1, 3, PY * MC_R - 4, W);
         float fr = mc.ftop / std::max(1, rows - MC_R);
         sm_at(mz_piece("scroll_thumb"), 224, GY + 1 + fr * (PY * MC_R - 4 - 30), 3, 30, W);
@@ -2641,12 +2957,13 @@ static void mc_draw(const Ctx& c, float xa = -1) {   // xa >= 0: the battle star
     float kf = sm_cl((t - mc.kt) / 10), ke = 1 - (1 - kf) * (1 - kf);
     int m = mc_menu(d);
     std::string who = d.human ? (l ? "Jugador " : "Player ") + std::to_string(d.pad + 1) : (l ? "CPU" : "COM");
-    mz_txt(who + (l ? (d.team ? "  (Equipo B)" : "  (Equipo A)") : (d.team ? "  (Team B)" : "  (Team A)")), 3, 241, 8, 220, 7, 2, sm_a(a * ke, TC[d.team & 1]));
+    bool tx = !(sm_pdm && d.st == SM_DONE);   // PD on the slots: no name, as SZ (the slots of team B sit there)
+    if (tx) mz_txt(who + (l ? (d.team ? "  (Equipo B)" : "  (Equipo A)") : (d.team ? "  (Team B)" : "  (Team A)")), 3, 241, 8, 220, 7, 2, sm_a(a * ke, TC[d.team & 1]));
     std::string nm = m < 0 ? (l ? "Aleatorio" : "Random") : sm_name(c, m), fm = m < 0 ? "" : sm_form(m);
     float nx = 12 * mc.kd * (1 - ke);
-    mz_txt(nm, 2, 241 + nx, 16, 220, 19, 2, sm_a(a * ke), 20, 8);
-    sm_at(mz_piece("name_glow"), 255, 35, 200 * (0.6f + 0.4f * ke), 4, sm_a(a * ke));
-    if (!fm.empty()) mz_txt(fm, 3, 241 + nx, 40, 220, 8, 2, sm_a(a * ke, 0xFFD27A));
+    if (tx) mz_txt(nm, 2, 241 + nx, 16, 220, 19, 2, sm_a(a * ke), 20, 8);
+    if (tx) sm_at(mz_piece("name_glow"), 255, 35, 200 * (0.6f + 0.4f * ke), 4, sm_a(a * ke));
+    if (tx && !fm.empty()) mz_txt(fm, 3, 241 + nx, 40, 220, 8, 2, sm_a(a * ke, 0xFFD27A));
     // colour / costume and customize windows (far right)
     auto row = [&](float y, bool on, const std::string& lb, const std::string& v, bool arr) {
         float x = 336 + (on ? 2 : 0);

@@ -196,6 +196,8 @@ struct SzData {
     SzT<float> t_cshow = -1, t_chide = -1, t_dshow = -1, t_dhide = -1;
     SzT<int> nbuf = 0, buf[6] = {0, 0, 0, 0, 0, 0};   // status icons left to right: stat * 2 + (1 when lowered); stat 0 attack, 1 defence, 2 ki, 3 speed
     SzT<float> bshow[6] = {-1, -1, -1, -1, -1, -1}, bout[6] = {-1, -1, -1, -1, -1, -1};
+    SzT<int> tset = 0, tsl[4] = {2, 2, 2, 2}, thp[4] = {0, 0, 0, 0}, tgauge = 0;   // PD team panel: 0 hidden 1 in 2 on 3 off 4 out 5 to off; slots 0 normal 1 off 2 empty 3 chosen; life 0..10000; switch gauge
+    SzT<float> t_tset = -1, t_ton = -1, t_tfull = -1;
 };
 static_assert(sizeof(SzData) < 512, "SzData offsets index a 512 bit set");
 static std::string sz_field(size_t off) {   // name of the SzData field at a byte offset (cache miss report)
@@ -388,7 +390,7 @@ struct SzLayout {
     // pieces drawn later (name, partner, status icons) or never (particles, texts, layout points)
     static bool skip(const SzW& w) {
         if (w.hid || w.type == "Spacer" || w.type == "SpUIParticle" || w.type == "TextBlock") return true;
-        return w.name == "IMG_NameBase" || w.name == "GRP_NameBox" || w.name.find("TeamGauge") != std::string::npos;
+        return w.name == "IMG_NameBase" || w.name == "GRP_NameBox" || (w.name.find("TeamGauge") != std::string::npos && w.type != "CanvasPanel");
     }
 
     struct Ctx {
@@ -478,6 +480,7 @@ struct SzLayout {
             x0 = w.pad[0]; y0 = w.pad[1]; W = pw - w.pad[0] - w.pad[2]; H = ph - w.pad[1] - w.pad[3];
             float dw = w.sz[0], dh = w.sz[1];
             if (!w.type.compare(0, 2, "U:") && (w.ha != 'F' || w.va != 'F')) desired(w.ucls, &dw, &dh);   // aligned user widgets take their desired size
+            if (!w.img.compare(0, 10, "T_UI_Team_") || !w.img.compare(0, 11, "MI_UI_Team_")) { dw = std::min(dw, W); dh = std::min(dh, H); }   // Slate: an aligned child never exceeds its slot (team panel frames)
             if (w.ha != 'F' && dw > 0) { float s = W - dw; W = dw; x0 += w.ha == 'C' ? s * 0.5f : w.ha == 'R' ? s : 0; }
             if (w.va != 'F' && dh > 0) { float s = H - dh; H = dh; y0 += w.va == 'C' ? s * 0.5f : w.va == 'B' ? s : 0; }
         } else { x0 = y0 = 0; W = pw; H = ph; }
@@ -517,7 +520,7 @@ struct SzLayout {
         return true;
     }
 
-    struct ClsF { bool combo13, main, sp, cset, r4, hud, rtime, otimer, rep, hp, chg, king, style, bu, num, combo, tcn, otn, cnum, dnum, buff; };
+    struct ClsF { bool combo13, main, sp, cset, r4, hud, rtime, otimer, rep, hp, chg, king, style, bu, num, combo, tcn, otn, cnum, dnum, buff, tp, tg; };
     mutable std::unordered_map<const void*, ClsF> clsf_m;
     const ClsF& clsf(const std::string& cn, const std::vector<SzW>& L) const {
         auto it = clsf_m.find(&L);
@@ -530,6 +533,7 @@ struct SzLayout {
         f.hp = has("HpGauge"); f.chg = has("ChargeOverEf"); f.king = cn == "WBP_OBJ_KingGauge"; f.style = has("StyleIcon_Timer"); f.bu = has("BuGauge_P");
         f.num = has("OBJ_Combo_P") || has("OBJ_Damage_P"); f.combo = has("Combo");
         f.tcn = cn == "WBP_Rep_TimeCountNum"; f.otn = cn == "WBP_OBJ_TimerNum"; f.cnum = cn == "WBP_OBJ_ComboNum"; f.dnum = cn == "WBP_OBJ_DamageNum"; f.buff = cn == "WBP_GRP_BuffIcon";
+        f.tp = !cn.compare(0, 17, "WBP_OBJ_TeamPanel"); f.tg = !cn.compare(0, 17, "WBP_Rep_TeamGauge");
         return clsf_m.emplace(&L, f).first->second;
     }
     void node(const std::string& cn, const std::vector<SzW>& L, int i, SzX xf, float pw, float ph, float op, const std::string& inst, Ctx& c) const {
@@ -542,7 +546,7 @@ struct SzLayout {
         if (c.an) apply(*c.an, c.at, w);
         if (w.name == "IMG_CombText_R" && F.combo13) w.hid = false;
         if (w.name == "CharaNum" && c.d->senzu >= 0) { if (c.senzu_at) *c.senzu_at = i; return; }   // senzu count: drawn over the icon frame (as in SZ)
-        if (w.name == "ON_Eff" || w.name == "IMG_EF_0") { if (c.d->senzu <= 0) return; }   // senzu left: the lit disc under the arrow (IMG_ON_01)
+        if ((w.name == "ON_Eff" || w.name == "IMG_EF_0") && !F.tg) { if (c.d->senzu <= 0) return; }   // senzu left: the lit disc under the arrow (IMG_ON_01)
         else if (w.type == "SpUIParticle" && !w.hid && !w.name.compare(0, 3, "PR_")) {}   // energy particles: rebuilt by hand (emit)
         else if (skip(w) && !(c.d->nw > 0 && !w.hid && (w.name == "IMG_NameBase" || w.name == "GRP_NameBox" || w.name == "UserName"))) return;
         const SzData& dd = *c.d;
@@ -641,6 +645,20 @@ struct SzLayout {
                 if (!bind_gauge(cn, inst, w.name, cc)) return;
             }
         }
+        if (w.type == "SpUIGauge" && (F.tp || F.tg)) {   // PD team panel: slot life (right to left in SZ, drawn as the HP bars); switch timer filling upwards
+            int j = F.tp && !inst.empty() ? std::max(0, std::min(3, inst.back() - '0')) : 0;
+            float v = F.tp ? dd.thp[j] / 10000.0f : dd.tgauge / 100000.0f;
+            if (v <= 0) return;
+            SzItem it;
+            it.tex = F.tp ? "T_UI_Team_Icon_HPGuage_Color" : "T_UI_Team_Icon_Timer";
+            if (F.tp) it.mask = "T_UI_Team_Icon_HPGuage_Mask";
+            it.value = std::min(1.0f, v); it.vert = F.tg; it.key = sz_key3(SzS(cn), SzS(inst), w.name);
+            float px4[4] = {0, W, W, 0}, py4[4] = {0, 0, H, H};
+            for (int k = 0; k < 4; k++) { it.x[k] = X.a * px4[k] + X.b * py4[k] + X.e; it.y[k] = X.c * px4[k] + X.d * py4[k] + X.f; }
+            it.r = cc.col[0]; it.g = cc.col[1]; it.b = cc.col[2]; it.a = o * cc.col[3];
+            if (it.a > 0.003f) c.out->push_back(it);
+            return;
+        }
         if (w.type == "Image") item(cn, w, inst, X, W, H, o, cc, F);
         else if (c.dsc > 0 && w.type == "U:WBP_OBJ_DamageNum") {   // damage digit at its measured size, bottom on the row's
             SzX t; t.a = t.d = c.dsc; t.e = -x0; t.f = ph - 96 * c.dsc - y0;
@@ -682,7 +700,7 @@ struct SzLayout {
         if (F.rtime && w.par < 0)   // the start glow under the lightning (as on SZ footage)
             sz_ssort(ks.begin(), ks.end(), [&](int a, int b) { return (L[a].name == "IMG_Start_Eff_Base") > (L[b].name == "IMG_Start_Eff_Base"); });
         if (w.type == "WidgetSwitcher" && !ks.empty()) {   // one page shown: the Rep timer's Alart page from 10 s down, else Wait (the first)
-            const char* want = F.rtime && dd.tm >= 0 && dd.tm <= 10 ? "Alart" : nullptr;
+            const char* want = F.rtime && dd.tm >= 0 && dd.tm <= 10 ? "Alart" : F.tg ? (dd.tgauge >= 100000 ? "Active" : "Normal") : nullptr;
             int pick1 = ks[0];
             if (want) for (int k : ks) if (L[k].name == want) pick1 = k;
             ks.assign(1, pick1);
@@ -811,7 +829,7 @@ struct SzLayout {
     void item(const std::string& cn, const SzW& w, const std::string& inst, const SzX& X, float W, float H, float o, Ctx& c, const ClsF& F) const {
         SzItem it;
         const MatC& mc = matc(w.img);
-        it.tex = w.name == "IMG_Face" ? SzS("@face") : mc.brush;   // the fighter's portrait, made by sz_hud.inc
+        it.tex = w.name == "IMG_Face" ? (F.tp ? SzS(inst.empty() ? "@tface0" : std::string("@tface") + inst.back()) : SzS("@face")) : mc.brush;   // the fighter's portrait, made by sz_hud.inc
         const SzData& d = *c.d;
         if (F.tcn && !w.img.compare(0, 12, "T_UI_TimeNum") && inst.size() > 18) {
             int k = std::max(0, std::min(2, inst[18] - '0')), p = k == 2 ? 100 : k == 1 ? 10 : 1;
@@ -928,7 +946,10 @@ struct SzLayout {
             auto a = anim.find(cn); if (a != anim.end()) ci.am = &a->second;
             auto has = [&](const char* k) { return cn.find(k) != std::string::npos; };
             int k = 0;
-            if (!cn.compare(0, 17, "WBP_Rep_MainGauge")) k = 1;
+            if (!cn.compare(0, 15, "WBP_Rep_TeamSet")) k = 21;
+            else if (!cn.compare(0, 17, "WBP_OBJ_TeamPanel")) k = 22;
+            else if (!cn.compare(0, 17, "WBP_Rep_TeamGauge")) k = 23;
+            else if (!cn.compare(0, 17, "WBP_Rep_MainGauge")) k = 1;
             else if (has("OBJ_Combo_P") || has("OBJ_Damage_P")) k = has("Combo") ? 2 : 3;
             else if (cn == "WBP_OBJ_DamageNum") k = 4;
             else if (has("MainGauge")) k = 5;
@@ -1042,6 +1063,16 @@ struct SzLayout {
             if (d.t_egain > 0.2f) set("ANI_Hide", d.t_egain - 0.2f, false);
             else if (in("ANI_Show", d.t_estart)) set("ANI_Show", d.t_estart, false);
             else set("ANI_Wait", d.now, true);
+        } else if (k == 21) {
+            static const char* N[6] = {nullptr, "ANI_DtoActive", "ANI_Active", "ANI_Disable", "ANI_HIde", "ANI_AtoDisable"};
+            int s = d.tset;
+            if (s > 0 && s < 6) set(N[s], s == 2 || s == 3 ? 0.0f : (float)d.t_tset, false);
+        } else if (k == 22) {
+            int j = inst.empty() ? 0 : std::max(0, std::min(3, inst.back() - '0')), s = d.tsl[j];
+            if (s == 3) set("ANI_ON", d.t_ton, false);
+            else set(s == 1 ? "ANI_Disable" : s == 2 ? "ANI_Empty" : "ANI_Normal", 0, false);
+        } else if (k == 23) {
+            if (in("ANI_On", d.t_tfull)) set("ANI_On", d.t_tfull, false);
         }
     }
 

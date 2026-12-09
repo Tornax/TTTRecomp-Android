@@ -2,7 +2,7 @@
 // the AI work (the level/6 tables stay in range) and marks the side; ScaleByLevel 0x08863850 extrapolates past level 29 for it
 #include <cstring>
 static const uint32_t AI_MASTER_TAG = 0x101Du;
-static const float AI_MASTER_EXT = 9.0f, AI_MASTER_EXT_BUILD = 3.0f;   // per decision / rates built at SetLevel (both measured in test 2)
+static const float AI_MASTER_EXT = 9.0f;   // per decision; the rates built by SetLevel / SetType stay the game's level 29 (as measured in test 2)
 static bool ai_master[4];
 static int ai_side = -1, ai_logs = 0;
 static bool ai_building = false;
@@ -26,6 +26,13 @@ static void ai_setlv(Ctx& c, void (*orig)(Ctx&)) {
     ai_side = prev; ai_building = false;
 }
 
+static void ai_settype(Ctx& c, void (*orig)(Ctx&)) {   // SetType 0x08871430 rebuilds the rates too
+    bool was = ai_building;
+    ai_building = true;
+    orig(c);
+    ai_building = was;
+}
+
 static void ai_side_tick(Ctx& c, void (*orig)(Ctx&)) {
     uint32_t base = psp_l32(0x08A7B878u);
     uint32_t off = c.r[4] - base - 0xD0u;
@@ -34,9 +41,9 @@ static void ai_side_tick(Ctx& c, void (*orig)(Ctx&)) {
 }
 
 static void ai_scale(Ctx& c, void (*orig)(Ctx&)) {
-    if (ai_side < 0 || !ai_master[ai_side] || (int32_t)c.r[4] < 29) { orig(c); return; }
+    if (ai_building || ai_side < 0 || !ai_master[ai_side] || (int32_t)c.r[4] < 29) { orig(c); return; }
     int lo = (int32_t)c.r[5], hi = (int32_t)c.r[6];
-    int v = hi + (int)((float)(hi - lo) * (ai_building ? AI_MASTER_EXT_BUILD : AI_MASTER_EXT) + (hi >= lo ? 0.5f : -0.5f));
+    int v = hi + (int)((float)(hi - lo) * AI_MASTER_EXT + (hi >= lo ? 0.5f : -0.5f));
     int top = (lo >= 0 && hi >= 0 && lo <= 100 && hi <= 100) ? 100 : 255;
     int bot = (lo >= 0 && hi >= 0) ? 0 : -128;
     c.r[2] = (uint32_t)(v < bot ? bot : v > top ? top : v);

@@ -7,6 +7,8 @@ static bool bh_bar(const Ctx& c, uint32_t o, int idx);
 static bool bh_timer(uint32_t tobj);
 static bool bh_skip_node(uint32_t node);
 static bool bh_senzu(const Ctx& c, uint32_t o, int idx);
+static void ot_team(uint32_t o, int idx);
+static void ot_preload();
 static bool bh_on = false, bh_sz = false, bh_views = false;   // bh_views: split screen (bars shared over the whole screen, TTT per-player pieces stay)
 static int bh_vpass = -1, bh_lay = 0;   // bh_lay: split layout of the battle (0, 2 or 4 views)   // HUD pass being walked: -1 full screen, >= 0 a player's view
    // bh_sz: the port-drawn HUD is the SZ one (mod sz_hud)
@@ -63,7 +65,7 @@ static bool hud_bt3_want() {
     bool on = patch_hud_bt3.val != 0;
     const char* e = getenv("TTT_HUD_BT3");
     if (e && *e) on = atoi(e) != 0;
-    return on || hud_wlan() || hud_split_layout();
+    return on || hud_wlan() || hud_split_layout() || pd_setup();   // PD: Original is forced to Original (Full)
 }
 static bool hud_has(uint32_t pak, uint32_t code) {
     uint32_t n = pak ? psp_l32(pak) : 0;
@@ -382,6 +384,25 @@ static void hud_refresh(const Ctx& c, uint32_t o, int idx) {
     hud_virtual(c, o, 0xC8);
 }
 
+// PD switch or relay: the fighter of a game bar (1P / 2P) is another character; its portrait still points at the freed pak (EBOOT 102.3):
+// unload (+0xC0) and load again (+0xB8) once the new pak is complete
+static uint32_t hud_key01[2] = {0, 0};
+static void hud_refresh01(const Ctx& c, uint32_t o, int idx) {
+    uint32_t f = psp_l32(o + 0x6C);
+    if (!pd_live || !guest_ptr(f)) { hud_key01[idx] = 0; return; }
+    uint32_t pk = hud_fighter_pak(o), mb = psp_l32(f + 0x9D0) + 0xA8u * psp_l32(f + 8), ch = guest_ptr(mb) ? psp_l32(mb + 0xC) : 0;
+    if (!pk) return;
+    uint32_t key = pk ^ (ch << 20);
+    if (!hud_key01[idx]) { hud_key01[idx] = key; return; }
+    if (key == hud_key01[idx] || !hud_pak_ready(pk) || !hud_portrait_time()) return;
+    hud_key01[idx] = key;
+    static int logs = 0;
+    if (logs++ < 20) printf("hud: barra %d recarga retrato (cambio de miembro %u), pak %08X\n", idx, ch, pk);
+    hud_virtual(c, o, 0xC0);
+    hud_virtual(c, o, 0xB8);
+    if (psp_l32(o + 0x9C)) hud_colors(psp_l32(o + 0x9C));
+}
+
 // item 48: with BT3 bars (no split screen) battle voice subtitles go centred like the intro ones (global 0x08A7B71C), not in the HUD tab
 static const uint32_t SUB_G = 0x08A7B71Cu;
 static uint32_t sub_id = 0xFFFFFFFFu, sub_name = 0, sub_mem = 0;
@@ -580,6 +601,7 @@ static bool hud_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
         hud_on = hud_bt3_want();
         int lay = hud_split_layout();
         bh_battle_start(hud_on, lay, hud_wlan());
+        if (hud_on && !bh_on && pd_setup()) ot_preload();
         hud_cpu_n = 0; hud_cpu[0] = hud_cpu[1] = 0; hud_union = 0; memset(hud_tries, 0, sizeof(hud_tries)); memset(hud_abil, 0, sizeof(hud_abil));
         memset(hud_seen_pak, 0, sizeof(hud_seen_pak)); hud_seen_life[0] = hud_seen_life[1] = 30000;
         hud_prepare();
@@ -723,6 +745,7 @@ static bool hud_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
         int idx = hud_index(o);
         if (idx < 0) return false;
         if (idx >= 2) hud_refresh(c, o, idx);
+        else hud_refresh01(c, o, idx);
         hud_bar_pieces(o, idx);
         hud_dy[idx] = hud_swap_dy(c, idx);
         if (idx == 2) hud_shift_log(hud_dy[idx]);
@@ -752,6 +775,7 @@ static bool hud_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
         }
         orig(c);
         if (view) psp_s32(view + 0x14, keep);
+        if (!idx || idx == 2) ot_team(o, idx);
         return true;
     }
     if (dir == 0x089E4354u) {                 // senzu of each team (icon, frame, count) at its bar scale
@@ -761,6 +785,14 @@ static bool hud_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
         hud_scale(psp_l32(o + 0x7C), hud_sx[idx], hud_sy[idx]);
         hud_scale(psp_l32(o + 0x80), hud_sx[idx], hud_sy[idx]);
         hud_digits(psp_l32(o + 0x84), hud_sx[idx], hud_sy[idx], 0);
+        if (pd_no_senzu()) {   // PD battle: no senzu (hidden state -1 for the port's bars)
+            uint32_t st = psp_l32(o + 0x48);
+            psp_s32(o + 0x48, 0xFFFFFFFFu);
+            bh_senzu(c, o, idx);
+            psp_s32(o + 0x48, st);
+            if (idx == 2) bh_names(c);
+            return true;
+        }
         if (bh_senzu(c, o, idx)) { if (idx == 2) bh_names(c); return true; }
         orig(c);
         if (idx == 2) bh_names(c);

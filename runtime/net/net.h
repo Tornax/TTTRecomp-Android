@@ -89,7 +89,7 @@ static std::map<uint64_t, std::string> net_peer_mods;
 
 static uint64_t net_rank_sig = 0, net_game_sig = 0;
 // network rules: mixed into the header signature so builds with other gameplay rules never meet; bump on every rule change
-static const uint64_t NET_RULES = 0x52554C4553000006ull;
+static const uint64_t NET_RULES = 0x52554C455300000Dull;
 static std::string net_game_txt;
 // rooms and LAN: the same character and map mods as the host (cosmetic ones are free); ranked: nobody with character or map mods
 static uint64_t net_sig() { return net_online_ranked() ? net_rank_sig : net_game_sig; }

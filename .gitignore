@@ -50,3 +50,6 @@ desktop.ini
 
 # Session docs (handoff, EBOOT notes), local only
 /z_recomp_docs/
+
+# docs
+/Claude outputs/

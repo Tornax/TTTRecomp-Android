@@ -96,7 +96,7 @@ static const char* mo_t(int id, uint32_t lang) {
         {"Maximum number of players.", "N\u00FAmero m\u00E1ximo de jugadores."},
         {"With a password the room is private (join by ID).", "Con contrase\u00F1a la sala es privada (solo por ID)."},
         {"Create the room and enter it.", "Crea la sala y entra en ella."},
-        {"Free Battle or Battle Select.", "Batalla libre o Selecci\u00F3n de batalla."},
+        {"Tag Team, PD Battle or Survival.", "Tag Team, Batalla PD o Supervivencia."},
         {"Allow custom characters in the room.", "Permitir personajes personalizados en la sala."},
         {"The host closed the room.", "El anfitri\u00F3n cerr\u00F3 la sala."},
         {"Could not enter the room.", "No se pudo entrar a la sala."},
@@ -160,9 +160,11 @@ static void mo_kclose(const Ctx& c, bool ok) {
 }
 
 enum { TB_RANKED, TB_ROOMS, TB_RANK };
-static int mo_mm = 0, mo_mm_surv = 0, mo_mm_fmt = 1, mo_mm_go = 0, mo_mm_gt = 0, mo_mm_re = 0;
+static int mo_mm = 0, mo_mm_kind = 0, mo_mm_fmt = 1, mo_mm_go = 0, mo_mm_gt = 0, mo_mm_re = 0;
 static bool mo_mm_room = false, mo_mm_wgrp = false, mo_mm_follow = false, mo_mm_grp = false, mo_mm_auto = false;
+// ranked mode row: 0 1 vs 1, 1 2 vs 2, 2 5vs5 (PD), 3 survival
 static int mo_osel = 2, mo_omode = 0, mo_ogrp = 0;
+static bool mo_oteam() { return mo_omode == 1 || mo_omode == 3; }
 
 static bool mo_grp_in(OnGroup* g) { return mo_mm_grp && net_mm_group_state(g) == MG_OK; }
 static std::string mo_mm_done;
@@ -170,10 +172,10 @@ static std::string mo_mm_done;
 static void mo_mm_begin() {
     OnGroup g;
     bool member = net_mm_group_state(&g) == MG_OK && !g.lead;
-    if (member) net_mm_follow(); else net_mm_queue(mo_mm_surv, mo_mm_fmt);
+    if (member) net_mm_follow(); else net_mm_queue(mo_mm_kind, mo_mm_fmt);
     mo_mm_follow = member;
     mo_mm = 1; mo_mm_go = 0; mo_mm_done.clear(); mo_mm_wgrp = false;
-    printf("menu: en linea, emparejamiento %s (%s)\n", member ? "siguiendo al lider del grupo" : "buscando", mo_mm_surv ? "supervivencia" : mo_mm_fmt == 2 ? "batalla libre 2vs2" : "batalla libre 1vs1");
+    printf("menu: en linea, emparejamiento %s (%s)\n", member ? "siguiendo al lider del grupo" : "buscando", mo_mm_kind == 1 ? "supervivencia" : mo_mm_kind == 2 ? "batalla PD 5vs5" : mo_mm_fmt == 2 ? "batalla libre 2vs2" : "batalla libre 1vs1");
 }
 
 static void mo_mm_stop(const char* why) {
@@ -188,8 +190,8 @@ static void mo_mm_test() {
     const char* t = getenv("TTT_MM_TEST");
     if (once || !t || !*t || !*net_online_account()) return;
     once = true;
-    mo_mm_surv = !strcmp(t, "surv"); mo_mm_fmt = !strcmp(t, "free2") || mo_mm_surv ? 2 : 1;
-    mo_omode = mo_mm_surv ? 2 : mo_mm_fmt - 1;
+    mo_mm_kind = !strcmp(t, "surv") ? 1 : !strcmp(t, "pd") ? 2 : 0; mo_mm_fmt = !strcmp(t, "free2") || mo_mm_kind == 1 ? 2 : 1;
+    mo_omode = mo_mm_kind == 1 ? 3 : mo_mm_kind == 2 ? 2 : mo_mm_fmt - 1;
     const char* g = getenv("TTT_MM_GROUP");
     if (g && *g) { bool nw = !strcmp(g, "new"); net_mm_group(nw ? 1 : 2, g); mo_mm_grp = mo_mm_auto = true; mo_mm_wgrp = !nw; mo_mm_gt = 0; printf("menu: en linea, emparejamiento: grupo %s\n", g); }
     else mo_mm_begin();
@@ -254,7 +256,7 @@ static void mo_mm_tick(const Ctx& c) {
         mo_cmode = m.mode; mo_ccust = 0; mo_cplayers = m.np; mo_cname = "Ranked"; mo_cpriv = 1; mo_cpw.clear();
         net_online_host_mm(m.mid, m.np, m.mode);
         mo_op = MOP_HOST; mo_op_t = 0; mo_mm_room = true;
-        printf("menu: en linea, emparejamiento: crea la sala (%d jugadores, %s)\n", m.np, m.mode ? "supervivencia" : "batalla libre");
+        printf("menu: en linea, emparejamiento: crea la sala (%d jugadores, %s)\n", m.np, m.mode == 1 ? "supervivencia" : m.mode == 2 ? "batalla PD" : "batalla libre");
     } else if (m.room[0] && m.rn >= m.ord) {
         mo_mm_done = m.mid;
         mo_mm_room = true;
@@ -461,7 +463,7 @@ static void mo_rows(const Ctx& c) {
         mo_hide[O_TAB3] = !mo_rank_ui();
         if (!mo_hide[O_TAB3]) mpm_set(c, O_TAB3, 27 + (mo_tab == TB_RANK));
         for (int i = 0; i < 3; i++) {
-            mo_hide[O_OPT0 + i] = mo_tab != TB_RANKED || i == 2 || (i == 1 && !mo_omode);
+            mo_hide[O_OPT0 + i] = mo_tab != TB_RANKED || i == 2 || (i == 1 && !mo_oteam());
             if (!mo_hide[O_OPT0 + i]) mpm_set(c, O_OPT0 + i, 13 + (mo_osel == i));
         }
         for (int i = 0; i < 6; i++) {
@@ -473,7 +475,7 @@ static void mo_rows(const Ctx& c) {
         for (int i = 0; i < 6; i++) {
             int idx = mo_top + i;
             mo_hide[O_ICON0 + i] = mo_hide[O_ROW0 + i] || !mo_icons();
-            if (!mo_hide[O_ICON0 + i]) mpm_set(c, O_ICON0 + i, mo_rooms[idx].mode ? 26 : 25);
+            if (!mo_hide[O_ICON0 + i]) mpm_set(c, O_ICON0 + i, mo_rooms[idx].mode == 1 ? 26 : 25);
             mo_hide[O_RICON0 + i] = mo_hide[O_ROW0 + i] || !mo_rooms[idx].rank || !mo_rank_ui();
             if (!mo_hide[O_RICON0 + i]) mpm_set(c, O_RICON0 + i, 32);
         }
@@ -487,7 +489,7 @@ static void mo_rows(const Ctx& c) {
         mo_hide[O_RTITLE] = mo_tab != TB_RANK || !mo_title_plate();
         if (!mo_hide[O_RTITLE]) mpm_set(c, O_RTITLE, 33);
         mo_hide[O_RTICON] = mo_tab != TB_RANK;
-        if (!mo_hide[O_RTICON]) mpm_set(c, O_RTICON, mo_rkb ? 26 : 25);
+        if (!mo_hide[O_RTICON]) mpm_set(c, O_RTICON, mo_rkb == 1 ? 26 : 25);
         for (int i = 0; i < 2; i++) {
             bool sel = mo_tab == TB_RANKED ? mo_osel == 2 : mo_focus == 1 && mo_btn == i;
             mo_hide[O_BTN0 + i] = mo_tab == TB_RANK || (mo_tab == TB_RANKED && i == 1);
@@ -577,13 +579,13 @@ static void mo_activate(const Ctx& c) {
 
 static void mo_deny(const Ctx& c, int msg) { mpm_sfx(c, 1, 3); if (msg >= 0) mo_say(msg); }
 
-// Ranked tab: row 0 mode (1 vs 1, 2 vs 2, Supervivencia), row 1 partner (only for 2 vs 2 and Supervivencia), 2 the button
+// Ranked tab: row 0 mode (1 vs 1, 2 vs 2, 5vs5, Supervivencia), row 1 partner (only for 2 vs 2 and Supervivencia), 2 the button
 static void mo_input_ranked(const Ctx& c, uint32_t e) {
     OnGroup g;
     bool in = mo_grp_in(&g), member = in && !g.lead, busy = mo_mm || mo_mm_wgrp;
     if (e & 0x50) {
         int d = e & 0x40 ? 1 : 2;
-        do mo_osel = (mo_osel + d) % 3; while (mo_osel == 1 && !mo_omode);
+        do mo_osel = (mo_osel + d) % 3; while (mo_osel == 1 && !mo_oteam());
         mo_msg = -1; mo_mv(c);
         return;
     }
@@ -593,7 +595,7 @@ static void mo_input_ranked(const Ctx& c, uint32_t e) {
         int d = e & 0x20 ? 1 : 2;
         if (mo_osel == 0) {
             int m = mo_omode;
-            do m = (m + d) % 3; while (m == 0 && (in || mo_mm_grp));
+            do m = (m + (d == 1 ? 1 : 3)) % 4; while ((m == 0 || m == 2) && (in || mo_mm_grp));
             if (m == mo_omode) { mo_deny(c, MM_K_FIXED); return; }
             mo_omode = m; mo_mv(c);
         } else if (in) mo_deny(c, MM_K_LEAVE);
@@ -601,7 +603,7 @@ static void mo_input_ranked(const Ctx& c, uint32_t e) {
         return;
     }
     if (!(e & 0x4000)) return;
-    if (mo_osel == 0) { mo_osel = mo_omode ? 1 : 2; mo_mv(c); return; }
+    if (mo_osel == 0) { mo_osel = mo_oteam() ? 1 : 2; mo_mv(c); return; }
     if (mo_osel == 1) {
         if (in || mo_mm_wgrp) { if (mo_mm && !member) { mo_deny(c, -1); return; } mpm_sfx(c, 2, 0); mo_grp_leave("salida del jugador"); return; }
         if (busy) { mo_deny(c, -1); return; }
@@ -614,7 +616,7 @@ static void mo_input_ranked(const Ctx& c, uint32_t e) {
     if (member) { mo_deny(c, MM_K_LEADER); return; }
     if (mo_mm_grp && (!in || g.n < 2)) { mo_deny(c, MM_K_WAIT); return; }
     if (strcmp(net_online_rank_mods(), "0")) { mo_deny(c, MM_K_RMODS); printf("menu: en linea, clasificatoria bloqueada por mods de personajes o mapas\n"); return; }
-    mo_mm_surv = mo_omode == 2; mo_mm_fmt = mo_omode ? 2 : 1;
+    mo_mm_kind = mo_omode == 3 ? 1 : mo_omode == 2 ? 2 : 0; mo_mm_fmt = mo_oteam() ? 2 : 1;
     mpm_sfx(c, 1, 6);
     mo_mm_begin();
 }
@@ -644,7 +646,7 @@ static void mo_input_rooms(const Ctx& c, uint32_t e) {
     }
     if (mo_tab == TB_RANKED) { mo_input_ranked(c, e); return; }
     if (mo_tab == TB_RANK) {
-        if (e & 0x8000) { mo_rkb ^= 1; mo_rkcur = mo_rktop = 0; net_online_ranking_refresh(mo_rkb); mo_mv(c); return; }
+        if (e & 0x8000) { mo_rkb = mo_rkb == 0 ? 2 : mo_rkb == 2 ? 1 : 0; mo_rkcur = mo_rktop = 0; net_online_ranking_refresh(mo_rkb); mo_mv(c); return; }
         if (e & 0x10 && mo_rkcur > 0) { mo_rkcur--; mo_mv(c); }
         else if (e & 0x40 && mo_rkcur + 1 < mo_nrk) { mo_rkcur++; mo_mv(c); }
         if (mo_rkcur < mo_rktop) mo_rktop = mo_rkcur;
@@ -680,10 +682,15 @@ static void mo_input_create(const Ctx& c, uint32_t e) {
         if (v >= 2 && v <= 4) { mo_cplayers = v; mo_mv(c); } else mpm_sfx(c, 1, 3);
         return;
     }
-    if ((mo_csel == 1 || mo_csel == 3) && e & 0x40A0) {
-        int& v = mo_csel == 1 ? mo_cmode : mo_ccust;
-        v ^= 1; mo_mv(c);
+    if (mo_csel == 1 && e & 0x40A0) {
+        static const int ord[3] = {0, 2, 1};
+        int p = mo_cmode == 2 ? 1 : mo_cmode == 1 ? 2 : 0;
+        mo_cmode = ord[(p + (e & 0x80 ? 2 : 1)) % 3]; mo_mv(c);
         if (mo_cmode) mo_cplayers = 2;
+        return;
+    }
+    if (mo_csel == 3 && e & 0x40A0) {
+        mo_ccust ^= 1; mo_mv(c);
         return;
     }
     if (!(e & 0x4000)) return;
@@ -727,8 +734,9 @@ static void mo_kanim(const Ctx& c) {
 static std::string mo_cut(const char* s, int n) { std::string t = s; if ((int)t.size() > n) t = t.substr(0, n); return t; }
 
 static const char* mo_mode_name(int m, uint32_t lang, bool rank = false) {
-    static const char* MD[3][2] = {{"Free Battle", "Batalla libre"}, {"Battle Select", "Selecci\u00F3n de batalla"}, {"Survival", "Supervivencia"}};
-    return m < 0 ? "-" : MD[(m & 1) && rank ? 2 : m & 1][mpm_li(lang)];
+    static const char* MD[3][2] = {{"Tag Team", "Tag Team"}, {"Survival", "Supervivencia"}, {"PD Battle", "Batalla PD"}};
+    (void)rank;
+    return m < 0 || m > 2 ? "-" : MD[m][mpm_li(lang)];
 }
 static const char* mo_yes_no(int v, uint32_t lang) {
     static const char* YN[2][2] = {{"No", "No"}, {"Yes", "S\u00ED"}};
@@ -740,11 +748,12 @@ static void mo_room_draw(const Ctx& c, uint32_t font, uint32_t lang);
 static void mo_rank_draw(const Ctx& c, uint32_t font, uint32_t lang) {
     uint32_t r = mpm_hld[O_ROOT], hs = mpm_slot(c, r, mo_sn[MS_HEAD]);
     int dx = hs ? (int)psp_l32(hs + 0xE4) - 30 : 0, dy = hs ? (int)psp_l32(hs + 0xE8) - 76 : 0;
-    static const char* HK[2][5][2] = {{{"Pos.", "Pos."}, {"Name", "Nombre"}, {"Points", "Puntos"}, {"W", "V"}, {"L", "D"}},
-                                      {{"Pos.", "Pos."}, {"Name", "Nombre"}, {"Points", "Puntos"}, {"Best", "R\u00E9cord"}, {"Runs", "Partidas"}}};
+    static const char* HK[3][5][2] = {{{"Pos.", "Pos."}, {"Name", "Nombre"}, {"Points", "Puntos"}, {"W", "V"}, {"L", "D"}},
+                                      {{"Pos.", "Pos."}, {"Name", "Nombre"}, {"Points", "Puntos"}, {"Best", "R\u00E9cord"}, {"Runs", "Partidas"}},
+                                      {{"Pos.", "Pos."}, {"Name", "Nombre"}, {"Points", "Puntos"}, {"W", "V"}, {"L", "D"}}};
     static const int HX[5] = {28, 66, 166, 214, 262};
     for (int k = 0; k < 5; k++) mpm_call(c, 0x08832530u, font, (uint32_t)(HX[k] + dx), (uint32_t)(76 + dy), mpm_utf16(HK[mo_rkb][k][mpm_li(lang)], 93 + k), 0xFFFFFFFFu, 0xFFFFFFFFu);
-    static const char* TT[2][2] = {{"Free Battle", "Batalla libre"}, {"Survival", "Supervivencia"}};
+    static const char* TT[3][2] = {{"Tag Team", "Tag Team"}, {"Survival", "Supervivencia"}, {"PD Battle", "Batalla PD"}};
     uint32_t tp = mo_title_plate() ? mpm_slot(c, mpm_hld[O_RTITLE], mo_sn[MS_RTITLE]) : 0, bs = mpm_slot(c, r, mo_sn[MS_BTN1]);
     if (tp) mpm_font_at(c, font, tp, mpm_utf16(TT[mo_rkb][mpm_li(lang)], 171));
     else if (bs) mpm_call(c, 0x08832530u, font, psp_l32(bs + 0xE4) + 40, psp_l32(bs + 0xE8) + 5, mpm_utf16(TT[mo_rkb][mpm_li(lang)], 171), 0xFFFFFFFFu, 0xFFFFFFFFu);
@@ -779,7 +788,7 @@ static void mo_text_mid(const Ctx& c, uint32_t font, uint32_t slot, uint32_t str
 static void mo_ranked_draw(const Ctx& c, uint32_t font, uint32_t lang) {
     int li = mpm_li(lang);
     static const char* LB[2][2] = {{"Mode", "Modo"}, {"Partner", "Compa\u00F1ero"}};
-    static const char* MD[3][2] = {{"1 vs 1", "1 vs 1"}, {"2 vs 2", "2 vs 2"}, {"Survival", "Supervivencia"}};
+    static const char* MD[4][2] = {{"1 vs 1", "1 vs 1"}, {"2 vs 2", "2 vs 2"}, {"5vs5", "5vs5"}, {"Survival", "Supervivencia"}};
     static const char* GR[3][2] = {{"Random", "Al azar"}, {"Create group", "Crear grupo"}, {"Join with code", "Unirse con c\u00F3digo"}};
     OnGroup g;
     bool in = mo_grp_in(&g);
@@ -821,7 +830,7 @@ static void mo_draw_text(const Ctx& c, uint32_t font, uint32_t lang) {
                 mpm_font_at(c, font, mpm_slot(c, h, mo_sn[MS_NAME]), mpm_utf16(mo_cut(m.name, 12).c_str(), 16 + 4 * i));
                 mo_font_dx(c, font, mpm_slot(c, h, mo_sn[MS_ID]), mpm_utf16(m.id, 18 + 4 * i), MO_DX_ID);
                 mpm_font_at(c, font, mpm_slot(c, h, mo_sn[MS_PLAYERS]), mpm_utf16(pl, 19 + 4 * i));
-                if (!mo_icons()) mo_font_dx(c, font, mpm_slot(c, h, mo_sn[MS_TMODE]), mpm_utf16(m.mode ? "SB" : "BL", 87 + i), MO_DX_MODE);
+                if (!mo_icons()) mo_font_dx(c, font, mpm_slot(c, h, mo_sn[MS_TMODE]), mpm_utf16(m.mode == 1 ? "SB" : m.mode == 2 ? "PD" : "BL", 87 + i), MO_DX_MODE);
             }
         }
         if (mo_tab == TB_RANK) mo_rank_draw(c, font, lang);
@@ -999,7 +1008,7 @@ static void mo_room_tick(const Ctx& c) {
         if (st == 0 && !mo_rconn) { mo_rconn = true; mpm_call(c, 0x08811544u, net); printf("menu: sala, conecta la red del juego (%u ms)\n", mo_rms()); }
         else if (st == 4 && mo_host()) {
             // Start of Crear nueva sala (0x08AB2DB4)
-            if (mpm_call(c, 0x088115F8u, net, mo_cmode ? 2u : 4u, mo_ccust ? 1u : 0u)) {
+            if (mpm_call(c, 0x088115F8u, net, mo_cmode == 1 ? 2u : 4u, mo_ccust ? 1u : 0u)) {
                 mo_rph = RP_ROOM;
                 printf("menu: sala, creada en el juego (modo %d, personalizado %d, %u ms)\n", mo_cmode, mo_ccust, mo_rms());
             }
@@ -1081,7 +1090,7 @@ static int mo_room_handover(const Ctx& c) {
     bool changed = psp_l32(gd) != 0xB;
     int mx = mo_rmax(ri), cnt = mo_rcnt(ri);
     psp_s32(gd, 0xB);
-    bool libre = mo_rmode >= 0 ? mo_rmode == 0 : mx >= 3;
+    bool libre = mo_rmode >= 0 ? mo_rmode != 1 : mx >= 3;
     psp_s8(gd + 0x1958, libre);
     psp_s8(gd + 0x195A, 1);
     for (int i = 0; i < 4; i++) {
@@ -1273,7 +1282,7 @@ void rs_run_end(const char* why);
 // +8 time selector 0..4 (4 = 999 s), +0xC / +0x10 senzu of team A / B; 56_38 reads them when page 1 ends (0x08AB9F78)
 static const uint32_t MO_STG = 0x08B6428Cu;
 static const int MO_FIX_OFF[3] = {8, 0xC, 0x10}, MO_FIX_VAL[3] = {4, 2, 2};
-static bool mo_fixed() { return net_online_rank_mode() == 0; }
+static bool mo_fixed() { int m = net_online_rank_mode(); return m == 0 || m == 2; }
 
 static void mo_fix_stage(const char* why) {
     bool chg = false;
@@ -1449,7 +1458,7 @@ static void mo_discord_presence(const Ctx& c) {
                                   {"In an online room", "En una sala en l\u00EDnea"},
                                   {"Online battle", "Combate en l\u00EDnea"},
                                   {"Searching for a ranked match", "Buscando partida clasificatoria"}};
-    static const char* MD[2][2] = {{"Free Battle", "Batalla libre"}, {"Battle Select", "Selecci\u00F3n de batalla"}};
+    static const char* MD[3][2] = {{"Tag Team", "Tag Team"}, {"Survival", "Supervivencia"}, {"PD Battle", "Batalla PD"}};
     bool sub = mpm_mode == MP_SUB && mpm_w;
     int k = -1;
     if (mo_role && net_online_on()) k = mo_rph == RP_GO ? 2 : 1;
@@ -1457,7 +1466,7 @@ static void mo_discord_presence(const Ctx& c) {
     if (k < 0) { mo_dc_n = mo_dc_max = 0; dc_offline(c); return; }
     int li = mpm_li(mpm_lang(c));
     if (k == 1 && sub && mpm_scr == 4) { uint32_t ri = mo_rinfo(c); if (ri && mo_rmax(ri) > 0) { mo_dc_n = mo_rcnt(ri); mo_dc_max = mo_rmax(ri); } }
-    const char* st = (k == 1 || k == 2) && mo_rmode >= 0 && mo_rmode < 2 ? MD[mo_rmode][li] : "";
+    const char* st = (k == 1 || k == 2) && mo_rmode >= 0 && mo_rmode < 3 ? MD[mo_rmode][li] : "";
     net_discord_presence(T[k][li], st, k == 1 || k == 2 ? mo_rid.c_str() : "", mo_dc_n, mo_dc_max);
 }
 

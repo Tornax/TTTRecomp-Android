@@ -511,6 +511,7 @@ static void sz_trail(SzSide& e, int hp, bool drop) {
     if (e.trh >= 1.6f) e.tr = std::max((float)hp, e.tr - 3000.0f * dt);
 }
 static float sz_alen(const char* cn, const char* an, float def);
+static void sz_team(const Ctx& c, uint32_t f, int side);
 static void sz_panel(const Ctx& c, uint32_t f, int side, int slot, float dy) {
     HUD_COST("hud sz: panel");
     SzData d;
@@ -569,7 +570,8 @@ static void sz_panel(const Ctx& c, uint32_t f, int side, int slot, float dy) {
     {
         uint32_t mm = psp_l32(f + 0x9D0);
         int ck = -1;
-        if (guest_ptr(mm)) { mm += 0xA8u * psp_l32(f + 8); ck = (int)(psp_l32(mm + 0xC) & 0xFFFF) << 8 | (int)(psp_l32(mm + 0x10) & 0xFF); }
+        uint32_t ent = psp_l32(0x08B61178u + 4 * psp_l32(f + 0x2C));   // the name follows the loaded character (entity +8), not the member entry
+        if (guest_ptr(mm) && guest_ptr(ent)) { mm += 0xA8u * psp_l32(f + 8); ck = (int)(psp_l32(ent + 8) & 0xFFFF) << 8 | (int)(psp_l32(mm + 0x10) & 0xFF) | (int)((gb_name_of(f) + 1u) & 0x7Fu) << 24; }
         SzName& N = sz_nm[slot];
         if (ck != N.key) {
             N.key = ck; N.have = false;
@@ -619,6 +621,172 @@ static void sz_panel(const Ctx& c, uint32_t f, int side, int slot, float dy) {
         else if (miss++ < 8) printf("hud sz: falta la textura %s\n", it.tex.c_str());
     }
     bh_end();
+    if (dy == 0) sz_team(c, f, side);
+}
+
+// PD team panel with SZ bars (WBP_Rep_TeamGauge + WBP_Rep_TeamSet): the switch timer beside the energy digit (BT3 switch gauge, one per
+// team, its fill time from the active fighter); holding the switch control opens the diamond of the bench (team order: left, up, right, down), greyed until the gauge is full
+int icons_glyph_of(uint32_t code);
+uint32_t input_pd_code(int pos);
+bool psp_sel_mid(int menu, std::vector<uint32_t>& px, int* w, int* h);
+static const int SZ_TFW = 144, SZ_TFH = 192;   // face texture = IMG_Face's 288x384 at half size, masked by the slot diamond
+struct SzTFace { int key = -1; bool have = false; uint32_t buf = 0; BhTex t{0, 0, 0}; };
+struct SzTFaceRes { int key = -1; std::vector<uint32_t> px; };
+static SzTFace sz_tf[2][4];
+static SzTFaceRes sz_tfres[2][4];
+static void sz_tface_make(int side, int j, int key, int menu) {   // the mid render (as the transformation wheel), its upper square filling the diamond
+    std::vector<uint32_t> src, mk, out;
+    int w = 0, h = 0, mw = 0, mh = 0;
+    if (psp_sel_mid(menu, src, &w, &h) && w > 1 && h > 1 && sz_png(psp_cr_file("SZHud/common/T_UI_Team_BaseMask.png"), mk, &mw, &mh)) {
+        int sd = std::min(w, h);
+        float fx = (w - sd) * 0.5f, fy = (h - sd) * 0.35f, k = sd / 290.0f;
+        out.assign((size_t)SZ_TFW * SZ_TFH, 0);
+        for (int Y = 0; Y < SZ_TFH; Y++)
+            for (int X = 0; X < SZ_TFW; X++) {
+                float rx = X * 2 + 1.0f, ry = Y * 2 + 1.0f, mu = (rx + 1) / 290, mv = (ry - 67) / 290;
+                if (mu < 0 || mv < 0 || mu >= 1 || mv >= 1) continue;
+                int ma = (int)(mk[(size_t)(int)(mv * mh) * mw + (int)(mu * mw)] >> 24);
+                if (!ma) continue;
+                float u = fx + ((side ? 288 - rx : rx) - 144) * k + sd * 0.5f - 0.5f, v = fy + (ry - 212) * k + sd * 0.5f - 0.5f;
+                int x0 = (int)floorf(u), y0 = (int)floorf(v);
+                float ax = u - x0, ay = v - y0, acc[4] = {0, 0, 0, 0};
+                for (int q = 0; q < 4; q++) {
+                    int px = std::max(0, std::min(w - 1, x0 + (q & 1))), py = std::max(0, std::min(h - 1, y0 + (q >> 1)));
+                    float wt = ((q & 1) ? ax : 1 - ax) * ((q >> 1) ? ay : 1 - ay);
+                    uint32_t p = src[(size_t)py * w + px];
+                    float a = (p >> 24) * wt;
+                    acc[0] += (p & 255) * a; acc[1] += ((p >> 8) & 255) * a; acc[2] += ((p >> 16) & 255) * a; acc[3] += a;
+                }
+                if (acc[3] < 0.5f) continue;
+                uint32_t rgb = (uint32_t)(acc[0] / acc[3] + 0.5f) | (uint32_t)(acc[1] / acc[3] + 0.5f) << 8 | (uint32_t)(acc[2] / acc[3] + 0.5f) << 16;
+                out[(size_t)Y * SZ_TFW + X] = rgb | (uint32_t)(acc[3] * ma / 255 + 0.5f) << 24;
+            }
+    }
+    static int logs = 0;
+    if (logs++ < 20) printf("hud sz: cara de banca lado %d casilla %d menu %d: %s %dx%d\n", side, j, menu, out.empty() ? "sin render o sin mascara" : "render mid", w, h);
+    fflush(stdout);
+    std::lock_guard<std::mutex> g(sz_fmx);
+    sz_tfres[side][j].key = key; sz_tfres[side][j].px.swap(out);
+}
+static const BhTex* sz_tface_tex(int side, int j, int menu) {
+    SzTFace& F = sz_tf[side][j];
+    int key = menu;
+    if (menu < 0) return nullptr;
+    if (key != F.key) { F.key = key; F.have = false; BH_LATE("hilo de la cara de banca", "", std::thread(sz_tface_make, side, j, key, menu).detach()); }
+    if (!F.have) {
+        std::unique_lock<std::mutex> g(sz_fmx, std::try_to_lock);
+        if (!g.owns_lock() || sz_tfres[side][j].key != key) return nullptr;
+        std::vector<uint32_t>& px = sz_tfres[side][j].px;
+        F.have = true; F.t.a = 0;
+        if (px.empty()) return nullptr;
+        if (!F.buf) F.buf = psp_alloc(256 * 256 * 4);
+        for (int y = 0; y < SZ_TFH; y++) memcpy(psp_p(F.buf + (uint32_t)(y * 256 * 4)), &px[(size_t)y * SZ_TFW], 4 * SZ_TFW);
+        static uint32_t ver = 0;
+        ver = (ver + 1) & 0xFFFFFF;
+        if (!(psp_l32(F.buf) >> 24)) psp_s32(F.buf, ver);
+        F.t = BhTex{F.buf, 256, 256, SZ_TFW, SZ_TFH};
+    }
+    return F.t.a ? &F.t : nullptr;
+}
+struct SzTeamP { int st = 0, pick = -1, on_n = 0; double t0 = 0, on = -1, full = -1, clk = 0; uint32_t vb = 0, pm = 0; bool done = false, wasfull = false; };
+static SzTeamP sz_tp[2];
+static void sz_team_keys(const Ctx& c, int side, float a) {   // controls around the hub (GuideButton_00..03), drawn with the game font as the wheel's
+    static uint32_t str = 0;
+    if (!str) str = psp_reserve(16);
+    if (!str || a <= 0.05f) return;
+    static const float GX[4] = {-20, 36, 96, 36}, GY[4] = {-8, -76, -4, 72};
+    const float s = 0.625f, half = 8.0f * s;   // key scale of the transformation wheel
+    uint32_t font = psp_l32(0x08A78EECu);
+    uint32_t list = hud_guest(c, 0x08838054u, 0);
+    hud_guest(c, 0x08832448u, font);
+    int al = (int)(a * 255.0f);
+    cl_style((uint32_t)al << 24 | 0xFFFFFFu, (uint32_t)al << 24 | 0x404040u, 0);
+    hud_guest(c, 0x088321ECu, font, cl_str(12));
+    float ksx = cl_sx, ksy = cl_sy, kax = cl_ax, kay = cl_ay;
+    for (int i = 0; i < 4; i++) {
+        int gl = icons_glyph_of(input_pd_code(i));
+        if (!gl) continue;
+        int q = side && i != 1 && i != 3 ? 2 - i : i;
+        float gx = (598 + GX[q]) / 8.0f, gy = (960 + GY[q]) / 8.0f;
+        if (side) gx = 480 - gx;
+        psp_s16(str, (uint16_t)gl); psp_s16(str + 2, 0);
+        int x = (int)lroundf(gx - half), y = (int)lroundf(gy - half);
+        cl_sx = cl_sy = s; cl_ax = (float)x; cl_ay = (float)y; cl_gu_on = true;
+        cl_call(c, 0x08832530u, font, (uint32_t)x, (uint32_t)y, str, 0xFFFFFFFFu, 0xFFFFFFFFu);
+        cl_gu_on = false;
+    }
+    cl_sx = ksx; cl_sy = ksy; cl_ax = kax; cl_ay = kay;
+    cl_style(0xFFFFFFFFu, 0xFF404040u, 0);
+    hud_guest(c, 0x088321ECu, font, cl_str(12));
+    hud_guest(c, 0x08832500u, font);
+    hud_guest(c, 0x08838120u, list);
+    hud_guest(c, 0x08837F54u, 0x08B4E690u, list, 0);
+}
+static void sz_team(const Ctx& c, uint32_t f, int side) {
+    int t = guest_ptr(f) ? (int)psp_l32(f + 4) : -1;
+    if (!pd_live || side < 0 || side > 1 || t < 0 || t > 1 || !pd_init[t] || pd_t[t].f != f || pd_t[t].n < 2) return;
+    HUD_COST("hud sz: equipo");
+    PdTeam& T = pd_t[t];
+    SzTeamP& P = sz_tp[side];
+    uint32_t vb = psp_l32(0x08A78E14u);
+    if (P.pm != pd_pm) { P = SzTeamP(); P.pm = pd_pm; P.vb = vb; P.on_n = pd_szon_n[t]; }
+    double dt = std::min(0.1, (double)(uint32_t)(vb - P.vb) / 60.0);
+    P.vb = vb;
+    if (!bp_open) P.clk += dt;
+    double now = P.clk;
+    static const float LIN = sz_alen("WBP_Rep_TeamSet_P1", "ANI_DtoActive", 0.2334f), LOUT = sz_alen("WBP_Rep_TeamSet_P1", "ANI_HIde", 0.2f), LON = sz_alen("WBP_OBJ_TeamPanel_P1_0", "ANI_ON", 0.1667f);
+    int alive = pd_alive(T);
+    bool full = T.gauge >= 100000 && T.sw_to < 0 && T.pend < 0, can = full && alive >= 2;
+    if (full && !P.wasfull) P.full = now;
+    P.wasfull = full;
+    bool held = (pd_open.load() & 15) == t + 1;
+    if (!held) P.done = false;
+    if (pd_szon_n[t] != P.on_n) { P.on_n = pd_szon_n[t]; P.pick = pd_szon[t]; P.on = now; P.done = true; }
+    bool chosen = P.on >= 0 && now - P.on < LON;
+    if (!chosen) P.on = -1;
+    auto go = [&](int s) { P.st = s; P.t0 = now; };
+    float e = (float)(now - P.t0);
+    if ((held && !P.done) || chosen) {   // always the open layout; without a full gauge only the slots are greyed (SZ's collapsed Disable pose is not used)
+        if (P.st == 0 || P.st == 4) go(1);
+        else if (P.st == 1 && e >= LIN) go(2);
+    } else if (P.st != 0 && P.st != 4) go(4);
+    else if (P.st == 4 && e >= LOUT) P.st = 0;
+    e = (float)(now - P.t0);
+    SzData d;
+    d.now = (float)fmod(now, 3600.0);
+    d.tset = P.st; d.t_tset = e; d.tgauge = T.gauge; d.t_tfull = P.full >= 0 ? (float)(now - P.full) : -1.0f; d.t_ton = chosen ? (float)(now - P.on) : -1.0f;
+    int b[4];
+    for (int j = 0; j < 4; j++) {
+        int k = b[j] = pd_bench(T, j);
+        const PdMem* M = k >= 0 ? &T.m[k] : nullptr;
+        d.tsl[j] = !M ? 2 : chosen && j == P.pick ? 3 : M->dead || !can ? 1 : 0;
+        d.thp[j] = M && !M->dead && (int)M->g[1] > 0 ? std::min(10000, (int)((int64_t)std::max(0, (int)M->g[0]) * 10000 / (int)M->g[1])) : 0;
+    }
+    std::vector<SzItem> items;
+    items.reserve(96);
+    sz_lay.scope = 6;
+    if (alive >= 2) sz_lay.whole(side ? "WBP_Rep_TeamGauge_P2" : "WBP_Rep_TeamGauge_P1", d, items);
+    if (P.st) sz_lay.whole(side ? "WBP_Rep_TeamSet_P2" : "WBP_Rep_TeamSet_P1", d, items);
+    static int logs = 0, lst[2] = {-1, -1};
+    if (P.st != lst[side] && logs++ < 40) { lst[side] = P.st; printf("hud sz: panel de equipo lado %d estado %d (barra %d, vivos %d, %d piezas)\n", side, P.st, T.gauge, alive, (int)items.size()); }
+    if (items.empty()) return;
+    float fl = pd_fz_flash(t);
+    bh_begin();
+    for (auto& it : items) {
+        const BhTex* tx = nullptr;
+        if (it.tex[0] == '@') {
+            int j = it.tex.compare(0, 6, "@tface") ? -1 : it.tex[6] - '0';
+            if (j >= 0 && j < 4 && b[j] >= 0) tx = sz_tface_tex(side, j, pd_mi(t, b[j]));
+        } else tx = it.value >= 0 ? sz_gauge(it, side) : bh_gets(it.tex);
+        if (tx && it.addq) { const BhTex* bb = it.value >= 0 ? bh_gets(it.tex) : tx; if (bb && sz_opaque(bb)) it.add = true; }
+        if (tx) sz_quad(tx, it);
+        if (tx && fl > 0) { SzItem w = it; w.add = true; w.a *= fl; sz_quad(tx, w); }   // defusion on the bench: the icon (and an open diamond) flash
+    }
+    bh_end();
+    float ka = P.st == 2 ? 1.0f : P.st == 1 ? std::max(0.0f, std::min(1.0f, (e - 0.0667f) / 0.1333f)) : P.st == 4 ? std::max(0.0f, 1 - e / 0.0667f) : 0.0f;
+    if (chosen) ka = 0;
+    else if (!can) ka *= 0.4f;
+    sz_team_keys(c, side, ka);
 }
 
 // radial discs of the shader-only materials M_UI_Start_RadioGrad_Base / _Add, profiles measured on SZ footage:
@@ -988,6 +1156,7 @@ static bool sz_list(const Ctx& c, bool spark, float al, SzLKey* keys) {
 static void sz_release() {
     for (auto& m : sz_g) { for (auto& kv : m) { psp_free(kv.second.buf[0]); psp_free(kv.second.buf[1]); } m.clear(); }
     for (auto& F : sz_face) { psp_free(F.buf[0]); psp_free(F.buf[1]); F = SzFace(); }
+    for (auto& R : sz_tf) for (auto& F : R) { psp_free(F.buf); F = SzTFace(); }
     for (auto& N : sz_nm) { psp_free(N.buf); N = SzName(); }
     psp_free(sz_cmd.buf); sz_cmd = SzName();
     psp_free(sz_lbuf); sz_lbuf = 0;

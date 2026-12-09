@@ -659,6 +659,7 @@ static bool lmp_hud_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
     return false;
 }
 
+static bool pw_shared();
 static void lmp_draw(Ctx& c, void (*orig)(Ctx&)) {
     int n = lmp_n(), views = n == 2 ? 2 : 4;
     if (patch_split_packets.val) lmp_pk_grow();
@@ -666,7 +667,7 @@ static void lmp_draw(Ctx& c, void (*orig)(Ctx&)) {
     uint32_t cam1 = mgr + 0x720u + 0x290u * cl_call(c, 0x089ACA2Cu, 0, 0, 0, 0, 0, 0);
     int spk = (int)cl_call(c, 0x089ACCC4u, 0, 0, 0, 0, 0, 0);
     bool special = spk >= 0 && spk < 4;
-    bool shared = cur != cam1 || special;
+    bool shared = cur != cam1 || special || pw_shared();
     static int last_kind = -2, kind_logs = 0;
     int kind = special ? spk : cur != cam1 ? 4 : -1;
     if (kind != last_kind && kind_logs < 40) {

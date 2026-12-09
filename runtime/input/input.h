@@ -18,6 +18,11 @@ int psp_input_clash();
 int psp_input_prompt(int* codes, int max, uint32_t* serial);
 int psp_input_prompt_of(int k, int* codes, int max, uint32_t* serial);
 float psp_input_grab_dist();
+int psp_input_revenge(bool edge);
+int psp_input_switch();
+int psp_input_pick(int dir);
+int psp_input_pd_panel(int held, int dev);
+int psp_input_pd_slot(int j);
 static int input_log = -1;
 static bool input_log_on() { if (input_log < 0) { const char* e = getenv("TTT_INPUT_LOG"); input_log = e ? atoi(e) : 0; } return input_log > 0; }
 
@@ -467,8 +472,8 @@ static bool di_read() {
 
 // mouse: the wheel arrives by message and is held 90 ms so the game sees it
 static unsigned wheel_until[2] = {0, 0};
-static volatile LONG wheel_acc = 0;
-static void input_wheel(int delta) { wheel_until[delta > 0 ? 0 : 1] = GetTickCount() + 90; InterlockedAdd(&wheel_acc, delta > 0 ? 1 : -1); }
+static volatile LONG wheel_acc = 0, wheel_pd = 0;
+static void input_wheel(int delta) { wheel_until[delta > 0 ? 0 : 1] = GetTickCount() + 90; InterlockedAdd(&wheel_acc, delta > 0 ? 1 : -1); InterlockedAdd(&wheel_pd, delta > 0 ? 1 : -1); }
 
 #ifndef _WIN32
 static bool cursor_in(HWND) { return in_cursor_ok.load(std::memory_order_relaxed); }
@@ -676,7 +681,7 @@ static bool prompt_dirs() {
 
 // transformation wheel (SZ, Graphics option): Z or R3 held opens it; Z+click/2/3/1 or the left stick pick left, up, right,
 // down; the mouse wheel or L1/R1 change the page (transformations, fusions). Off: the original commands
-extern volatile int tw_ready, tw_pages, tw_act[3][4], tw_shown;
+extern volatile int tw_ready, tw_pages, tw_act[3][4], tw_shown, tw_ok[3][4];
 int input_wheel_on() { const char* e = getenv("TTT_TR_WHEEL"); return e && *e && atoi(e) ? 1 : 0; }
 static int tw_open_dev = -1, tw_page_cur = 0;
 int input_wheel_open() { return tw_open_dev >= 0 ? 1 : 0; }
@@ -725,8 +730,37 @@ static void tw_input(bool zk, bool r3, bool focused, bool mouse_ok, bool clash) 
     int a = tw_act[tw_page_cur][pick];
     static const int TR[4] = {A_S_TR1, A_S_TR2, A_S_TR3, A_S_DETR};
     int act = a >= 0 && a <= 3 ? TR[a] : a >= 10 && a <= 12 ? A_S_FU1 + (a - 10) : -1;
-    printf("rueda: pagina %d posicion %d -> %s\n", tw_page_cur, pick, act >= 0 ? ACT[act].id : "vacia");
-    if (act >= 0) macro_start(act, dev, ACT[act].dir, ACT[act].mk == MK_TAP);
+    bool ok = act >= 0 && tw_ok[tw_page_cur][pick];   // a locked transformation or fusion sends no input (spamming it ended in taunts)
+    printf("rueda: pagina %d posicion %d -> %s%s\n", tw_page_cur, pick, act >= 0 ? ACT[act].id : "vacia", act >= 0 && !ok ? " (bloqueada, sin entrada)" : "");
+    if (ok) macro_start(act, dev, ACT[act].dir, ACT[act].mk == MK_TAP);
+}
+
+// PD team panel (SZ bars): while the switch control is held, click 2 3 1 or the left stick pick the bench slot left, up, right, down
+static int pd_pan_dev = -1, pd_pan_last = 0;
+uint32_t input_pd_code(int pos) {
+    static const uint32_t K[4] = {C_MOUSE(1), C_KEY('2'), C_KEY('3'), C_KEY('1')}, P[4] = {C_PAD(P_LSL), C_PAD(P_LSU), C_PAD(P_LSR), C_PAD(P_LSD)};
+    return pos < 0 || pos > 3 ? 0 : pd_pan_last ? K[pos] : P[pos];
+}
+static bool pd_pan_skip(int a, int d, int dev) {
+    if (dev == 1) return d == 1 && (a == A_B_HIT || a == A_B_GRAB || a == A_B_PLEFT || a == A_B_PRIGHT);
+    return d == 0 && (a == A_B_UP || a == A_B_DOWN || a == A_B_LEFT || a == A_B_RIGHT || a == A_B_TARGET || a == A_B_RISE || a == A_B_RISEF || a == A_B_FALL || a == A_B_FALLF);
+}
+static void pd_pan_input(bool on, int dev, bool focused, bool mouse_ok) {
+    static bool kp[4];
+    static int dp = D_NONE;
+    const uint32_t KEYS[4] = {C_MOUSE(1), C_KEY('2'), C_KEY('3'), C_KEY('1')};
+    bool k[4];
+    for (int i = 0; i < 4; i++) k[i] = code_strength(KEYS[i], focused, mouse_ok) >= 0.5f;
+    int dir = stick_dir(false);
+    if (on && pd_pan_dev < 0) { for (int i = 0; i < 4; i++) kp[i] = k[i]; dp = dir; }
+    pd_pan_dev = on ? dev : -1;
+    if (on) pd_pan_last = dev;
+    int pick = -1;
+    if (on && dev) { for (int i = 0; i < 4; i++) if (k[i] && !kp[i]) pick = i; }
+    else if (on && dir != dp && dir != D_NONE) pick = dir == D_LEFT ? 0 : dir == D_UP ? 1 : dir == D_RIGHT ? 2 : 3;
+    for (int i = 0; i < 4; i++) kp[i] = k[i];
+    dp = dir;
+    if (pick >= 0) psp_input_pd_slot(pick);
 }
 
 static void engine(int ctx, bool focused, bool mouse_ok, uint32_t* b, float* sx, float* sy) {
@@ -750,13 +784,33 @@ static void engine(int ctx, bool focused, bool mouse_ok, uint32_t* b, float* sx,
     bool wheel = ctx == CTX_BATTLE && eng == eng_st && input_wheel_on() && tw_ready;
     bool tw_zk = wheel && binds_strength(binds_of(A_B_TRANSF, false), false, focused, mouse_ok, nullptr) >= 0.5f;
     bool tw_r3 = wheel && !tw_zk && binds_strength(binds_of(A_B_TRANSF, true), true, focused, mouse_ok, nullptr) >= 0.5f;
+    // taking a combo: the Transform press is the Revenge Counter (Select tap at once); that press opens no wheel and sends nothing else
+    static bool rv_prev = false, rv_fired = false;
+    bool rv_k = ctx == CTX_BATTLE && eng == eng_st && binds_strength(binds_of(A_B_TRANSF, false), false, focused, mouse_ok, nullptr) >= 0.5f;
+    bool rv_p = ctx == CTX_BATTLE && eng == eng_st && !rv_k && binds_strength(binds_of(A_B_TRANSF, true), true, focused, mouse_ok, nullptr) >= 0.5f;
+    bool rv_held = rv_k || rv_p;
+    if (!rv_held) rv_fired = false;
+    else if (!rv_prev && psp_input_revenge(true)) { macro_start(A_B_TRANSF, rv_k ? 1 : 0, D_NONE, false); rv_fired = true; }
+    if (rv_fired) tw_zk = tw_r3 = false;
+    rv_prev = rv_held;
+    // PD battle member switch (BT3): L3+R3 on the pad or X; that press sends neither Emote nor Transform
+    static bool pd_prev = false, pd_fired = false;
+    bool pd_held = ctx == CTX_BATTLE && eng == eng_st && ((padv_main[P_L3] >= 0.5f && padv_main[P_R3] >= 0.5f) || (focused && (GetAsyncKeyState('X') & 0x8000)));
+    bool pd_padh = padv_main[P_L3] >= 0.5f && padv_main[P_R3] >= 0.5f;
+    bool pd_pan = eng == eng_st && psp_input_pd_panel(pd_held ? 1 : 0, pd_padh ? 0 : 1) != 0;
+    if (eng == eng_st) pd_pan_input(pd_pan, pd_padh ? 0 : 1, focused, mouse_ok);
+    if (!pd_held) pd_fired = false;
+    else if (pd_pan) pd_fired = true;
+    else if (!pd_prev && psp_input_switch()) pd_fired = true;
+    if (pd_fired) tw_zk = tw_r3 = false;
+    pd_prev = pd_held;
     if (eng == eng_st) tw_input(tw_zk, tw_r3, focused, mouse_ok, clash);
     for (int a = 0; a < N_ACTIONS; a++) {
         const Action& A = ACT[a];
         if (TAB_CTX[A.tab] != ctx) { eng->act_prev[a][0] = eng->act_prev[a][1] = false; eng->act_v[a][0] = eng->act_v[a][1] = 0; continue; }
         for (int d = 0; d < 2; d++) {
             int kind = d == 0 ? A.k_pad : A.k_kb, mod = d == 0 ? A.mod_pad : A.mod_kb;
-            if (kind == K_NONE || (wheel && tw_skip(a, d, tw_zk, tw_r3))) { eng->act_v[a][d] = 0; eng->act_prev[a][d] = false; continue; }
+            if (kind == K_NONE || (wheel && tw_skip(a, d, tw_zk, tw_r3)) || (rv_fired && a == A_B_TRANSF) || (pd_fired && (a == A_B_TRANSF || a == A_B_EMOTE)) || (pd_pan && pd_pan_skip(a, d, pd_padh ? 0 : 1))) { eng->act_v[a][d] = 0; eng->act_prev[a][d] = false; continue; }
             bool modok = mod < 0 || mod_held(mod, d, focused, mouse_ok);
             float v = modok ? binds_strength(binds_of(a, d == 0), d == 0, focused, mouse_ok, mod < 0 ? &consumed[d] : nullptr) : 0.0f;
             eng->act_v[a][d] = v;
@@ -832,6 +886,16 @@ static void engine(int ctx, bool focused, bool mouse_ok, uint32_t* b, float* sx,
     // chargeable attack follow-up is answered only with the charge button: stick + Square no longer reaches it
     if (ctx == CTX_BATTLE && x * x + y * y >= 0.25f && prompt_dirs()) r &= ~PB_SQU;
     int rd = pad_charge ? stick_dir(true) : D_NONE;
+    {   // PD switch candidate (BT3): right stick up = previous, down = next, not while charging (special directions); keyboard: mouse wheel
+        static bool pk_u = false, pk_d = false;
+        bool on = ctx == CTX_BATTLE && eng == eng_st && tw_open_dev < 0;   // the open transformation wheel keeps its page keys
+        bool u = on && !pad_charge && padv_main[P_RSU] >= 0.5f, dn = on && !pad_charge && padv_main[P_RSD] >= 0.5f;
+        LONG wz = eng == eng_st ? InterlockedExchange(&wheel_pd, 0) : 0;
+        if (u && !pk_u) psp_input_pick(-1);
+        if (dn && !pk_d) psp_input_pick(1);
+        if (on && focused && wz) psp_input_pick(wz > 0 ? -1 : 1);
+        pk_u = u; pk_d = dn;
+    }
     if (eng->mac_on) {
         int step = (int)((now - eng->mac.t0) / STEP_MS);
         if (eng->mac.hold && step >= 2 && eng->act_prev[eng->mac.src][eng->mac.dev]) { step = 2; eng->mac.t0 = now - 2 * STEP_MS; }

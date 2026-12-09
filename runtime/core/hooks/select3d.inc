@@ -447,12 +447,14 @@ static uint32_t s3d_file(const char* name) {
 }
 
 // pair loader of the select page (wrapped with the roster's bind)
+static void sm_page_new();
 static bool s3d_pair(Ctx& c, void (*orig)(Ctx&)) {
     if (!ro_bind(c, orig)) orig(c);
     uint32_t page = c.r[30];
     if (page && page != s3d_obj) {
         s3d_obj = page; s3d_vt = psp_l32(page + 0x40); s3d_n = s3d_rn = -1;
         printf("select3d: pagina de seleccion 0x%08X (renders grandes cargados)\n", page); fflush(stdout);
+        sm_page_new();
     }
     return true;
 }

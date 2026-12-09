@@ -390,7 +390,7 @@ static void rs_send(int lost, const char* how) {
            lost ? 'B' : 'A', rs.me + 1, team < 0 ? '-' : team ? 'B' : 'A', hum[0], hum[1], rs_waves, mode);
     int n = 0;
     if (mode == 1 && lost == 0) { n = net_online_rank_surv(rs_waves, hum[0] + hum[1]); printf("net: clasificatoria: supervivencia %d enviada, %d oleadas\n", n, rs_waves); rs_run = false; }
-    else if (mode == 0 && team >= 0) { int res = team == lost ? 2 : 1; n = net_online_rank_free(res, team, hum[0] + hum[1]); printf("net: clasificatoria: combate %d %s enviado\n", n, res == 1 ? "ganado" : "perdido"); }
+    else if ((mode == 0 || mode == 2) && team >= 0) { int res = team == lost ? 2 : 1; n = net_online_rank_free(res, team, hum[0] + hum[1]); printf("net: clasificatoria: combate %d %s enviado\n", n, res == 1 ? "ganado" : "perdido"); }
     if (lost == 0) rs_waves = 0;
 }
 // a fall counts only after both teams were seen alive in this scene (scenes between waves start with the old fighters at 0)
@@ -466,7 +466,7 @@ int input_start_held();
 static void rs_quit(int team, bool mine) {
     int hum[2], my = rs_myteam(hum);
     printf("net: abandono %s, equipo %c\n", mine ? "propio" : "del otro jugador", team ? 'B' : 'A');
-    if (net_online_rank_mode() != 0 || !rs.both || rs_done == rs.scene || my < 0) return;
+    if ((net_online_rank_mode() != 0 && net_online_rank_mode() != 2) || !rs.both || rs_done == rs.scene || my < 0) return;
     rs_done = rs.scene; rs.both = false;
     int res = my == team ? 2 : 1;
     int n = net_online_rank_free(res, my, hum[0] + hum[1]);
@@ -1985,6 +1985,10 @@ static void psp_wrap_body(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
     if ((dir == 0x089AE0A4u || dir == 0x089AE1FCu || dir == 0x088A0584u) && obj_log_on()) { obj_log(dir, c, orig); return; }
     if (dir == 0x0880E0C8u) { orig(c); if (patch_bone_room.val && c.r[2] == 0x7700u) c.r[2] = 0xBC00u; return; }   // table 1 at +0x3BC0 fits bone ids up to 255
     AwScope aw_scope(dir);
+    if (dir >= 0x08A8D6CCu && dir <= 0x08A8FD0Cu && pdm_wrap(dir, c, orig)) return;
+    if (dir == 0x089D15F0u && fbm_arm && c.r[31] == 0x08A82EA0u) return;   // Free battle: the team screen waits for the mode menu
+    if (dir >= 0x08A822E8u && dir <= 0x08A83638u && fbm_wrap(dir, c, orig)) return;
+    if (dir == 0x08A00D20u && fbm_bg_draw(c, orig)) return;
     if (au_wrap(dir, c, orig)) return;
     if ((dir == 0x089BFDF4u || dir == 0x0883EE74u || dir == 0x08830274u || dir == 0x089C34ACu || (dir >= 0x08A81DC0u && dir <= 0x08A836F0u)) && cr_menu_wrap(dir, c, orig)) return;
     if ((dir == 0x08A06BB8u || dir == 0x089FC394u || dir == 0x089FCC08u) && cs_wrap(dir, c, orig)) return;
@@ -2019,8 +2023,10 @@ static void psp_wrap_body(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
     if (dir == 0x0882FFA4u || dir == 0x08830274u || dir == 0x089D2828u) mpm_pak(dir, c);
     if (dir == 0x088404D8u && ro_bind(c, orig)) return;
     if (costume_wrap(dir, c, orig)) return;
-    if (dir == 0x088553F0u && tw_wait(c)) { c.r[2] = 0; return; }
-    if (dir == 0x0893A10Cu) { sv_wrap(c, orig); return; }
+    if (dir == 0x088553F0u && !gb_fast(c.r[4]) && !pd_fast(c.r[4]) && tw_wait(c)) { c.r[2] = 0; return; }
+    if (dir == 0x088553F0u && (pd_job(c, orig) || gb_job(c, orig))) return;
+    if (dir == 0x0893A10Cu) { uint32_t pa = c.r[4]; sv_wrap(c, orig); pd_state(pa, c.r[2]); return; }
+    if (pd_wrap(dir, c, orig)) return;
     if (dir == 0x089167E0u) { mc_wrap(c, orig); return; }
     if ((dir == 0x08A03C0Cu || dir == 0x08A03C9Cu || dir == 0x08A07170u || dir == 0x08858764u) && st_wrap(dir, c, orig)) return;
     if (dir == 0x0880BD3Cu) {
@@ -2060,7 +2066,7 @@ static void psp_wrap_body(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
     if (dir == 0x0880E480u && sh_wrap(c, orig)) return;
     if (dir == 0x088B540Cu) { uint32_t an = c.r[4], ak = c.r[5]; cel_aura(c); ch_aura(c, orig); kai_aura(an, ak); return; }
     if (dir == 0x088B446Cu) { ch_aura_spawn(c, orig); return; }
-    if (dir == 0x089B0278u) { if (!tk_anim(c, orig)) ch_anim(c, orig); return; }
+    if (dir == 0x089B0278u) { if (!tk_anim(c, orig) && !pw_anim(c, orig)) ch_anim(c, orig); return; }
     if (dir == 0x089B14C8u) { sup_play(c, orig); return; }
     if (dir == 0x088F7140u) { moon_start(c, orig); return; }
     if (dir == 0x088871A4u) { moon_draw(c, orig); return; }
@@ -2200,6 +2206,16 @@ static void psp_wrap_body(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
         return;
     }
     if (dir == 0x08901E10u) { walker_vb = psp_l32(0x08A78E14u); prompt_pad_tick(); dbg_ko_tick(); if (nt_depth == 0) be_tick(c); }
+    if (dir == 0x0894A614u) { uint32_t pf = c.r[4], nx = psp_l32(pf + 0x988); rv_forced(c, orig); pd_forced(pf, nx); return; }   // SZ Revenge Counter (sz_mech.inc)
+    if (dir == 0x0894DA3Cu) { uint32_t pf = c.r[4]; rv_update(c, orig); pd_tick(pf); return; }
+    if (dir == 0x089499FCu) { gb_form(c, orig); return; }
+    if (dir == 0x0885311Cu) { gb_voice_group(c, orig); return; }
+    if (dir == 0x08947A14u) { sp_timers(c, orig); return; }   // SZ Super Perception (sz_mech.inc)
+    if (dir == 0x0891D130u) { sp_dodge(c, orig); return; }
+    if (dir == 0x0892557Cu || dir == 0x08925D30u || dir == 0x089218A8u || dir == 0x08921BACu) { sp_blast(c, orig, dir); return; }
+    if (dir == 0x0891C7ACu) { pw_throw(c, orig); return; }
+    if (dir == 0x08938E10u) { pw_seq(c, orig); return; }
+    if (dir == 0x0892B004u) { pw_aura(c, orig); return; }   // SZ Power Impact (sz_mech.inc)
     if (!battle60()) { if (dir == 0x08901E10u) { nt_sample(c.r[4]); st_walk30(); nt_depth++; orig(c); nt_depth--; return; } orig(c); return; }
     if (dir == 0x08901E10u || dir == 0x08901ECCu) { tasks(c, dir); return; }
     if (dir == 0x089B1A58u) {                 // animation events: with animation at half a frame per tick, the tick that does not cross
@@ -2259,6 +2275,7 @@ static void psp_wrap_body(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
     if (dir == 0x08863850u) { ai_scale(c, orig); return; }
     if (dir == 0x0887219Cu) { ai_side_tick(c, orig); return; }
     if (dir == 0x08871394u) { ai_setlv(c, orig); return; }
+    if (dir == 0x08871430u) { ai_settype(c, orig); return; }
     if (dir == 0x089CE9D4u) { ai_map(c, orig); return; }
     if (dir == 0x08A09BF4u) { ai_room(c, orig); return; }
     if (dir == 0x08A24EDCu) { ai_pause_in(c, orig); return; }
@@ -2333,6 +2350,7 @@ static void psp_wrap_body(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
         return;
     }
     if (dir == 0x08946658u) {                 // vertical flight: vy approaches f12 with step f13, y += vy
+        if (psp_l32(cb + 0x984) == 0x102u) { orig(c); return; }   // PD switch leave (BT3 0xF3): its 15 ticks are 60 Hz ones, full speed rise as BT3
         float y0 = lf(cb + 0x44);
         c.f[13].f *= 0.5f;
         orig(c);

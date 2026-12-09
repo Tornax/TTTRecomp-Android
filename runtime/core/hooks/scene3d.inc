@@ -1,7 +1,8 @@
 // item 81: BT3 style select with the select 3D view on: the model of each side standing in one stage scene (viewer owner 5)
 struct ScModel { int r = 0, obj = -1, sys = -1, col = 0, dmg = 0, req = 0, menu = -1, phase = 0, tries = 0; uint32_t buf = 0; uint64_t tp_t = 0; bool probed = false, fall = false, tp = false, hold = false, gone = false; float base = 1.0f; };
 struct ScSide { int want = -1, wcol = 0, wdmg = 0, mem = -1; bool pend = false, ret = false, pset = false; uint32_t done = 0, gk = 0; float px = 0, pz = 0, gx = 1e9f, gz = 1e9f, gy = 0; ScModel cur, nxt; S3dPose ps; };
-static const int SC_N = 4;   // 0/1 the shown fighter of each team, 2/3 its partner (map phase, teams of 2)
+static const int SC_N = 5;   // 0/1 the shown fighter of each team, 2/3 its partner (map phase, teams of 2); Sparking PD: 0..4 the members of the active team
+static int sc_lay = 0;   // Sparking PD: members standing in line (SZ), 0 = the usual sides
 static ScSide sc_s[SC_N];
 static bool sc_on = false, sc_new = false;
 static int sc_seen = -999, sc_map = -1, sc_ph = 0, sc_stg = -1, sc_sw = -1, sc_bad = -9, sc_sw_f = 0, sc_spend = -1, sc_swaps = 0;
@@ -34,7 +35,7 @@ static int sc_slot(uint32_t ent) {   // fighter marker of a scene model: its sid
     if (!sc_on) return -1;
     for (int k = 0; k < SC_N; k++) {
         if (sc_s[k].cur.obj >= 0 && cv_objp(sc_s[k].cur.obj) == ent) return k;
-        if (sc_s[k].nxt.obj >= 0 && cv_objp(sc_s[k].nxt.obj) == ent) return SC_N + k;
+        if (sc_s[k].nxt.obj >= 0 && cv_objp(sc_s[k].nxt.obj) == ent) return std::min(SC_N + k, 7);   // 8 fighter markers
     }
     return -1;
 }
@@ -145,7 +146,7 @@ static void sc_place(const Ctx& c, uint32_t o, int k, ScSide& s) {
     sc_world(s.px, s.pz, w);
     if (s.gk != sc_fep || std::fabs(w[0] - s.gx) + std::fabs(w[2] - s.gz) > 0.25f) { s.gk = sc_fep; s.gx = w[0]; s.gz = w[2]; s.gy = sc_ground(c, w[0], w[2], sc_fc[1]); }
     cv_wf(o + 0x950, w[0]); cv_wf(o + 0x954, s.gy); cv_wf(o + 0x958, w[2]);
-    cv_wf(o + 0x960, 0.0f); cv_wf(o + 0x964, (k == 0 ? -sc_turn : sc_turn) - atan2f(sc_fcs[1], sc_fcs[0])); cv_wf(o + 0x968, 0.0f);
+    cv_wf(o + 0x960, 0.0f); cv_wf(o + 0x964, (k == 0 ? -sc_turn : k == 1 ? sc_turn : 0.0f) - atan2f(sc_fcs[1], sc_fcs[0])); cv_wf(o + 0x968, 0.0f);   // 2: facing the camera (PD line)
     mpm_call(c, 0x089B2740u, o);
 }
 // the stage moves to buf, the models stay (as the battle's own stage change, EBOOT_TTT 117.2: stage term, effects, bind, init); buf 0 = no stage
@@ -244,8 +245,15 @@ static void sc_tick(const Ctx& c) {
     if (cv.map_wait) return;
     if (pend && sc_spend < 0 && mpm_call(c, 0x08852768u) == 1) { for (int k = 0; k < SC_N; k++) if (sc_s[k].pend) { sc_create(c, k); break; } pend = false; for (auto& s : sc_s) pend |= s.pend; }   // one model per frame
     sc_stage_tick(c, pend);
-    int mem[SC_N] = {-1, -1, -1, -1};
-    if (sc_ph == 3) { if (mc.k >= 0 && mc.k < sm.n) mem[1] = mc.k; }   // Sparking characters: the active slot, on the right
+    int mem[SC_N] = {-1, -1, -1, -1, -1};
+    const SmSide* src[SC_N] = {};
+    sc_lay = 0;
+    if (sc_ph == 3 && sm_pdm && mc.k >= 0 && mc.k < sm.n && sm.s[mc.k].st == SM_DONE) {   // Sparking PD on the slots: the team stands in line, as SZ
+        const SmPd& P = sm_pt[sm.s[mc.k].team & 1];
+        sc_lay = std::min(P.n, SC_N);
+        for (int i = 0; i < sc_lay; i++) src[i] = &P.m[i];
+    }
+    else if (sc_ph == 3) { if (mc.k >= 0 && mc.k < sm.n) mem[1] = mc.k; }   // Sparking characters: the active slot, on the right
     else if (s3d_enabled() && sc_ph != 2) {
         mem[0] = sm.vis[0]; mem[1] = sm.vis[1];
         if (sc_ph == 1 && mp.xk != MP_X_BACK) for (int tm = 0; tm < 2; tm++) { int ks[2]; if (sc_team(tm, ks) == 2) mem[2 + tm] = ks[0] == sm.vis[tm] ? ks[1] : ks[0]; }
@@ -254,8 +262,9 @@ static void sc_tick(const Ctx& c) {
     for (int sd = 0; sd < SC_N; sd++) {
         ScSide& s = sc_s[sd];
         int mn = -1, col = 0, dm = 0;
-        if (mem[sd] >= 0) {
-            const SmSide& d = sm.s[mem[sd]];
+        if (mem[sd] >= 0) src[sd] = &sm.s[mem[sd]];
+        if (src[sd]) {
+            const SmSide& d = *src[sd];
             bool ok = d.pos >= 0 && d.pos < sm_cells() && !sm_random(d.pos);
             const RosterCell& cl = sm_cell(ok ? d.pos : 0);
             int f = d.form < cl.n ? d.form : 0;
@@ -371,7 +380,7 @@ static void sc_draw(Ctx& c) {
     float top = -h * (1.0f + sc_top), bot = h * sc_bot, d0 = (bot - top) * 0.5f / std::max(0.05f, sc_t0);
     float want[3] = {(top + bot) * 0.5f + sc_dn * (bot - top), d0, 0};
     if (team) { want[1] = d0 * sc_tk; want[0] = -sc_tc * h; }
-    if (sc_ph == 3) want[1] = d0 * sc_pk;   // teams of 2 in the map phase: further, the feet over the map reel
+    if (sc_ph == 3) want[1] = d0 * sc_pk * (sc_lay > 1 ? 1.0f + 0.05f * (sc_lay - 1) : 1.0f);   // teams of 2 in the map phase: further, the feet over the map reel; PD line: wider
     uint64_t now = psp_time_us();
     float dt = sc_t ? std::min(0.1f, (now - sc_t) / 1e6f) : 1.0f, e = sc_t ? 1.0f - expf(-dt * 9.0f) : 1.0f;
     sc_t = now;
@@ -385,6 +394,13 @@ static void sc_draw(Ctx& c) {
         float sg = tm == 0 ? 1.0f : -1.0f, fx = 1.0f, fz = 0.0f;
         if (team && sc_team(tm, ks) == 2) { bool outer = s.mem == ks[1]; fx = outer ? sc_tout : sc_tin; fz = outer ? -sc_tz : 0.0f; }
         float tx = sg * fx * sc_xs * dist, tz = fz * dist;
+        if (sc_lay) {   // SZ line: member 1 in the middle, then right, left, right, left; outer ones a step back
+            static const float PAT[5] = {0, 1, -1, 2, -2};
+            float sh = 0;
+            for (int i = 0; i < sc_lay; i++) sh += PAT[i];
+            float p = PAT[k] - sh / sc_lay;
+            tx = -p * 0.15f * dist; tz = -0.11f * dist * fabsf(p); tm = 2;   // a V: the outer ones further back
+        }
         if (!oc[k] && !on[k]) { s.pset = false; continue; }
         if (!s.pset) { s.px = tx; s.pz = tz; s.pset = true; }
         s.px += (tx - s.px) * e; s.pz += (tz - s.pz) * e;

@@ -320,7 +320,7 @@ static int bc_trace(const Ctx& c, const float* eye, const float* tgt, float* pos
 
 // ChrCam_UpdateInput: distance preset and the follow yaw (lock-on: towards the opponent, side by the camera keys or the yaw change)
 static void bc_input(ChrCamS& s, const Ctx& c, uint32_t cb, uint32_t op, uint32_t slot) {
-    int pk = lmp_player(slot >> 1, slot & 1), keys = pk >= 0 ? psp_input_cam(pk) : 0;
+    int pk = lmp_player(psp_l32(cb + 4), psp_l32(cb + 8)), keys = pk >= 0 ? psp_input_cam(pk) : 0;
     uint32_t pf = psp_l32(0x08A7F708u);   // player 1: the game's own camera distance option (profile +0x52C6, Options writes 3..5)
     if (pk == 0 && bc_ok(pf)) { int v = psp_l8(pf + 0x52C6); bc_preset[0] = std::min(v >= 3 ? v - 3 : v, 2); }
     if (pk >= 0 && (keys & 4) && !(s.keys & 4)) {
@@ -434,19 +434,19 @@ static bool bc_net() { uint32_t m = psp_l32(0x08B48A28u); return m >= 11 && m <=
 static void bc_ttt(uint32_t cb) {
     uint32_t slot = psp_l32(cb + 0x2C);
     if (slot >= 8 || !entity_of(cb)) return;
-    int pk = lmp_player(slot >> 1, slot & 1);
+    int pk = lmp_player(psp_l32(cb + 4), psp_l32(cb + 8));
     if (pk < 0) return;
     ChrCamS& s = bc_st[slot];
     int keys = psp_input_cam(pk), prev = s.keys;
     s.keys = keys;
     if (bc_net()) return;
     if ((keys & 4) && !(prev & 4)) {
-        uint32_t m = psp_l32(cb + 0x4CC), pf = psp_l32(0x08A7F708u);
-        m = m >= 3 && m < 5 ? m + 1 : 3;
-        psp_s32(cb + 0x4CC, m);
-        if (psp_l32(cb + 4) < 2) psp_s32(0x08B48A54u + 4u * psp_l32(cb + 4), m);   // BattleSide option A, read at each fighter reset
-        if (pk == 0 && bc_ok(pf)) { psp_s8(pf + 0x52C6, m); bc_save_byte(pf, 0x52C6); }
-        printf("cam: distancia TTT %u%s\n", m - 2, pk == 0 ? " (ajuste del juego)" : "");
+        // 0..2 are the near variants of 3..5 (0x0891986C swaps them by the table 0x08A6C3EC): the preset moves, the variant stays
+        uint32_t m = psp_l32(cb + 0x4CC), pf = psp_l32(0x08A7F708u), p = m > 5 ? 0 : (m % 3 + 1) % 3;
+        psp_s32(cb + 0x4CC, (m < 3 ? 0 : 3) + p);
+        if (psp_l32(cb + 4) < 2) psp_s32(0x08B48A54u + 4u * psp_l32(cb + 4), 3 + p);   // BattleSide option A, read at each fighter reset
+        if (pk == 0 && bc_ok(pf)) { psp_s8(pf + 0x52C6, 3 + p); bc_save_byte(pf, 0x52C6); }
+        printf("cam: distancia TTT %u (valor %u -> %u)%s\n", p + 1, m, (m < 3 ? 0 : 3) + p, pk == 0 ? " (ajuste del juego)" : "");
     }
     if ((keys & 3) && bc_f(cb, 5)) { float lim = bc_slim(cb); ef(cb + 0x4D8, keys & 1 ? -lim : lim); }
 }
@@ -499,6 +499,34 @@ static void bc_mats(ChrCamS& s, float f) {
     }
 }
 
+// Power Impact camera (SZ): close shot of the locked hands, then a wide side shot of both with their auras. Every view copy takes it
+// (all fighters, local, LAN and online); local only, the fighters' cameras stay untouched
+static bool pw_cam(const Ctx& c, uint32_t pe, uint32_t pa) {
+    if (!pwc_on || !pw_shared()) { pwc_on = false; return false; }
+    float A[3], B[3], M[3];
+    bc_look(pwc_a, A); bc_look(pwc_b, B);
+    for (int i = 0; i < 3; i++) M[i] = (A[i] + B[i]) * 0.5f;
+    float h = std::max(bc_h(pwc_a), bc_h(pwc_b)), dx = B[0] - A[0], dz = B[2] - A[2], l = sqrtf(dx * dx + dz * dz);
+    float ux = l > 0.01f ? dx / l : 0.0f, uz = l > 0.01f ? dz / l : 1.0f, nx = uz, nz = -ux;
+    if (pwc_side == 0.0f) {
+        pwc_side = (lf(pe) - M[0]) * nx + (lf(pe + 8) - M[2]) * nz >= 0.0f ? 1.0f : -1.0f;
+        printf("power: camara del evento, altura %.1f, separacion %.1f, lado %.0f\n", h, l, pwc_side);
+    }
+    float t = (float)pwc_t / (battle60() ? 60.0f : 30.0f), side, back, up, ang = 0.0f;
+    if (t < 1.2f) { float k = 1.0f - 0.15f * t / 1.2f; side = 0.75f * h * k; back = 0.35f * h * k; up = 0.1f * h; }
+    else { side = 2.4f * h; back = 0.6f * h; up = 0.45f * h; ang = 0.15f * bc_cl((t - 1.2f) / 3.3f, 0.0f, 1.0f) * pwc_side; }
+    float ox = nx * pwc_side * side - ux * back, oz = nz * pwc_side * side - uz * back, cs = cosf(ang), sn = sinf(ang);
+    float eye[3] = {M[0] + ox * cs + oz * sn, M[1] - up, M[2] + oz * cs - ox * sn};
+    float lim = bc_gf(c, 0x089B7440u), le = bc_lxz(eye);
+    if (lim > 1.0f && lim < le) { eye[0] *= lim / le; eye[2] *= lim / le; }
+    float d[3] = {M[0] - eye[0], M[1] - eye[1], M[2] - eye[2]}, len = bc_len(d);
+    if (len < 0.001f) return false;
+    for (float& v : d) v = bc_cl(v / len, -1.0f, 1.0f);
+    for (int i = 0; i < 3; i++) ef(pe + 4 * i, eye[i]);
+    ef(pa, asinf(-d[1])); ef(pa + 4, atan2f(d[0], d[2])); ef(pa + 8, 0.0f);
+    return true;
+}
+
 // 0x0898F130(slot, eye*, angles*): view copy of the fighter camera; the BT3 shadow camera replaces it while it is live
 static void bc_wrap(Ctx& c, void (*orig)(Ctx&)) {
     uint32_t slot = c.r[4], pe = c.r[5], pa = c.r[6];
@@ -511,9 +539,11 @@ static void bc_wrap(Ctx& c, void (*orig)(Ctx&)) {
         if (s.cam) bc_mats(s, 1.0f);
         if (!bc_on) s.live = false;
         s.cam = 0;
+        pw_cam(c, pe, pa);
         return;
     }
     if (s.cam != cam) { s.cam = cam; for (int i = 0; i < 4; i++) s.pw[i] = ~psp_l32(cam + (i < 2 ? 0x80 + 0x14 * i : 0xC0 + 0x14 * (i - 2))); }
     for (int i = 0; i < 3; i++) { ef(pe + 4 * i, s.pos[i]); ef(pa + 4 * i, s.rot[i]); }
     bc_mats(s, bc_m5 > 0.5f ? CM_M5 / bc_m5 : 1.0f);
+    pw_cam(c, pe, pa);
 }

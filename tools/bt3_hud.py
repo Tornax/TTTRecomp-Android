@@ -13,7 +13,7 @@ BASE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
 SHEETS = {0: 'gauge', 3: 'notice', 4: 'combo'}
 SUBS = {(0, 0): 3, (0, 8): 6}
 IDIOMA = {'f1a2886b6bb87550': 'es', 'c61ecc6361b12e21': 'en'}
-SKIP = {(0, 4), (0, 5), (0, 23), (0, 24), (3, 8)}
+SKIP = {(0, 4), (0, 5), (3, 8)}
 TEXT = {(3, k) for k in range(7)} | {(4, k) for k in range(2, 8)}
 
 

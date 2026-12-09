@@ -432,9 +432,11 @@ def apply(write, iso=None, force=False):
     # port skip list (android/asset_patch_skip.txt, 'pak#entry' per line): entries kept as the ISO has them
     skip_path = os.path.join(BASE, 'android', 'asset_patch_skip.txt')
     skip = set(l.split('#', 2)[0] + '#' + l.split('#', 2)[1] for l in (x.strip() for x in open(skip_path, encoding='utf-8')) if l and not l.startswith('#') and l.count('#') >= 1) if os.path.isfile(skip_path) else set()
+    valid = set()
     for pf in patches:
         name = os.path.basename(pf)[:-4]
         for pak in parse(pf):
+            valid.update('%s#%d' % (pak['path'], e['num']) for e in pak['entries'])
             if op.es_frances(pak['path']):
                 continue
             folder = os.path.join(root, pak['path'][:-4] if pak['path'].lower().endswith('.pak') else pak['path'])
@@ -559,6 +561,11 @@ def apply(write, iso=None, force=False):
                         reopened += 1
                 done += 1
     if write:
+        stale = [k for k in state if k not in valid]
+        for k in stale:
+            del state[k]
+        if stale:
+            print('asset patches: %d entries no longer patched removed from applied.json' % len(stale))
         with open(state_path, 'w', encoding='utf-8') as w:
             json.dump(state, w, indent=0, sort_keys=True)
         n = sizes_drop(texs)

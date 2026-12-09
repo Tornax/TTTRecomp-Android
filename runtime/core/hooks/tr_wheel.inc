@@ -12,7 +12,8 @@ uint32_t psp_reserve(uint32_t n);
 void tw_prepare();
 volatile int tw_ready = 0, tw_pages = 1, tw_act[3][4], tw_shown = 0, tw_cell[12] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
 volatile uint32_t tw_cell_epoch = 1;
-static int tw_tgt[3][4], tw_cost[3][4], tw_ok[3][4];
+static int tw_tgt[3][4], tw_cost[3][4];
+volatile int tw_ok[3][4];   // read by the input thread: a locked slot sends nothing
 static const int TW_AGS = 298, TW_RHG = 299;
 static const float TW_D = 32.5f, TW_R = 23.75f, TW_BX = 26.25f, TW_BY = 25.0f, TW_KEY = 0.625f;   // position size, distance to the centre, back wheels offset, key scale (rect units)
 static uint32_t tw_hand = 0xFFFFFFFFu, tw_hold = 0, tw_name = 0;
