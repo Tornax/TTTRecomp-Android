@@ -14,8 +14,14 @@ esperando el intercambio, GPU recortada a 525 MHz en los peores); el registro no
 - Firma de carpetas (`runtime/disc/sig_walk.inc`): un hilo lista `Packfile` y `Shared` tras el arranque y la firma de cada
   carga usa esas listas (antes ~0,15 ms por archivo: 83 ms con un combate en marcha); al volver a la app se rehacen.
   `TTT_SIG_WALK=0` apaga, `2` compara con el disco (Termux: 601 iguales, 0 distintas).
-- [ ] Teléfono: jugar los combates que daban tirones, y analizar el CSV junto a `run_android.log`.
-- [ ] Teléfono: en el registro, `disc: firmas: N entradas listadas` y `firma` baja en las líneas `disc: tiempos`.
+- [x] Teléfono (sesión de las 22:16, `run_android.2216.log` + CSV; `medir.txt` ya quitado). Combate: 11,6 min, 20 cuadros
+      perdidos, 38 de 41 596 cuadros de 25 ms o más; esos llevan 34 pantallas de efectos 3D translúcidos frente a 3,7 y 12,7 M
+      de ciclos frente a 6,1. Ajuste lineal (R² 0,6): ciclos M = 4,0 + 0,10 x pantallas de efectos 3D + 0,12 x 2D + 0,48 x
+      sombra + 0,09 x luces de ki. La columna `cuadro` es la del `pico:` del registro; ventana perf = (cuadro-1)//300+1.
+- [x] Teléfono: firma de carpetas 5-13 ms en las cargas de menú (antes 60-100).
+- [ ] Pantalla de pausa a 42 fps en 23 ventanas: el sistema limitó GPU a 525 MHz y CPU grande a 1958, la GPU se quedó en
+      342 (75 % ocupada) y el hilo GL espera a la GPU dentro de `vaciado: dibujos`. Esa espera en pausa ya salía en el
+      registro del 7-12 (sin medición), sin perder cuadros por ir a más reloj; en los de noviembre no.
 - Idea del usuario, sin decidir: efectos propios más baratos como opciones en F1 > Rendimiento. Primero medir.
 
 ## 000000. Merge con upstream 5e74a2c y APK instaladora 0.3.0-alpha (2026-12-08)
