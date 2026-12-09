@@ -48,6 +48,10 @@ def link_libmain(a, gen, sdl, b, so):
     os.makedirs(obj, exist_ok=True)
     flags = ['-O2', '-std=c++17', '-fno-strict-aliasing', '-w', '-fPIC', '-I' + os.path.join(ROOT, 'runtime'), '-I' + gen,
              '-DTTT_SDL=1', '-DTTT_APK=1', '-DTTT_CURL=1', '-fno-emulated-tls', '-I' + os.path.join(sdl, 'include')]
+    prof = os.path.join(ROOT, 'generated', 'pgo.profdata')
+    if os.path.isfile(prof):   # PGO, as in mk_termux.sh
+        flags += ['-fprofile-use=' + prof, '-mllvm', '-pgso=false']
+        print('PGO: ' + prof)
     # gpu and online too: they have thread_local variables, and the Termux objects use the executable-only TLS model
     rebuilt = ('boot', 'window', 'gpu', 'online')
     for name, srcf in (('boot', 'core/boot.cpp'), ('window', 'ui/window.cpp'), ('gpu', 'gpu/gpu.cpp'), ('online', 'net/online.cpp')):

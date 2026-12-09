@@ -2550,15 +2550,17 @@ static bool glr_m3d_paste(int k, int x0, int y0, int x1, int y1, bool pin = fals
 }
 // copy k's rect grown by z about the point (px, py), down to row ylim (Sparking map select: the zoom into the map)
 static GLuint mzo_prog = 0, mzo_vao = 0; static GLint mzo_u[4] = {-1, -1, -1, -1};
+static const char* MZO_VS = "#version 330 core\nvoid main(){ vec2 p = vec2(float(gl_VertexID & 1) * 4.0 - 1.0, float(gl_VertexID >> 1) * 4.0 - 1.0); gl_Position = vec4(p, 0.0, 1.0); }\n";
+static const char* MZO_FS = "#version 330 core\nuniform sampler2D src; uniform vec4 pz; uniform vec4 lim; uniform vec2 isz; out vec4 o; void main(){ vec2 s = clamp(pz.xy + (gl_FragCoord.xy - pz.xy) * pz.z, lim.xy, lim.zw); o = texture(src, s * isz); }\n";
 static bool glr_m3d_zoom(int k, int sx0, int sy0, int sx1, int sy1, float px, float py, float z, int ylim) {
+    if (gl_hop()) { bool r = false; gl_sync([&] { r = glr_m3d_zoom(k, sx0, sy0, sx1, sy1, px, py, z, ylim); }); return r; }
     DestGL* d = glr_current;
     if (!d || !m3_fbo[k] || m3_w != d->w || m3_h != d->h || z <= 1.0f || sx1 <= sx0 || sy1 <= sy0) return false;
     int x0 = std::max(0, (int)std::floor(px - (px - sx0) * z)), x1 = std::min(d->w, (int)std::ceil(px + (sx1 - px) * z));
     int y0 = std::max(0, (int)std::floor(py - (py - sy0) * z)), y1 = std::min(std::min(d->h, ylim), (int)std::ceil(py + (sy1 - py) * z));
     if (x1 <= x0 || y1 <= y0) return false;
     if (!mzo_prog) {
-        mzo_prog = gl_program("#version 330 core\nvoid main(){ vec2 p = vec2(float(gl_VertexID & 1) * 4.0 - 1.0, float(gl_VertexID >> 1) * 4.0 - 1.0); gl_Position = vec4(p, 0.0, 1.0); }\n",
-                              "#version 330 core\nuniform sampler2D src; uniform vec4 pz; uniform vec4 lim; uniform vec2 isz; out vec4 o; void main(){ vec2 s = clamp(pz.xy + (gl_FragCoord.xy - pz.xy) * pz.z, lim.xy, lim.zw); o = texture(src, s * isz); }\n");
+        mzo_prog = gl_program(MZO_VS, MZO_FS);
         glGenVertexArrays(1, &mzo_vao);
         mzo_u[0] = glGetUniformLocation(mzo_prog, "src"); mzo_u[1] = glGetUniformLocation(mzo_prog, "pz"); mzo_u[2] = glGetUniformLocation(mzo_prog, "lim"); mzo_u[3] = glGetUniformLocation(mzo_prog, "isz");
     }
@@ -2581,6 +2583,7 @@ static bool glr_m3d_zoom(int k, int sx0, int sy0, int sx1, int sy1, float px, fl
 
 // the BT3 map phase's 2D image pasted into the panel before its models are drawn: the GL state of the 3D is given back
 static bool glr_m3d_under(int x0, int y0, int x1, int y1) {
+    if (gl_hop()) { bool r = false; gl_sync([&] { r = glr_m3d_under(x0, y0, x1, y1); }); return r; }
     GlShadow g = gls;
     bool ok = glr_m3d_paste(2, x0, y0, x1, y1, true);
     if (g.vpk) glViewport(g.vp[0], g.vp[1], g.vp[2], g.vp[3]);
@@ -7121,7 +7124,9 @@ static GLuint sm_present(DestGL* d, GLuint fin, int ke) {
 static void glr_prewarm() {
     auto t0 = std::chrono::steady_clock::now();
     gl_prewarm(WAT_VS, WAT_FS); gl_prewarm(WAT_VS, FX_BFS); gl_prewarm(WAT_VS, atm_src(AT_ALL).c_str()); gl_prewarm(WAT_VS, atm_src(at_fbf_ok() ? 64 : 0).c_str()); gl_prewarm(WAT_VS, atm_src(4).c_str()); gl_prewarm(WAT_VS, CDK_FS);
-    gl_prewarm(WAT_VS, OL_FS); gl_prewarm(WAT_VS, FXC_FS); gl_prewarm(WSE_VS, WSE_FS); gl_prewarm(PB_VS, PB_FS);
+    gl_prewarm(WAT_VS, OL_FS); gl_prewarm(WAT_VS, FXC_FS); gl_prewarm(WSE_VS, WSE_FS); gl_prewarm(PB_VS, PB_FS); gl_prewarm(MZO_VS, MZO_FS);
+    // flames (16) and flare (32) join either base mid-fight: compiling one there stalled 110 ms on the phone
+    for (int base : {at_fbf_ok() ? 64 : 0, 4}) for (int extra : {16, 32, 48}) gl_prewarm(WAT_VS, atm_src(base | extra).c_str());
     printf("gl: programas de los pases compilados por adelantado en %.0f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 

@@ -285,7 +285,7 @@ static void fb_loop() {
     const char* end = nullptr;
     while (!end) {
         double now = fb_now();
-        if (psp_window_hook_due() || now - fb_last_hook >= 0.004) { fb_last_hook = now; fb_hook(); }
+        if (psp_window_hook_due() || now - fb_last_hook >= 0.004) { fb_last_hook = now; PERF_SUB("ventana: gancho"); fb_hook(); }
         if ((end = fb_pick())) break;
         int sig = elegir();
         if (sig < 0) {

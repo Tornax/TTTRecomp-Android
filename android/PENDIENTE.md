@@ -3,6 +3,74 @@
 Actualizado: 2026-12-05. Rama `android-port`: commits locales (sin push desde la fase 6). Detalle de cada tema en `PLAN_HILO_GE.md`, `NOTAS.md` y
 `ROADMAP_ANDROID.md`. Orden sugerido de arriba abajo.
 
+## 00000. Registro del 2026-12-07 y APK 14:41
+
+`run_android.2238.log` (APK 22:38, ~46 min): 60 fps en combate casi todo el tiempo; GPU 75-94 % ocupada a 600-967 de
+1200 MHz (~10 M ciclos por cuadro), máx. 67 °C, sin recorte por calor; CPU con margen. Quedan tirones sueltos: de 498
+tramos de 5 s con escena 3D, 30 tienen algún cuadro de más de 34 ms; la zona que más pesa es `planif` (visita al hilo de la
+ventana), sin detalle en ese registro. Un tirón de 110 ms al compilar la variante 60 del shader de atmósfera.
+APK 14:41 en `/sdcard` (la anterior: `TTTRecomp_anterior.apk`), sin commit:
+- Variantes de atmósfera con llamas y destello compiladas al arrancar (`glr_prewarm`).
+- Partes `ventana: gancho/eventos/entrada/pintar/intercambio/...` en las líneas `pico:` (solo medición).
+- Además lleva por primera vez al teléfono los commits `7ec097d`, `6204b49` (luz del ki), `b5c565c` (teclas), `73afc66`.
+- [ ] Teléfono: jugar y revisar `pico:` con `planif` alto: qué parte `ventana:` se lleva el tiempo. Si el gancho es largo y
+      sus partes no, es latencia al despertar el hilo: probar `TTT_THREAD_PRIO=1`.
+- [ ] Ojo: luz del ki en el suelo igual que antes.
+
+### En vivo, primeros minutos con la APK 14:41 (el usuario: los fallos vienen con el calor y las sesiones largas)
+
+- GPU limitada por calor: `max_clock_mhz` 607-967 de 1200 a los 5 min, 55 → 68 °C. En combate ~10 M ciclos por cuadro; a 607
+  MHz caben 10,1 M y a 443 MHz 7,4 M. Meta: **<= 7,4 M (~-25 %) sin cambio visual**.
+- Los tirones `planif` son `ventana: intercambio` (eglSwapBuffers bloqueado 16-55 ms).
+- Pendiente, con el teléfono libre (no medir mientras juega): A/B por cuadro por efecto; candidatos exactos: variantes sin
+  `discard` (el lite lleva `discard` tras un uniform: sin early-Z/LRZ), `glInvalidateFramebuffer` en pases que pisan todo el
+  destino (hoy no hay ninguno), contorno del juego, luz del ki. CPU: 3 hilos de vértices diferidos para ~500 vértices.
+
+### Medidas del 2026-12-07 tarde (`run_android.1441.log`, ~29 min) y APK ~16:10
+
+- Teléfono: 60 fps casi siempre, límite térmico de GPU sobre todo 734 MHz (mín. 525), máx. 68 °C, mediana 9,6 M ciclos.
+- Arreglado: `glr_m3d_zoom` y `glr_m3d_under` sin `gl_hop` (en Android corrían sin contexto GL: el zoom al rostro de la
+  selección Sparking no se dibujaba y soltaba miles de `gl: error compilando shader` con texto basura).
+- Peso de cada efecto (benchmark del juego, driver del teléfono, A/B por cuadro): bloom con luz del ki 10-13 % (luz del ki
+  sola 6-10), atmósfera 4-7, sol 0-4, nitidez 2-4, Catmull 2, sombras suaves y motion blur ~0.
+- Probado sin ganancia (descartado): shader de presentación especializado (0 %), `TTT_GPU_DEFER=0` (<1 % de CPU).
+- Early-Z: el grueso del escenario va con alpha test > 120 + mezcla + escritura de Z: requeriría saber el alfa mínimo de
+  cada textura; ganancia dudosa, aparcado.
+- CPU: ~15,5 ms por cuadro (3 hilos). **PGO: 14,3 ms (-8 %)**, con relojes más bajos; el usuario lo descartó en su día:
+  preguntar antes de meterlo. Perfil en `generated/pgo.profdata` (benchmark; no versionar). Para usarlo:
+  `-fprofile-use` en todos los objetos, incluidos los que `build_apk.py` recompila con -fPIC. El juego sale con `_Exit`:
+  para grabar un perfil hay que llamar a `__llvm_profile_write_file` antes.
+- Sin explicar: en el teléfono un menú 2D cuesta 5,2 M ciclos y en Termux (sin pantalla) ~3 M. Sospecha: composición del
+  sistema a 120 Hz. Prueba pedida: mismo combate con la pantalla a 60 Hz sin cerrar el juego. Si baja, pedir 60 Hz desde
+  la app (`Surface.setFrameRate`).
+
+### Log de calor `run_android.1809.log` (2026-12-07 17:41-18:09, APK 16:06)
+
+- 60 fps hasta ~17:58; luego el teléfono limita la GPU a 525/443 MHz en oleadas y cae a ~50 fps (mín. 40 en ventanas de
+  5 s). El combate pide ~9,7 M ciclos por cuadro: 60 fps exige >= 580 MHz. Para aguantar 525 hace falta -10 %, 443 -25 %.
+- La temperatura de la GPU (62-63 °C) es la misma con y sin límite: el límite parece venir de la temperatura del teléfono.
+- Zoom al rostro: dibujado 2 veces, 0 errores GL (falta que el usuario diga si lo vio).
+- Resolución interna x4 -> x3 (benchmark, 2+2 pasadas): 6,0 -> 4,3 M ciclos (-28 %). Propuesto al usuario: probar x3 desde
+  el menú (pide reinicio; cambiarla en caliente no está soportado: `psp_scale` se fija al arrancar).
+- Sin respuesta aún: prueba de 60 Hz, PGO. Candidato pequeño sin probar: la superficie de pantalla pide depth 24 +
+  stencil 8 (`gl_attributes`) y no se usan.
+
+### RESUELTO el gasto de GPU solo-teléfono (2026-12-08): los botones táctiles
+
+- `touch_draw_all` dibujaba cada disco con un triángulo de pantalla completa (3120x1440) y `discard`: 32 por cuadro.
+  El benchmark en Termux nunca los dibujaba. Ahora se recortan con scissor (mismo triángulo: 0 píxeles distintos en una
+  prueba de 640 figuras). A/B con botones forzados (`android.cfg` `show 1`): combate 10,6 -> 6,7 M ciclos (-37 %).
+- PGO activado (aprobado por el usuario): `mk_termux.sh` y `build_apk.py` usan `generated/pgo.profdata` si existe
+  (`sh android/mk_termux.sh all` tras ponerlo o quitarlo). CPU 15,4 -> ~13 ms por cuadro. Regrabar tras un merge grande:
+  copia de generated/src en generated/pgo, `-fprofile-generate`, boot.o con `-include` que llame a
+  `__llvm_profile_write_file` antes de `_Exit`, benchmark, `llvm-profdata merge`.
+- Medido y descartado: shader principal casi vacío solo -12 % (techo de reescribirlo, casi todo luz del ki), copias de
+  pantalla 3-7 % (techo), culling (50 mil triángulos y ~95 dibujos: no pesa). Quitar depth/stencil de la superficie: ya
+  no se persigue. El usuario NO quiere x3, 60 Hz ni modo calor: meta = 60 fps estables a x4 (juega a 120 Hz, sin cargador).
+- [x] Teléfono (`run_android.log` del 2026-12-08, ~35 min, 352 tramos de combate): mediana 6,0 M ciclos por cuadro
+      (antes 9,75), 54 °C (antes 62), 2 tramos < 57 fps (antes 38), 60 fps aun con la GPU limitada a 525 MHz, 0 errores GL.
+      Meta cumplida. Tirones sueltos `planif` como antes.
+
 ## 0000. Merge con upstream e0ce858 = v1.1.0 (2026-12-05)
 
 34 commits de upstream (Kaio-ken por niveles, nivel de CPU Maestro, cámara BT3 1:1, choque aéreo de Sparking a 60, vibración

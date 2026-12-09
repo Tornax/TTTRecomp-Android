@@ -631,8 +631,16 @@ static void touch_draw_all(int cw, int ch, bool force, bool editing) {
     glUniform1f(u_t_a, touch_a);
     uint32_t held = editing ? 0 : botones.load();
     float ka = editing ? 1.6f : tcfg.alpha;
+    // only the pixels around each disc are shaded (the shader discards the rest anyway): with the whole screen per disc the
+    // phone shaded 32 full screens a frame for the buttons. Same triangle as before, cut by the scissor: same pixels
+    auto box = [&](float x, float y, float r, int sym) {
+        float hx = r * (sym == 5 ? 1.6f : 1.0f) + 0.004f, hy = r + 0.004f, kx = (float)cw / touch_a, ky = (float)ch;
+        glScissor((int)floorf((x - hx) * kx) - 1, (int)floorf((1.0f - y - hy) * ky) - 1, (int)ceilf(2.0f * hx * kx) + 3, (int)ceilf(2.0f * hy * ky) + 3);
+    };
+    glEnable(GL_SCISSOR_TEST);
     auto disc = [&](float x, float y, float r, int sym, float cr, float cg, float cb, float al) {
         // a dark shadow first, so the white rings also read over bright menus
+        box(x, y, r * 1.05f, sym);   // the shadow is the larger one
         glUniform2f(u_t_c, x, y); glUniform1f(u_t_r, r * 1.05f); glUniform1i(u_t_sym, sym == 5 ? 5 : 0); glUniform4f(u_t_col, 0, 0, 0, std::min(1.0f, 0.3f * ka));
         glDrawArrays(GL_TRIANGLES, 0, 3);
         glUniform2f(u_t_c, x, y); glUniform1f(u_t_r, r); glUniform1i(u_t_sym, sym); glUniform4f(u_t_col, cr, cg, cb, std::min(1.0f, al * ka));
@@ -657,6 +665,7 @@ static void touch_draw_all(int cw, int ch, bool force, bool editing) {
             for (int i = 0; i < 4; i++) disc(b.x + DX[i] * b.r * 0.6f, b.y + DY[i] * b.r * 0.6f, b.r * 0.26f, 0, r, g, bl, (held & D[i]) ? 0.85f : 0.4f);
         } else disc(b.x, b.y, b.r, b.sym, r, g, bl, (b.bit && (held & b.bit)) ? 0.85f : 0.4f);
     }
+    glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
     glUseProgram(prog_gl);
     touch_labels(cw, ch, ka);
@@ -1047,7 +1056,7 @@ void psp_window_paint() {
     swap_pending = false;
     glFlush();
     if (psp_hook_release()) { uint64_t t = perf_clock(); gl_swap(); perf_swap_par += perf_clock() - t; perf_swap_par_n++; }
-    else { PERF(PZ_SWAP); gl_swap(); }
+    else { PERF(PZ_SWAP); PERF_SUB("ventana: intercambio"); gl_swap(); }
     ab_tick();
 }
 static void paint_body() {
@@ -1055,14 +1064,16 @@ static void paint_body() {
     PERF_N(PC_HOOK, 1);
     if (mid_pend && !cuadro_nuevo && raw_clock() >= mid_due) { psp_window_mid_paint(); return; }
     if (!(cuadro_nuevo || gancho_toca())) return;
-    if (!eventos()) { psp_request_stop(); return; }
+    // the "ventana:" parts of a "pico:" line: where a slow window visit (zone "planif" of the game thread) went
+    bool ev_ok; { PERF_SUB("ventana: eventos"); ev_ok = eventos(); }
+    if (!ev_ok) { psp_request_stop(); return; }
     if (osk_want.exchange(false)) osk_begin();
     if (mn_req) {
         mn_req = false;
         swap_late = false; mn_run(); swap_late = true;
         if (!abierta) { psp_request_stop(); return; }
     }
-    input_compute();
+    { PERF_SUB("ventana: entrada"); input_compute(); }
     bool repite = false;
     if (repetir_n > 1 && !cuadro_nuevo && usar_gl && tex_ext) {
         double now = raw_clock();
@@ -1070,12 +1081,13 @@ static void paint_body() {
     }
     if (cuadro_nuevo || repite) {
         { static int first = 0; if (cuadro_nuevo && first < 2) psp_boot_mark(first++ ? "segundo cuadro" : "primer cuadro"); }
-        if (cuadro_nuevo) { t_rep = raw_clock(); lag_note(); mb_pull(); mid_begin(); }
+        if (cuadro_nuevo) { t_rep = raw_clock(); lag_note(); PERF_SUB("ventana: espera al hilo GL"); mb_pull(); mid_begin(); }
         cuadro_nuevo = false;
         PERF(PZ_PRES);
+        PERF_SUB("ventana: pintar");
         pintar_gl();
     }
-    refrescar_titulo();
+    { PERF_SUB("ventana: titulo"); refrescar_titulo(); }
 }
 
 static std::mutex fr_mx; static std::condition_variable fr_cv;   // wakes the game's waits (psp_window_sleep_wake)
