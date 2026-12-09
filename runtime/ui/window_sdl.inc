@@ -785,6 +785,7 @@ static int SDLCALL app_state_watch(void*, SDL_Event* e) {
     return 0;
 }
 // SDL events; false when the window was closed
+void psp_disc_sig_stale();   // disc/sig_walk.inc
 static bool eventos() {
     SDL_Event ev;
     int cw = cli_w, ch = cli_h;
@@ -822,6 +823,7 @@ static bool eventos() {
             gl_drawable(ventana, &dw, &dh);
             printf("ciclo: de vuelta, superficie %dx%d, contexto %s\n", dw, dh, gl_is_current_main() ? "activo" : "NO ACTIVO");
             touch_layout.clear(); fflush(stdout);
+            psp_disc_sig_stale();   // files may have changed while away
             break;
         }
         // Android restores the window's context after the pause; when the driver lost it SDL makes a new one that does not

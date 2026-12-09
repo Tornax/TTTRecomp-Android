@@ -5223,9 +5223,10 @@ static void container_signature(uint64_t& h, const Container& c, const std::stri
         if (q.type >= 1 && q.type <= 4) if (const Container* hc = container_of(key + "/" + q.fpath)) container_signature(h, *hc, key + "/" + q.fpath);
     }
 }
+#include "sig_walk.inc"
 static void tree_signature(uint64_t& h, const std::string& folder, const std::string& rel) {
     std::vector<DirEntry> inp;
-    list_dir_fs(folder, inp);
+    sig_list_dir(folder, inp);
     std::sort(inp.begin(), inp.end(), [](const DirEntry& a, const DirEntry& b) { return a.name < b.name; });
     for (auto& e : inp) {
         std::string r = rel + "/" + e.name;
@@ -7638,6 +7639,7 @@ static bool disc_init() {
     tex_hdr_write();
     disc_iso_mark(&distinct);
     lx_save();
+    sw_start(disc_dir);
     psp_boot_mark("disco: caches escritas y marca del ISO");
     if (distinct) {
         uint32_t cur = 0;

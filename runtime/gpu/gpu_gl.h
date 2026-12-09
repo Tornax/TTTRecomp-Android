@@ -232,6 +232,7 @@ static long dd_n[2];   // depth blits skipped, done
 // GPU time per zone (GL_TIME_ELAPSED, read 3 frames later; optional functions): TTT_GPU_PROF=0 turns it off
 enum { GQ_DRAW, GQ_FX, GQ_CDK, GQ_OL, GQ_COPY, GQ_RES, GQ_FXAA, GQ_SM, GQ_VIEW, GQ_FIG, GQ_MAP, GQ_FX3, GQ_2D, GQ_SHD, GQ_ATM, GQ_FIGR, GQ_FIGRC, GQ_FIGP, GQ_SMALL, GQ_OUT, GQ_N };
 static const char* GQ_NOM[GQ_N] = {"dibujos", "efectos de pantalla", "oscuridad de carga", "borde", "copias", "resolucion msaa", "fxaa", "suave", "vistas", "luchadores cel", "mapa", "efectos 3D", "2D", "sombras suaves", "atmosfera y carga", "luchadores residentes", "luchadores residentes cel", "luchadores", "destinos pequenos", "fuera de zonas"};
+#include "framelog.h"
 static int gq_cat = GQ_DRAW, gq_next = GQ_DRAW;   // category of the draws being batched (set per job in the flush loop)
 typedef void(__stdcall* T_gqGen)(GLsizei, GLuint*);
 typedef void(__stdcall* T_gqBegin)(GLenum, GLuint);
@@ -1367,6 +1368,7 @@ static inline void gll_1f(GLint loc, float v) { if (glr_lite && loc >= 0) { int3
 struct VtxGL { float x, y, z, w, u, v; uint32_t col; float tl, tf; uint32_t tint, ext, tp; float wd, wc, wet, wpad; uint32_t nrm, lgt; float px, py, pz, pf; };
 
 static void gq_area(int cat, const VtxGL* v, const uint32_t* idx, size_t n) {
+    if (flg_on && glr_current) flg_draw(cat, v, idx, n, glr_current->w, glr_current->h, glr_st_bl);
     if (!glr_current || gq_ok <= 0 || !gq_samp) return;
     double W = glr_current->w * 0.5, H = (glr_current->mfbo ? std::min(glr_current->h, glr_current->mh) : glr_current->h) * 0.5, a = 0;
     for (size_t i = 0; i + 2 < n; i += 3) {
@@ -3630,6 +3632,7 @@ static void atm_pass(DestGL* d, int w, int h) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glActiveTexture(GL_TEXTURE0 + 6); glBindTexture(GL_TEXTURE_2D, dd ? d->dtex : at_dtex);
     glUseProgram(at_variant(at_k));
+    flg_atk = at_k;
     if ((at_k & 64) && !(at_cur_k & 64)) {   // the no-copy variant failed to build: the full shader needs the copy
         glActiveTexture(GL_TEXTURE0 + 4); src = glr_copy_fb(d); glBindTexture(GL_TEXTURE_2D, src);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -5876,6 +5879,7 @@ static void glr_flush_queue() {
             lc[j * 4] = m.c[0]; lc[j * 4 + 1] = m.c[1]; lc[j * 4 + 2] = m.c[2]; lc[j * 4 + 3] = m.e * FX_VFXMAP * FX_VFXK;
         }
         glUniform4fv(glu_fxlp, 4, lp);
+        if (jn > flg_ki) flg_ki = jn;
         float ka[4] = {0, 0, 0, 0};   // the most each light can add to a channel (wr <= 1, 0.35 + 0.65*c <= 1, before the gain's clamp)
         for (int j = 0; j < 4; j++) if (lc[j * 4 + 3] > 0) ka[j] = lc[j * 4 + 3] * std::max(std::max(lc[j * 4], lc[j * 4 + 1]), lc[j * 4 + 2]) * FX_VFXGAIN;
         const float kcut = 0.5f / 255.0f;   // half a step of 8 bits
@@ -6422,7 +6426,7 @@ static void glr_flush_queue() {
             glr_draw_n++; if (lite) glr_lite_n++; else if (litec) glr_litec_n++;
             if (gdb && !lite) { gd_late_tf(gd_i0, i); gdb = false; }
             if (litec) glr_litec_use(); else if (glr_lite_keep) glr_use_draw(lite); else if (lite) glUseProgram(glr_lite);
-            if (!hgr) gq_area(gq_cat, gv_vtx.data(), gv_idx.data() + ib, ni);
+            if (!hgr) gq_area(gq_cat, gv_vtx.data(), gv_idx.data() + ib, ni); else if (flg_on) flg_resident(gq_cat, ni);
             if (cpe) cg[6] = perf_clock();
             bool wmask = wat_enh && psp_map_wimm && t.wsf && !t.sv && t.d3 && e.f.width >= mainw;
             if (wmask) { gw_mask.push_back({ib, ni, (int)t.st_tex}); wsf_frame += (int)(ni / 3); }
@@ -7269,6 +7273,8 @@ static bool glr_present(uint32_t dir) {
     GLuint mid = gl_sm_on && !pb ? sm_present(d, pt, ke) : 0;
     void* v = nullptr;
     gq_frame();
+    { FlgFx f{toon_fno, 480.0 * ke * 272.0 * ke, wat_stale < 30, FX_BLOOM > 0 ? (FX_BLOOM > 1.5f ? 2 : 1) : 0, fx.imode, psp_spark_n, spk_fn, afx_fig_any(), g3_any, gfxw_now,
+              fx.rush, fx.dash, fx.lines, fx.ab, std::fabs(fx.shx) + std::fabs(fx.shy), chg_k}; flg_frame(f); }
     { static long ef = 0; static int en = 0; if ((++ef & 31) == 0 && en < 20) { GLenum er = glGetError(); if (er) { en++; printf("gl: error 0x%X visto en el cuadro %ld\n", er, ef); } } }
     if (glr_fence_var) { v = (void*)glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0); glFlush(); }
     else glFinish();

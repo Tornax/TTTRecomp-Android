@@ -3,6 +3,21 @@
 Actualizado: 2026-12-05. Rama `android-port`: commits locales (sin push desde la fase 6). Detalle de cada tema en `PLAN_HILO_GE.md`, `NOTAS.md` y
 `ROADMAP_ANDROID.md`. Orden sugerido de arriba abajo.
 
+## 0000000. APK de medición de tirones (2026-12-08 noche, APK 22:16)
+
+Sesión de las 21:19: 62 cuadros perdidos de ~49 200, casi todos en dos combates contra Super Vegito (cuadros de 30-45 ms
+esperando el intercambio, GPU recortada a 525 MHz en los peores); el registro no decía qué efecto había en pantalla.
+- Registro por cuadro (`runtime/gpu/framelog.h`): se activa con `medir.txt` en `generated/src` de la carpeta del juego (puesto
+  en el teléfono) o `TTT_MEDIR=1`; escribe `medicion_cuadros.csv` (trabajo de GPU del contador kgsl, área en pantallas por
+  tipo de dibujo, luces del ki, variante de atmósfera, efectos de pantalla). El trabajo de GPU va ~1 cuadro por detrás.
+  Mapa y luchadores residentes solo salen como triángulos (`r_*`). Borrar `medir.txt` al terminar.
+- Firma de carpetas (`runtime/disc/sig_walk.inc`): un hilo lista `Packfile` y `Shared` tras el arranque y la firma de cada
+  carga usa esas listas (antes ~0,15 ms por archivo: 83 ms con un combate en marcha); al volver a la app se rehacen.
+  `TTT_SIG_WALK=0` apaga, `2` compara con el disco (Termux: 601 iguales, 0 distintas).
+- [ ] Teléfono: jugar los combates que daban tirones, y analizar el CSV junto a `run_android.log`.
+- [ ] Teléfono: en el registro, `disc: firmas: N entradas listadas` y `firma` baja en las líneas `disc: tiempos`.
+- Idea del usuario, sin decidir: efectos propios más baratos como opciones en F1 > Rendimiento. Primero medir.
+
 ## 000000. Merge con upstream 5e74a2c y APK instaladora 0.3.0-alpha (2026-12-08)
 
 22 commits (batallas PD, mecánicas SZ, cambio de cuerpos, efectos de animación con evento propio). Adaptaciones en el commit
