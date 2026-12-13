@@ -735,6 +735,8 @@ static std::unordered_map<std::string, std::string> sh_legacy;
 std::string psp_shared_rel(const std::string& legacy) {
     DirEntry e;
     if (link_list.empty() || stat_one(disc_dir + "/Shared/" + legacy, e)) return legacy;
+    static std::mutex sh_mx;
+    std::unique_lock<std::mutex> sh_lk(sh_mx);   // first use builds the map: threads must not do it at once
     if (sh_legacy.empty())
         for (auto& l : link_list) {
             std::vector<std::string> p;
@@ -743,6 +745,7 @@ std::string psp_shared_rel(const std::string& legacy) {
             sh_legacy.emplace(lower(p[0] + "/" + p[p.size() - 2] + "/" + p.back()), l.second);
             sh_legacy.emplace(lower(p[0] + "/" + p[p.size() - 2]), l.second.substr(0, l.second.find_last_of('/')));
         }
+    sh_lk.unlock();
     std::vector<size_t> cut;
     for (size_t i = 0; i < legacy.size(); i++) if (legacy[i] == '/') cut.push_back(i);
     cut.push_back(legacy.size());
