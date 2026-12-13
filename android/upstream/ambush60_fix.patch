@@ -1,18 +1,20 @@
-diff -ru a/games/ttt/recomp.txt b/games/ttt/recomp.txt
---- a/games/ttt/recomp.txt	2026-11-26 09:29:50.698221456 -0400
-+++ b/games/ttt/recomp.txt	2026-11-26 09:29:50.770221456 -0400
+60 fps: the ambush teleports and the triangle-chase dive aim with the target velocity in 30 Hz units, so they
+land behind a launched fighter. TTT_AMBUSH60=0 turns the fix off. Regenerate the game code after applying (recomp.txt changes).
+Made against origin/main 5e74a2c. Tested on Android; not tested on Windows.
+
+--- a/games/ttt/recomp.txt
++++ b/games/ttt/recomp.txt
 @@ -14,6 +14,7 @@
  0x089D839C                        # power-up prompt show (BT3 HUD message 4 replaces it)
  0x089D1788 0x089DADDC             # UI counter readers
  0x08944A48                        # facing turn
 +0x0893F0A8 0x0893F304             # target velocity getters: the ambush teleports and the action 52 dive predict with them at 30 Hz units
+ 0x089499FC                        # body change form (item 89, sz_mech.inc gb_form)
+ 0x0885311C                        # voice -> character group: the subtitle speaker of a fighter in another body (item 89)
  0x089056BC                        # round clock
- 0x089B1A58                        # animation events
- 0x08930378                        # aura bit
-diff -ru a/runtime/core/hooks/wrappers60.inc b/runtime/core/hooks/wrappers60.inc
---- a/runtime/core/hooks/wrappers60.inc	2026-11-26 09:29:50.710221456 -0400
-+++ b/runtime/core/hooks/wrappers60.inc	2026-11-26 09:29:50.770221456 -0400
-@@ -2004,6 +2004,28 @@
+--- a/runtime/core/hooks/wrappers60.inc
++++ b/runtime/core/hooks/wrappers60.inc
+@@ -2302,6 +2302,28 @@
          if (c.r[2] != 1) for (int i = 0; i < 3; i++) ef(cb + 0x40 + i * 4, p[i] + (lf(cb + 0x40 + i * 4) - p[i]) * 0.5f);
          return;
      }

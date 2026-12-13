@@ -1,0 +1,15 @@
+Map ki light: the soft knee above 0.75 was applied to the already lit colour and darkened bright ground (sand on the
+Island map showed a large shadow circle). Made against origin/main 5e74a2c. Tested on Android; not tested on Windows.
+
+--- a/runtime/gpu/gpu_gl.h
++++ b/runtime/gpu/gpu_gl.h
+@@ -930,7 +930,8 @@
+     "    for(int i=0;i<4;i++){ if(fx_lc[i].w <= 0.0) continue; vec3 d = fx_lp[i].xyz - vpo.xyz; float r2 = dot(d,d), rr = fx_lp[i].w*fx_lp[i].w;\n"
+     "      float wr = 0.35 + 0.65*max(dot(fn, d*inversesqrt(max(r2,1e-12))), 0.0); kl += fx_lc[i].rgb * (fx_lc[i].w * wr * rr/(rr + r2)); }\n"
+     "    vec3 kc = col.rgb + min(kl*toon_px.w, vec3(1.0))*(0.35 + 0.65*col.rgb);\n"
+-    "    vec3 ov = max(kc - 0.75, 0.0); col.rgb = min(kc, vec3(0.75)) + ov/(1.0 + ov*4.0);\n"
++    // the soft knee above 0.75 only shapes what the light adds: never below the unlit colour, or bright ground went darker
++    "    vec3 ov = max(kc - 0.75, 0.0); col.rgb = max(min(kc, vec3(0.75)) + ov/(1.0 + ov*4.0), col.rgb);\n"
+     "  }\n"
+     "  if(toon_mode > 0 && vtoon.x > -2.0){\n"
+     "    vec3 b = col.rgb;\n"
