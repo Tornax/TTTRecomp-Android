@@ -4,6 +4,9 @@ An Android port of [TTTRecomp](https://github.com/MarquitoK/TTTRecomp), the nati
 
 Like the PC version, this is not an emulator. The game code is translated ahead of time into C++ and compiled for ARM64, with an SDL2 + OpenGL ES 3.2 runtime instead of the Windows one.
 
+> [!TIP]
+> **Reusing this work in your own port?** Start with [android/GUIA_TRASPASO.md](android/GUIA_TRASPASO.md) (in Spanish): what is done, what is tested and what also applies to the PC version.
+
 > [!WARNING]
 > **This port is in a very early stage.** It has been tested on a single phone so far. Expect bugs, crashes, overheating and missing features. Please report what you find in [Issues](../../issues) with your phone model, Android version and the log file (see [Reporting bugs](#reporting-bugs)).
 
