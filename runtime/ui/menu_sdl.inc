@@ -291,6 +291,60 @@ static MnRow mn_val(const char* en, const char* es, std::function<int()> get, st
 static MnRow mn_gw(const char* en, const char* es, int* p, std::vector<std::string> names, bool restart = false, bool on = true) {
     return mn_val(en, es, [p] { return *p; }, [p](int v) { *p = v; gw_save(); }, std::move(names), restart, on);
 }
+// ---- graphics presets: one row that sets the whole look. Only Graphics tab options (never gameplay or the Performance page) ----
+struct MnPresetKey { int GwValues::*f; int psp, hd, bt3; };   // -1: the preset leaves that option alone
+static const MnPresetKey MN_PRESET[] = {
+    //                    PSP  HD  BT3
+    {&GwValues::scale,     1,  0,  0}, {&GwValues::msaa,      0,  2,  2}, {&GwValues::texf,      0,  1,  1},
+    {&GwValues::filter,    1,  2,  2}, {&GwValues::sharpness, 0,  1,  1},
+    {&GwValues::bloom,     0,  2,  2}, {&GwValues::vfxmap,   -1,  2,  2}, {&GwValues::bt3fx,    -1, -1,  1}, {&GwValues::bolts,     0,  0,  0},
+    {&GwValues::storm,     0,  1,  1}, {&GwValues::bubbles,   0,  1,  1}, {&GwValues::haze,      0,  1,  1},
+    {&GwValues::atm,       0,  2,  1}, {&GwValues::sun,       0,  2,  1}, {&GwValues::mblur,     0,  2,  2},
+    {&GwValues::water,     0,  3,  2}, {&GwValues::rain,      0,  1,  0}, {&GwValues::wet,       0,  1,  0}, {&GwValues::impact,    0,  2,  2},
+    {&GwValues::cel,       0,  0,  2}, {&GwValues::smooth,   -1, -1,  2}, {&GwValues::celglow,  -1, -1,  1}, {&GwValues::soft,      0,  1,  0},
+    {&GwValues::outline,   2,  2,  2}, {&GwValues::olmode,    0,  1,  1}, {&GwValues::lod,       0,  1,  1}, {&GwValues::glow,      1,  0,  0},
+    {&GwValues::lip,       0,  1,  1}, {&GwValues::blink,     0,  1,  1},
+};
+static const int MN_NPRESET = 3;
+static int mn_preset_val(const MnPresetKey& k, int p) { return p == 0 ? k.psp : p == 1 ? k.hd : k.bt3; }
+static int mn_preset_now() {   // MN_NPRESET: custom
+    for (int p = 0; p < MN_NPRESET; p++) {
+        bool same = true;
+        for (const MnPresetKey& k : MN_PRESET) { int v = mn_preset_val(k, p); if (v >= 0 && gw_v.*k.f != v) { same = false; break; } }
+        if (same) return p;
+    }
+    return MN_NPRESET;
+}
+// the player's own setup, kept in a file so it survives the restart a preset may ask for
+static bool mn_custom_file(bool write) {
+    FILE* f = fopen("graphics_custom.cfg", write ? "w" : "r");
+    if (!f) return false;
+    const int n = (int)(sizeof(MN_PRESET) / sizeof(MN_PRESET[0]));
+    bool ok = true;
+    if (write) { fprintf(f, "%d\n", n); for (const MnPresetKey& k : MN_PRESET) fprintf(f, "%d\n", gw_v.*k.f); }
+    else {
+        int m = 0, v[sizeof(MN_PRESET) / sizeof(MN_PRESET[0])];
+        ok = fscanf(f, "%d", &m) == 1 && m == n;
+        for (int i = 0; ok && i < n; i++) ok = fscanf(f, "%d", &v[i]) == 1 && v[i] >= 0 && v[i] <= 10;
+        for (int i = 0; ok && i < n; i++) gw_v.*MN_PRESET[i].f = v[i];
+    }
+    fclose(f);
+    return ok;
+}
+static void mn_preset_set(int p) {
+    if (mn_preset_now() == MN_NPRESET) mn_custom_file(true);
+    if (p >= MN_NPRESET) { if (!mn_custom_file(false)) return; }
+    else for (const MnPresetKey& k : MN_PRESET) { int v = mn_preset_val(k, p); if (v >= 0) gw_v.*k.f = v; }
+    filtro_var = gw_v.filter; nitidez_var = GW_SHARP[gw_v.sharpness];
+    gw_save();
+}
+static MnRow mn_preset_row() {
+    std::vector<std::string> n = mn_names({{"PSP original", "PSP original"}, {"Enhanced HD", "Mejorado HD"}, {"BT3 style", "Estilo BT3"}});
+    FILE* f = fopen("graphics_custom.cfg", "r");
+    if (f) fclose(f);
+    if (f || mn_preset_now() == MN_NPRESET) n.push_back(mn_s("Custom", "Personalizado"));
+    return mn_val("Graphics preset", "Preajuste gráfico", [] { return mn_preset_now(); }, [](int v) { mn_preset_set(v); }, std::move(n), true);
+}
 static MnRow mn_act(const char* en, const char* es, std::function<void()> act, bool on = true) {
     MnRow r; r.kind = MK_ACTION; r.en = en; r.es = es; r.act = act; r.on = on;
     return r;
@@ -533,6 +587,8 @@ static std::vector<MnRow> mn_page() {
     } else if (mn_sub == 0) {
         std::vector<std::string> scales = {mn_s("Auto", "Auto")};
         for (int i = 1; i <= 4; i++) scales.push_back("x" + std::to_string(i) + " (" + std::to_string(480 * i) + " x " + std::to_string(272 * i) + ")");
+        r.push_back(mn_head("Quick setup", "Ajuste rápido"));
+        r.push_back(mn_preset_row());
         r.push_back(mn_head("Screen", "Pantalla"));
         r.push_back(mn_val("Image fit", "Ajuste de imagen", [] { return modo_vista(); }, [](int v) { vista_var = v; touch_layout.clear(); settings_save(); },
                            lv({{"Black bars", "Bandas negras"}, {"Stretch", "Estirar"}, {"Widen 3D view", "Ampliar vista 3D"}})));
@@ -619,6 +675,7 @@ static const MnDesc MN_DESC[] = {
     {"Reset positions", "Puts every on-screen control back in its original place.", "Devuelve cada control en pantalla a su lugar original."},
     {"Image fit", "How the image fills the screen: black bars keep the original shape, stretch fills it and widen shows more of the 3D scene.", "Cómo llena la imagen la pantalla: bandas negras conserva la forma original, estirar la llena y ampliar muestra más de la escena 3D."},
     {"Widest image", "How wide the widened view gets. Past 16:9 some menus show empty corners.", "Hasta dónde se ensancha la vista ampliada. Más allá de 16:9 algunos menús muestran esquinas vacías."},
+    {"Graphics preset", "Sets the whole look at once: as on the PSP, sharper with more effects, or in the style of BT3. Only changes the Graphics options; Custom brings your own setup back.", "Cambia todo el aspecto de una vez: como en PSP, más nítido y con efectos, o al estilo BT3. Solo cambia las opciones de Gráficos; Personalizado recupera tu configuración."},
     {"Internal resolution", "Resolution the game is drawn at. Higher is sharper but needs a stronger graphics chip.", "Resolución a la que se dibuja el juego. Más alta se ve más nítida pero exige más a la gráfica."},
     {"Antialiasing", "Smooths jagged edges. MSAA is cleaner, FXAA is lighter. Needs GPU rendering.", "Suaviza los bordes dentados. MSAA es más limpio, FXAA es más ligero. Requiere dibujo por GPU."},
     {"Texture filter", "Scales the textures with xBR so they look smoother. Needs GPU rendering.", "Escala las texturas con xBR para que se vean más suaves. Requiere dibujo por GPU."},
