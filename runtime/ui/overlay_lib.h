@@ -827,14 +827,14 @@ static void ol_draw_grid(bool foc, float pulse) {
         return;
     }
     float content = (float)((n + OL_NC - 1) / OL_NC * OL_CS - (OL_CS - OL_CH)), area = (float)(OL_GB - OL_GY);
-    glEnable(GL_SCISSOR_TEST);
-    glScissor((int)(ov_fx + OL_X * ov_fs), (int)(ov_ch - (ov_fy + OL_GB * ov_fs)), (int)((OL_GW + 1) * ov_fs + 1), (int)(area * ov_fs + 1));
+    if (vk_ready()) vk_ui_scissor((int)(ov_fx + OL_X * ov_fs), (int)(ov_fy + OL_GY * ov_fs), (int)((OL_GW + 1) * ov_fs + 1), (int)(area * ov_fs + 1));
+    else { glEnable(GL_SCISSOR_TEST); glScissor((int)(ov_fx + OL_X * ov_fs), (int)(ov_ch - (ov_fy + OL_GB * ov_fs)), (int)((OL_GW + 1) * ov_fs + 1), (int)(area * ov_fs + 1)); }
     for (int i = 0; i < n; i++) {
         float x = OL_X + (i % OL_NC) * (float)(OL_CW + OL_CG), y = OL_GY + (i / OL_NC) * (float)OL_CS - ol_scroll;
         if (y + OL_CH < OL_GY || y > OL_GB) continue;
         ol_draw_card(i, x, y, foc && ol_f == 10 + i, pulse);
     }
-    glDisable(GL_SCISSOR_TEST);
+    if (vk_ready()) vk_ui_scissor_off(); else glDisable(GL_SCISSOR_TEST);
     if (content > area) {
         float sx = OL_X + OL_GW + 4.0f, kh = 24;
         ov_spr(OP_SB_TRACK, sx + 1, (float)OL_GY, 4, (int)area, 0.8f);
@@ -936,8 +936,8 @@ static void ol_draw_pick(bool foc, float pulse) {
     ov_txt(0, 0.38f, ov_s("One of your installed mods, or a .mkpak from any folder.", "Uno de tus mods instalados o un .mkpak de cualquier carpeta."), OL_X, OL_TY + 12.0f, OL_GW, 9, 0, 0x9DB4D6);
     int n = (int)mw_mods.size() + 1;
     float top = 94, area = OL_GB - top, lw = OL_GW - (n * 13 > area ? 10.0f : 0);
-    glEnable(GL_SCISSOR_TEST);
-    glScissor((int)(ov_fx + OL_X * ov_fs), (int)(ov_ch - (ov_fy + OL_GB * ov_fs)), (int)(lw * ov_fs + 1), (int)(area * ov_fs + 1));
+    if (vk_ready()) vk_ui_scissor((int)(ov_fx + OL_X * ov_fs), (int)(ov_fy + top * ov_fs), (int)(lw * ov_fs + 1), (int)(area * ov_fs + 1));
+    else { glEnable(GL_SCISSOR_TEST); glScissor((int)(ov_fx + OL_X * ov_fs), (int)(ov_ch - (ov_fy + OL_GB * ov_fs)), (int)(lw * ov_fs + 1), (int)(area * ov_fs + 1)); }
     for (int k = 0; k < n; k++) {
         float y = top + k * 13.0f - ol_pks;
         if (y + 13 < top || y > OL_GB) continue;
@@ -956,7 +956,7 @@ static void ol_draw_pick(bool foc, float pulse) {
         if (!v.empty()) { float w = ceilf(psp_ui_text_w(0, 0.4f, "v" + v)) + 2; rx -= w; ov_txt(0, 0.4f, "v" + v, rx, y, (int)w + 1, 12, 0, 0x9DB4D6); rx -= 6; }
         ov_txt(0, 0.42f, ol_fit(mw_name(m), 0.42f, rx - OL_X - 12), OL_X + 8.0f, y, (int)(rx - OL_X - 9), 12, 0, on ? 0xFFF379 : 0xFFFFFF);
     }
-    glDisable(GL_SCISSOR_TEST);
+    if (vk_ready()) vk_ui_scissor_off(); else glDisable(GL_SCISSOR_TEST);
     if (n * 13 > area) {
         float sx = OL_X + lw + 4, kh = 24;
         ov_spr(OP_SB_TRACK, sx + 1, top, 4, (int)area, 0.8f);
@@ -1122,10 +1122,10 @@ static void ol_draw_modal() {
         std::vector<std::string> ls = ol_paragraphs(ol_desc_text(), OV_DS, w - 30);
         float top = y + 24, area = h - 32, content = ls.size() * 12.0f;
         ol_fscroll = std::max(0.0f, std::min(ol_fscroll, std::max(0.0f, content - area)));
-        glEnable(GL_SCISSOR_TEST);
-        glScissor((int)(ov_fx + x * ov_fs), (int)(ov_ch - (ov_fy + (top + area) * ov_fs)), (int)(w * ov_fs), (int)(area * ov_fs + 1));
+        if (vk_ready()) vk_ui_scissor((int)(ov_fx + x * ov_fs), (int)(ov_fy + top * ov_fs), (int)(w * ov_fs), (int)(area * ov_fs + 1));
+        else { glEnable(GL_SCISSOR_TEST); glScissor((int)(ov_fx + x * ov_fs), (int)(ov_ch - (ov_fy + (top + area) * ov_fs)), (int)(w * ov_fs), (int)(area * ov_fs + 1)); }
         for (size_t i = 0; i < ls.size(); i++) { float ly = top + i * 12.0f - ol_fscroll; if (ly + 12 >= top && ly <= top + area) ov_txt(0, OV_DS, ls[i], x + 14, ly, (int)w - 28, 12, 0, 0xD8E4F4); }
-        glDisable(GL_SCISSOR_TEST);
+        if (vk_ready()) vk_ui_scissor_off(); else glDisable(GL_SCISSOR_TEST);
         if (content > area) {
             float kh = 24;
             ov_spr(OP_SB_TRACK, x + w - 11, top, 4, (int)area, 0.8f);

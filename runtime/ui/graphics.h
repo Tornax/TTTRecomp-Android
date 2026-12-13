@@ -10,7 +10,7 @@ static const int GW_MSAA[] = {0, 0, 2, 4, 8, 4}, GW_FXAA[] = {0, 1, 0, 0, 0, 1};
 static const int GW_CURSOR_S[] = {0, 1, 3, 5, 10};
 static const int GW_WATER_V[] = {0, 2, 1, 3};   // TTT_WATER: 0 off, 1 full (the old on), 2 BT3, 3 enhanced (BT3 + water shader)
 
-struct GwValues { int size, scale, filter, sharpness, outline, lod, gpu, vsync, fps, floating, bars, charge, discord, names, soft, cel, bolts, water, smooth, bloom, vfxmap, olmode, msaa, texf, mblur, lip, blink, dyncol, sel3d, genr, genq, skipcr, trwait, blastend, glow, camsil, bt3fx, atm, sun, cursor, hud, barsback, bt3cam, trwheel, map3d, genm, textn, celglow, sndw, selv, storm, bubbles, haze, rain, wet, chg2, smotion, impact, fpsc, selentry, selstyle, aclash, kaioken, szrev, szper, szsmash, szpow, afximp, afxol, afxtr, afxmt, bodych; };
+struct GwValues { int size, scale, filter, sharpness, outline, lod, gpu, vsync, fps, floating, bars, charge, discord, names, soft, cel, bolts, water, smooth, bloom, vfxmap, olmode, msaa, texf, mblur, lip, blink, dyncol, sel3d, genr, genq, skipcr, trwait, blastend, glow, camsil, bt3fx, atm, sun, cursor, hud, barsback, bt3cam, trwheel, map3d, genm, textn, celglow, sndw, selv, storm, bubbles, haze, rain, wet, chg2, smotion, impact, fpsc, selentry, selstyle, aclash, kaioken, szrev, szper, szsmash, szpow, afximp, afxol, afxtr, afxmt, bodych, vk; };
 static GwValues gw_v, gw_start, gw_prev;
 static bool gw_loaded = false;   // gw_start read once (this window or the settings menu)
 static int gw_prev_fit = 2; static bool gw_prev_fullscreen = false;
@@ -36,6 +36,11 @@ static void gw_read() {
     gw_v.outline = std::max(0, std::min(3, (int)((b && *b ? atof(b) : 2.0) + 0.5)));
     gw_v.lod = gw_env("TTT_LOD", 4) != 0;
     gw_v.gpu = gw_env("TTT_GLRAST", 1) != 0;
+    {
+        const char* api = getenv("TTT_GFX_API");
+        if (api && *api) gw_v.vk = (api[0] == 'v' || api[0] == 'V' || api[0] == '1') ? 1 : 0;
+        else gw_v.vk = gw_env("TTT_VULKAN", 0) != 0 ? 1 : 0;
+    }
     gw_v.vsync = gw_env("TTT_VSYNC", 0) != 0;
     gw_v.fps = gw_env("TTT_BATTLE_FPS", 30) == 60;
     gw_v.floating = gw_env("TTT_FLOAT", 1) != 0;
@@ -196,7 +201,8 @@ static void gw_save() {
     fprintf(f, "TTT_RAIN=%d\nTTT_WET=%d\nTTT_CHARGE2=%d\n", gw_v.rain, gw_v.wet, gw_v.chg2);
     _putenv_s("TTT_CHARGE2", gw_v.chg2 ? "1" : "0");
     _putenv_s("TTT_RAIN", gw_v.rain ? "1" : "0"); _putenv_s("TTT_WET", gw_v.wet ? "1" : "0");
-    fprintf(f, "TTT_SMOOTH=%d\nTTT_FPS_COUNTER=%d\n", gw_v.smotion, gw_v.fpsc);
+    fprintf(f, "TTT_SMOOTH=%d\nTTT_FPS_COUNTER=%d\nTTT_GFX_API=%s\n", gw_v.smotion, gw_v.fpsc, gw_v.vk ? "vulkan" : "opengl");
+    _putenv_s("TTT_GFX_API", gw_v.vk ? "vulkan" : "opengl");
     _putenv_s("TTT_FPS_COUNTER", std::to_string(gw_v.fpsc).c_str());
     _putenv_s("TTT_SMOOTH", gw_v.smotion == 2 ? "2" : gw_v.smotion ? "1" : "0");
     {   // Impact effects: Off, Shake, Lines + shake, Flash frames + shake
@@ -225,5 +231,5 @@ static int gw_bars_sel() { for (int i = 0; i < gw_bars_n; i++) if (gw_bars_v[i] 
 // settings read only at startup: if they differ from the startup values a restart is needed
 static bool gw_needs_restart() {
     const GwValues& a = gw_v; const GwValues& b = gw_start;
-    return a.size != b.size || a.scale != b.scale || a.outline != b.outline || a.lod != b.lod || a.gpu != b.gpu || a.vsync != b.vsync || a.fps != b.fps || GW_MSAA[a.msaa] != GW_MSAA[b.msaa] || a.texf != b.texf || a.dyncol != b.dyncol || a.sel3d != b.sel3d;
+    return a.size != b.size || a.scale != b.scale || a.outline != b.outline || a.lod != b.lod || a.gpu != b.gpu || a.vk != b.vk || a.vsync != b.vsync || a.fps != b.fps || GW_MSAA[a.msaa] != GW_MSAA[b.msaa] || a.texf != b.texf || a.dyncol != b.dyncol || a.sel3d != b.sel3d;
 }

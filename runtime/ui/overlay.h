@@ -126,6 +126,10 @@ static OvImg ov_slice(const OvImg& s, int W, int H, int l, int t, int r, int b, 
 
 static OvTex ov_upload(const OvImg& im) {
     OvTex t; t.w = im.w; t.h = im.h;
+    if (vk_ready()) {
+        t.t = (GLuint)vk_ui_upload_pm(im.px.data(), im.w, im.h);
+        return t;
+    }
     glGenTextures(1, &t.t);
     glBindTexture(GL_TEXTURE_2D, t.t);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
@@ -232,6 +236,7 @@ static const char* OV_FS =
 static int ov_cw = 1, ov_ch = 1;
 static void ov_quad(GLuint t, float x, float y, float w, float h, uint32_t rgb, float a) {
     float X0 = ov_fx + x * ov_fs, Y0 = ov_fy + y * ov_fs, X1 = X0 + w * ov_fs, Y1 = Y0 + h * ov_fs;
+    if (vk_ready()) { vk_ui_quad_px((uint32_t)t, X0, Y0, X1, Y1, rgb, a); return; }
     glUniform4f(ov_u_r, X0 / ov_cw * 2 - 1, 1 - Y0 / ov_ch * 2, X1 / ov_cw * 2 - 1, 1 - Y1 / ov_ch * 2);
     glUniform4f(ov_u_k, ((rgb >> 16) & 255) / 255.0f, ((rgb >> 8) & 255) / 255.0f, (rgb & 255) / 255.0f, a);
     glBindTexture(GL_TEXTURE_2D, t);
@@ -702,6 +707,7 @@ static std::vector<OvRow> ov_page() {
     } else {
         r.push_back(ov_head("Performance", "Rendimiento"));
         r.push_back(ov_gw("GPU rendering", "Dibujo por GPU", &g.gpu, OFF(), true));
+        r.push_back(ov_gw("Graphics API", "API gráfica", &g.vk, lv({{"OpenGL", "OpenGL"}, {"Vulkan", "Vulkan"}}), true));
         r.push_back(ov_norec(ov_gw("Vertical sync", "Sincronía vertical", &g.vsync, OFF(), true)));
         r.push_back(ov_gw("Frame rate", "Cuadros por segundo", &g.fps, lv({{"30 (original)", "30 (original)"}, {"60 (experimental)", "60 (experimental)"}}), true));
         r.push_back(ov_gw("Smooth motion", "Movimiento suave", &g.smotion, lv({{"Off", "No"}, {"On", "Sí"}, {"On (low latency)", "Sí (baja latencia)"}})));
@@ -786,6 +792,7 @@ static const OvDesc OV_DESC[] = {
     {"Character select style", "Layout of the select. BT3: both sides on one screen. Sparking: map first.", "Diseño de la selección. BT3: ambos lados en una sola pantalla. Sparking: primero el mapa."},
     {"Names as text", "Draws the names in the select screens as text instead of pictures.", "Dibuja los nombres en las pantallas de selección como texto en lugar de imágenes."},
     {"GPU rendering", "Draws the game with the graphics card. Needed by most effects.", "Dibuja el juego con la tarjeta gráfica. La necesitan la mayoría de los efectos."},
+    {"Graphics API", "Graphics API used to draw the game (OpenGL or Vulkan). Changing it requires a restart.", "API gráfica usada para dibujar el juego (OpenGL o Vulkan). Cambiarla requiere reiniciar."},
     {"Vertical sync", "Syncs the image with the monitor to avoid tearing. Not recommended: it still shows problems.", "Sincroniza la imagen con el monitor para evitar cortes. No recomendado: aún presenta problemas."},
     {"FPS counter", "Shows the frames per second in a corner of the screen.", "Muestra los cuadros por segundo en una esquina de la pantalla."},
     {"Benchmark", "Restarts the game and plays a fixed 2 vs 2 battle for 60 s with your settings. The results open in benchmark.txt.", "Reinicia el juego y juega un combate fijo de 2 contra 2 durante 60 s con tus ajustes. Los resultados se abren en benchmark.txt."},
@@ -1179,6 +1186,12 @@ static float ov_prompt(uint32_t code, const char* label, float x, float y) {
 }
 
 static bool ov_gl_begin(int cw, int ch) {
+    if (vk_ready()) {
+        if (!ov_white) ov_white = (GLuint)vk_dummy_white();
+        ov_cw = cw; ov_ch = ch;
+        vk_ui_begin(cw, ch);
+        return true;
+    }
     if (!ov_prog) {
         ov_prog = gl_program(OV_VS, OV_FS);
         if (!ov_prog) return false;
@@ -1218,7 +1231,7 @@ static void fps_draw(int cw, int ch) {
     float x = c == 1 || c == 3 ? M : VW - W - M, y = c <= 2 ? M : VH - H - M;
     ov_txt(0, 0.52f, std::to_string(fps_shown) + " FPS", x, y, (int)W, (int)H, 1, 0xFFFFFF);
     ov_fx = fx; ov_fy = fy; ov_fs = fs;
-    glDisable(GL_BLEND);
+    if (vk_ready()) vk_ui_end(); else glDisable(GL_BLEND);
 }
 
 // GTA style code typed on the main menu with a game loaded: losijue30s unlocks every character and map of that game
@@ -1247,7 +1260,7 @@ static void ck_draw(int cw, int ch) {
     ov_quad(ov_white, 120, 8, 240, 18, 0x000000, 0.6f);
     ov_txt(0, 0.6f, ov_s("Code activated: everything unlocked", "Clave activada: todo desbloqueado"), 120, 8, 240, 18, 1, 0xFFD040);
     ov_fx = fx; ov_fy = fy; ov_fs = fs;
-    glDisable(GL_BLEND);
+    if (vk_ready()) vk_ui_end(); else glDisable(GL_BLEND);
 }
 
 static void ov_draw(int cw, int ch) {
@@ -1303,8 +1316,8 @@ static void ov_draw(int cw, int ch) {
         if (pad) ov_ico(r, OV_PX + OV_PW - OV_SIDE + 3, OV_SY + 0.5f, 11);
     }
     float lx = OV_PX + 10, lw = ov_list_w() - (scroll ? 10 : 0);
-    glEnable(GL_SCISSOR_TEST);
-    glScissor((int)(ov_fx + lx * ov_fs), (int)(ch - (ov_fy + bot * ov_fs)), (int)(lw * ov_fs + 1), (int)(area * ov_fs + 1));
+    if (vk_ready()) vk_ui_scissor((int)(ov_fx + lx * ov_fs), (int)(ov_fy + top * ov_fs), (int)(lw * ov_fs + 1), (int)(area * ov_fs + 1));
+    else { glEnable(GL_SCISSOR_TEST); glScissor((int)(ov_fx + lx * ov_fs), (int)(ch - (ov_fy + bot * ov_fs)), (int)(lw * ov_fs + 1), (int)(area * ov_fs + 1)); }
     for (int r = 0; r < n; r++) {
         float y = top + ys[r] - ov_scroll;
         if (y + ov_rs() < top || y > bot) continue;
@@ -1385,7 +1398,7 @@ static void ov_draw(int cw, int ch) {
         int v = it.get();
         ov_txt(0, OV_TS, v >= 0 && v < (int)it.names.size() ? it.names[v] : "", vx + 12, y, 86, ov_rh(), 1, 0x95F1FF, a);
     }
-    glDisable(GL_SCISSOR_TEST);
+    if (vk_ready()) vk_ui_scissor_off(); else glDisable(GL_SCISSOR_TEST);
     if (scroll) {   // knob at its native size, only its speed changes with the length of the list
         float sx = lx + lw + 4, kh = 24;
         ov_spr(OP_SB_TRACK, sx + 1, (float)top, 4, (int)area, 0.8f);
@@ -1502,7 +1515,7 @@ static void ov_draw(int cw, int ch) {
             ov_txt(0, OV_TS, ol_fit(ov_mopt_txt(ov_opts, it[i]), OV_TS, 124), px0 + 10, y, 130, 15, 1, on ? 0xEF3300 : it[i] == 3 ? 0xFF8A70 : it[i] == 4 ? 0xFFA300 : 0xFFFFFF);
         }
     }
-    glDisable(GL_BLEND);
+    if (vk_ready()) vk_ui_end(); else glDisable(GL_BLEND);
 }
 
 

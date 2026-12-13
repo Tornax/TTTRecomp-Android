@@ -111,6 +111,10 @@ static MnImg mn_slice(const MnImg& s, int W, int H, int l, int t, int r, int b, 
 }
 static MnTex mn_upload(const MnImg& im) {
     MnTex t; t.w = im.w; t.h = im.h;
+    if (vk_ready()) {
+        t.t = (GLuint)vk_ui_upload_pm(im.px.data(), im.w, im.h);
+        return t;
+    }
     glGenTextures(1, &t.t);
     glBindTexture(GL_TEXTURE_2D, t.t);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
@@ -175,8 +179,16 @@ static const char* MN_FS =
     "out vec4 o;\n"
     "void main(){ o = texture(t, uv) * vec4(k.rgb * k.a, k.a); }\n";
 
-// GL state for the menu pieces; the layout is in game pixels over the whole screen (mn_vw x mn_vh, 272 high or more)
+// GL/Vulkan state for the menu pieces; the layout is in game pixels over the whole screen (mn_vw x mn_vh, 272 high or more)
 static bool mn_gl_begin(int cw, int ch) {
+    if (vk_ready()) {
+        if (!mn_white) mn_white = (GLuint)vk_dummy_white();
+        mn_cw = cw; mn_ch = ch;
+        mn_fs = std::max(0.25f, std::min(cw / 480.0f, ch / 272.0f));
+        mn_vw = cw / mn_fs; mn_vh = ch / mn_fs;
+        vk_ui_begin(cw, ch);
+        return true;
+    }
     if (!mn_prog) {
         mn_prog = gl_program(MN_VS, MN_FS);
         if (!mn_prog) return false;
@@ -197,9 +209,13 @@ static bool mn_gl_begin(int cw, int ch) {
     glBindVertexArray(vao_gl);
     return true;
 }
-static void mn_gl_end() { glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST); glUseProgram(prog_gl); }
+static void mn_gl_end() {
+    if (vk_ready()) { vk_ui_end(); return; }
+    glDisable(GL_BLEND); glDisable(GL_SCISSOR_TEST); glUseProgram(prog_gl);
+}
 static void mn_quad(GLuint t, float x, float y, float w, float h, uint32_t rgb, float a) {
     float X0 = x * mn_fs, Y0 = y * mn_fs, X1 = X0 + w * mn_fs, Y1 = Y0 + h * mn_fs;
+    if (vk_ready()) { vk_ui_quad_px((uint32_t)t, X0, Y0, X1, Y1, rgb, a); return; }
     glUniform4f(mn_u_r, X0 / mn_cw * 2 - 1, 1 - Y0 / mn_ch * 2, X1 / mn_cw * 2 - 1, 1 - Y1 / mn_ch * 2);
     glUniform4f(mn_u_k, ((rgb >> 16) & 255) / 255.0f, ((rgb >> 8) & 255) / 255.0f, (rgb & 255) / 255.0f, a);
     glBindTexture(GL_TEXTURE_2D, t);
@@ -652,6 +668,7 @@ static std::vector<MnRow> mn_page() {
     } else {
         r.push_back(mn_head("Performance", "Rendimiento"));
         r.push_back(mn_gw("GPU rendering", "Dibujo por GPU", &g.gpu, OFF(), true));
+        r.push_back(mn_gw("Graphics API", "API gráfica", &g.vk, lv({{"OpenGL", "OpenGL"}, {"Vulkan", "Vulkan"}}), true));
         r.push_back(mn_gw("Frame rate", "Cuadros por segundo", &g.fps, lv({{"30 (original)", "30 (original)"}, {"60 (experimental)", "60 (experimental)"}}), true));
         r.push_back(mn_gw("Smooth motion", "Movimiento suave", &g.smotion, lv({{"Off", "No"}, {"On", "Sí"}, {"On (low latency)", "Sí (baja latencia)"}})));
         r.push_back(mn_gw("FPS counter", "Contador de FPS", &g.fpsc, lv({{"Off", "No"}, {"Top left", "Arriba izquierda"}, {"Top right", "Arriba derecha"}, {"Bottom left", "Abajo izquierda"}, {"Bottom right", "Abajo derecha"}})));
@@ -739,6 +756,7 @@ static const MnDesc MN_DESC[] = {
     {"3D map in select", "Shows the 3D map in the map select.", "Muestra el mapa 3D en la selección de mapa."},
     {"Names as text", "Draws the names in the select screens as text instead of pictures.", "Dibuja los nombres en las pantallas de selección como texto en lugar de imágenes."},
     {"GPU rendering", "Draws the game with the graphics chip. Needed by most effects.", "Dibuja el juego con la gráfica. La necesitan la mayoría de los efectos."},
+    {"Graphics API", "Graphics API used to draw the game (OpenGL or Vulkan). Changing it requires a restart.", "API gráfica usada para dibujar el juego (OpenGL o Vulkan). Cambiarla requiere reiniciar."},
     {"Frame rate", "60 makes the game smoother. Experimental: some actions may still behave differently.", "60 hace el juego más fluido. Experimental: algunas acciones aún pueden comportarse distinto."},
     {"Smooth motion", "Interpolates the movement between frames. Low latency answers faster.", "Interpola el movimiento entre cuadros. Baja latencia responde más rápido."},
     {"FPS counter", "Shows the frames per second in a corner of the screen.", "Muestra los cuadros por segundo en una esquina de la pantalla."},
@@ -1182,8 +1200,8 @@ static void mn_draw_panel() {
         }
     }
     float lx = L.lx, lw = L.lw;
-    glEnable(GL_SCISSOR_TEST);
-    glScissor((int)(lx * mn_fs), (int)(mn_ch - L.bot * mn_fs), (int)(lw * mn_fs + 1), (int)(area * mn_fs + 1));
+    if (vk_ready()) vk_ui_scissor((int)(lx * mn_fs), (int)(L.top * mn_fs), (int)(lw * mn_fs + 1), (int)(area * mn_fs + 1));
+    else { glEnable(GL_SCISSOR_TEST); glScissor((int)(lx * mn_fs), (int)(mn_ch - L.bot * mn_fs), (int)(lw * mn_fs + 1), (int)(area * mn_fs + 1)); }
     for (int r = 0; r < (int)rows.size(); r++) {
         float y = L.top + ys[r] - mn_scroll;
         if (y + MN_RS < L.top || y > L.bot) continue;
@@ -1215,7 +1233,7 @@ static void mn_draw_panel() {
         int v = it.get();
         mn_txt(0, MN_TS, v >= 0 && v < (int)it.names.size() ? it.names[v] : "", vx + 20, y, 124, MN_RH, 1, 0x95F1FF, a);
     }
-    glDisable(GL_SCISSOR_TEST);
+    if (vk_ready()) vk_ui_scissor_off(); else glDisable(GL_SCISSOR_TEST);
     if (scroll) {
         float sx = lx + lw + 4, kh = 26;
         mn_spr(MP_SB_TRACK, sx + 1, L.top, 4, area, 0.8f);

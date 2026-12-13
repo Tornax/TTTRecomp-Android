@@ -1,7 +1,25 @@
 # Pendiente (lista para retomar)
 
-Actualizado: 2026-12-05. Rama `android-port`: commits locales (sin push desde la fase 6). Detalle de cada tema en `PLAN_HILO_GE.md`, `NOTAS.md` y
+Actualizado: 2026-12-10. Rama `android-port`: commits locales (sin push desde la fase 6). Detalle de cada tema en `PLAN_HILO_GE.md`, `NOTAS.md` y
 `ROADMAP_ANDROID.md`. Orden sugerido de arriba abajo.
+
+## 00000000. Vulkan revisado + preajustes gráficos (2026-12-10)
+
+El usuario implementó el backend Vulkan el 9-12 (con Antigravity; `runtime/gpu/vk.h`, `gpu_vk.h`, `ui/window_vk.inc`,
+`tools/compile_vk_shaders.py`). Se elige en Gráficos > Rendimiento > API gráfica (`TTT_GFX_API=vulkan`).
+- Arreglado: imagen lavada con «Reflejo del sol». `ATM_FS` de OpenGL tiene dos ramas `md == 5` (viene del primer commit de
+  upstream), así que el resplandor del sol nunca se ve en OpenGL; Vulkan lo activaba. Ahora los dos se ven igual.
+- Arreglado: franjas en el suelo a x1 (imágenes nuevas sobre memoria reutilizada sin borrar; además la liberación diferida
+  no contaba los comandos aún sin enviar del otro grabador).
+- Arreglado: en Android la swapchain se habría recreado en cada cuadro (`SUBOPTIMAL` por `preTransform` identidad).
+- Arreglado (fallo de upstream): cierre al cargar el plantel, `psp_shared_rel` llenaba su mapa sin candado.
+- Preajustes: fila «Preajuste gráfico» en Gráficos > Pantalla (`MN_PRESET` en `ui/menu_sdl.inc`): PSP original, Mejorado HD,
+  Estilo BT3 y Personalizado (copia en `graphics_custom.cfg`). Solo tocan la pestaña Gráficos.
+- Comparar OpenGL y Vulkan sin ventana: `TTT_NATIVE_EGL=1` / `TTT_NATIVE_VK=1`, `TTT_VK_DUMP_PPM` + `TTT_VK_DUMP_FRAME`
+  (cuadros de combate). Con ventana en Termux:X11: `VK_ICD_FILENAMES=.../freedreno_icd.aarch64.json`.
+- [ ] Teléfono: jugar con Vulkan (rendimiento, volver desde segundo plano) y mandar `run_android.log`.
+- [ ] «Al bajar la resolución desapareció la barra para cambiarla»: sin reproducir en Termux (x1, antes y tras reiniciar).
+- [ ] El instalador (`rt_lib.py`) no se ha probado con los archivos de Vulkan.
 
 ## 0000000. APK de medición de tirones (2026-12-08 noche, APK 22:16)
 

@@ -6488,7 +6488,7 @@ static void alt_paste() {
 }
 
 // asked by the game thread: must not take a GL context there (glr_enabled gives one to every thread that calls it)
-int psp_gpu_split_alt_ok() { if (glr_var < 0) { const char* e = getenv("TTT_GLRAST"); return e && atoi(e) != 0 && gl_ready() ? 1 : 0; } return glr_var > 0 ? 1 : 0; }
+int psp_gpu_split_alt_ok() { if (glr_var < 0) { const char* e = getenv("TTT_GLRAST"); return e && atoi(e) != 0 && (gl_ready() || vk_ready()) ? 1 : 0; } return glr_var > 0 ? 1 : 0; }
 
 // black dividers between the views, drawn when the last view ends and before the HUD
 static void split_bar(float x0, float y0, float x1, float y1) {

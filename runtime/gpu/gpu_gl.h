@@ -10,6 +10,33 @@
 // Enabled with TTT_GLRAST=1. With 0 the software path is untouched.
 
 #if TTT_HAS_GL
+#include "gpu/vk.h"
+#include "gpu/vk_ubo.h"
+
+struct DestGL;
+static void vkr_dest_make(DestGL& d);
+static unsigned vkr_upload_chain(const Chain& c, unsigned reuse, int* aw, int* ah);
+static void vkr_upload_async(Chain& c, int slot);
+static void vkr_tex_apply();
+static void vkr_tex_free(unsigned t);
+static unsigned vkr_palette();
+static void vkr_alpha_keep(bool save);
+static bool vkr_view_copy(uint32_t dir, int width, int x0, int y0, int x1, int y1, bool save);
+static uint32_t vkr_cur_px(int x, int y);
+static uint32_t vkr_m3d_px(int k, int x, int y);
+static void vkr_m3d_copy(int k, int x0, int y0, int x1, int y1, bool cur);
+static bool vkr_m3d_paste(int k, int x0, int y0, int x1, int y1, bool pin);
+static bool vkr_m3d_zoom(int k, int sx0, int sy0, int sx1, int sy1, float px, float py, float z, int ylim);
+static bool vkr_m3d_under(int x0, int y0, int x1, int y1);
+static void vkr_flush_queue();
+static void vkr_bars_back(bool begin);
+static void vkr_fx_late();
+static void vkr_cap_read();
+static void vkr_read(uint32_t dir, int width, int fmt);
+static bool vkr_peek(uint32_t dir, int rows, std::vector<uint32_t>& px, int* w, int* h);
+static void vkr_blank(uint32_t dir);
+static unsigned vkr_twin_tex(uint32_t dir, int* w, int* h);
+static bool vkr_present(uint32_t dir);
 
 // port-side copy of the GL state the passes save and restore (a glGet stalls the driver thread)
 struct GlShadow { uint32_t en = 0; bool vpk = false; GLint vp[4] = {0, 0, 0, 0}; GLboolean cm[4] = {1, 1, 1, 1}; GLboolean dm = 1; GLuint sm = 0xFFFFFFFFu, prog = 0, vao = 0; GLenum at = 0x84C0, df = 0x0201; };
@@ -90,9 +117,11 @@ static bool glr_enabled() {
         const char* e = getenv("TTT_GLRAST");
         glr_var = (e && atoi(e) != 0) ? 1 : 0;
         if (!glr_var) return false;
+        if (vk_ready()) { printf("rasterizado por Vulkan (%s | %s)\n", vk_device_name(), vk_driver_info()); return true; }
         printf("rasterizado por OpenGL (TTT_GLRAST=1)\n");
         if (!gl_ready()) { glr_var = 0; printf("gl: sin contexto, sigo por software\n"); return false; }
     }
+    if (vk_ready()) return glr_var != 0;
     if (gl_hop()) return glr_var != 0;   // decode side with the split: never takes a context (the GL thread has it)
     static thread_local int here = -1;
     if (here < 0) {
@@ -139,10 +168,15 @@ static float glr_aniso_max = 0.0f;
 // F7 cycles 1x, 4x and the card maximum; F6 cycles the LOD bias
 static float glr_aniso() {
     if (glr_aniso_max == 0.0f) {
-        glr_aniso_max = 1.0f;
-        glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &glr_aniso_max);
-        if (glr_aniso_max < 1.0f) glr_aniso_max = 1.0f;
-        printf("gl: mipmaps modo %d, anisotropia maxima de la tarjeta %.0fx\n", glr_mips(), glr_aniso_max);
+        if (vk_ready()) {
+            glr_aniso_max = vk_max_aniso();
+            printf("vk: mipmaps modo %d, anisotropia maxima de la tarjeta %.0fx\n", glr_mips(), glr_aniso_max);
+        } else {
+            glr_aniso_max = 1.0f;
+            glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &glr_aniso_max);
+            if (glr_aniso_max < 1.0f) glr_aniso_max = 1.0f;
+            printf("gl: mipmaps modo %d, anisotropia maxima de la tarjeta %.0fx\n", glr_mips(), glr_aniso_max);
+        }
     }
     int i = psp_window_aniso();
     float v = i == 0 ? 1.0f : (i == 1 ? 4.0f : glr_aniso_max);
@@ -198,7 +232,7 @@ static bool gl_split_on() {
     return gl_split_v > 0;
 }
 static bool gl_hop() { return gl_split_on() && !glq.is_self(); }   // GL work called from another thread: run it on the GL thread
-static void gl_ctx() { static int ok = -1; if (ok < 0) { ok = gl_here() ? 1 : 0; if (!ok) printf("gl: el hilo GL no obtuvo contexto\n"); } }   // GL thread only
+static void gl_ctx() { if (vk_ready()) return; static int ok = -1; if (ok < 0) { ok = gl_here() ? 1 : 0; if (!ok) printf("gl: el hilo GL no obtuvo contexto\n"); } }   // GL thread only
 // GL work the caller waits for (it may read and write the caller's state: the caller is stopped meanwhile)
 template <class F> static void gl_sync(F&& f) {
     if (!gl_hop()) { f(); return; }
@@ -212,7 +246,7 @@ template <class F> static void gl_post(F&& f) {
     if (gl_split_v == 2) glq.wait_idle(PZ_GEW);
 }
 static GLuint gn_pool[128]; static int gn_n = 0;          // texture names handed to the decode side
-static GLuint gl_name_take() { if (!gn_n) gl_sync([] { glGenTextures(128, gn_pool); gn_n = 128; }); return gn_pool[--gn_n]; }
+static GLuint gl_name_take() { if (vk_ready()) return vk_tex_alloc_id(); if (!gn_n) gl_sync([] { glGenTextures(128, gn_pool); gn_n = 128; }); return gn_pool[--gn_n]; }
 static GLuint occ_src = 0; static bool occ_dirty = true;   // soft shadow occupancy map (sh_occ_build): its source target and whether it was drawn into since
 static inline void occ_touch() { if (glr_current && glr_current->tex == occ_src) occ_dirty = true; }
 
@@ -490,7 +524,7 @@ static void glr_dest_make(DestGL& d) {
     glBindFramebuffer(GL_FRAMEBUFFER, glr_current ? dfbo(glr_current) : d.fbo);
     if (t0) psp_stall_note(4, st_us() - t0, (uint32_t)d.w * d.h);
 }
-static void glr_dest_sync(int upto) { while (glr_dest_made < upto) glr_dest_make(glr_dest[glr_dest_made++]); }
+static void glr_dest_sync(int upto) { if (vk_ready()) { while (glr_dest_made < upto) vkr_dest_make(glr_dest[glr_dest_made++]); return; } while (glr_dest_made < upto) glr_dest_make(glr_dest[glr_dest_made++]); }
 static DestGL* glr_find(uint32_t dir, int width, int fmt) {
     for (int i = 0; i < glr_dest_made; i++)
         if (glr_dest[i].dir == dir && glr_dest[i].width == width) return &glr_dest[i];
@@ -697,6 +731,7 @@ static void glr_upload_chain_gl(const Chain& c, GLuint t) {
 }
 // decode side: names the texture and hands the upload over (with the split, on a copy: the cache entry may change first)
 static GLuint glr_upload_chain(const Chain& c, GLuint reuse, int* aw, int* ah) {
+    if (vk_ready()) return vkr_upload_chain(c, reuse, aw, ah);
     GLuint t = reuse;
     if (t && tf_mode() && (c.glw != c.aw[0] || c.glh != c.ah[0])) { glr_tex_free(t, c.glw, c.glh); t = 0; }   // a new size on a texture the GPU may still read stalls the driver: another name instead
     if (!t && tex_pool_on()) t = tex_pool_take(c.aw[0], c.ah[0]);
@@ -731,7 +766,7 @@ static void tex_pool_put(GLuint n, int w, int h) {
     tex_pool.resize(k);
     if (!del.empty()) gl_post([del = std::move(del)] { glDeleteTextures((GLsizei)del.size(), del.data()); });
 }
-static void glr_tex_free(unsigned t, int w, int h) { GLuint g = t; if (!g) return; if (tex_pool_on()) tex_pool_put(g, w, h); else gl_post([g] { glDeleteTextures(1, &g); }); }
+static void glr_tex_free(unsigned t, int w, int h) { if (vk_ready()) { vkr_tex_free(t); return; } GLuint g = t; if (!g) return; if (tex_pool_on()) tex_pool_put(g, w, h); else gl_post([g] { glDeleteTextures(1, &g); }); }
 
 // first use of a texture: the original level goes up at once, mipmaps and the filtered copies are made on a worker
 // and swapped in by the GL thread at the next flush (same texture name, so queued states keep working)
@@ -761,6 +796,7 @@ static void tj_worker() {
     }
 }
 static void glr_upload_async(Chain& c, int slot) {
+    if (vk_ready()) { vkr_upload_async(c, slot); return; }
     PERF(PZ_TEX);
     PERF_N(PC_TEXSUB, 1);
     GLuint t = c.gl;
@@ -792,6 +828,7 @@ static void glr_upload_async(Chain& c, int slot) {
 // decode side, when a flush is packed: finished mip/filter jobs go into their cache entries, and their upload is handed
 // to the GL side in order before the flush that may use them
 static void glr_tex_apply() {
+    if (vk_ready()) { vkr_tex_apply(); return; }
     if (!tj_pending.load(std::memory_order_relaxed)) return;
     PERF_SUB("vaciado: texturas aplicadas");
     std::vector<TexJob*> v;
@@ -840,6 +877,7 @@ static void glr_tex_apply() {
 // driver orphan it while earlier draws still used it (glTexImage2D was 0.26 ms a frame on the GE thread)
 static GLuint glr_pal_pool[16] = {}; static uint32_t glr_pal_h[16] = {}; static int glr_pal_next = 0, glr_pal_last = -1;   // decode side
 static GLuint glr_palette() {
+    if (vk_ready()) return vkr_palette();
     std::array<uint32_t, 256> px;
     for (int i = 0; i < 256; i++) px[i] = clut_entry(i);
     uint32_t h = 2166136261u;
@@ -1307,7 +1345,7 @@ static bool glr_st_litec = false;   // the current state reads a GL target throu
 static int glr_litec_var = -1;
 static bool glr_litec_on() {   // TTT_LITE_CLUT=0: those draws keep the full program
     if (glr_litec_var < 0 || ab_live()) { const char* e = getenv("TTT_LITE_CLUT"); glr_litec_var = e && *e ? atoi(e) : 1; }
-    return glr_litec_var > 0 && glr_litec != 0;
+    return glr_litec_var > 0 && (vk_ready() || glr_litec != 0);
 }
 static void glr_litec_use() {
     static int said = 0; if (said < 1 && glr_litec_n >= 100) { said++; printf("gl: programa ligero con paleta en uso (%ld dibujos)\n", glr_litec_n); }
@@ -1345,7 +1383,7 @@ static BigDraw gq_big[128]; static int gq_big_n = 0;
 static int glr_lite_var = -1;
 static bool glr_lite_on() {
     if (glr_lite_var < 0) { const char* e = getenv("TTT_GPU_LITE"); glr_lite_var = e && *e ? atoi(e) : 1; }
-    return glr_lite_var > 0 && glr_lite != 0;
+    return glr_lite_var > 0 && (vk_ready() || glr_lite != 0);
 }
 static bool glr_lite_keep = false;   // inside the job loop the light program stays bound between draws: glr_state writes by program
 struct UCache { GLuint p = 0; int32_t v[256]; uint8_t k[256]; };
@@ -1595,6 +1633,7 @@ template <int ID, class R, class... A> struct GlgW<ID, R(__stdcall*)(A...)> {
     }
 };
 static void gl_guard_install() {
+    if (vk_ready()) return;
     const char* e = getenv("TTT_GLGUARD"); if (!(e && *e == '1')) return;
     enum { base = __COUNTER__ + 1 };
     int n = 0;
@@ -2388,6 +2427,7 @@ static void ms_paste(DestGL* d, GLuint src, int x0, int y0, int x1, int y1) {
 static GLuint ak_fbo = 0, ak_tex = 0; static int ak_w = 0, ak_h = 0; static bool ak_saved = false;
 static void glr_alpha_keep(bool save) {
     if (gl_hop()) { gl_sync([&] { glr_alpha_keep(save); }); return; }
+    if (vk_ready()) { vkr_alpha_keep(save); return; }
     DestGL* d = glr_current;
     if (!d) { ak_saved = false; return; }
     if (save) {
@@ -2442,6 +2482,7 @@ static int glr_sv_w = 0, glr_sv_h = 0;
 
 static bool glr_view_copy(uint32_t dir, int width, int x0, int y0, int x1, int y1, bool save) {
     if (gl_hop()) { bool r = false; gl_sync([&] { r = glr_view_copy(dir, width, x0, y0, x1, y1, save); }); return r; }
+    if (vk_ready()) return vkr_view_copy(dir, width, x0, y0, x1, y1, save);
     GqZone gqz_(GQ_VIEW);
     DestGL* d = nullptr;
     for (int i = 0; i < glr_dest_made; i++) if (glr_dest[i].dir == dir && glr_dest[i].width == width) d = &glr_dest[i];
@@ -2501,6 +2542,7 @@ static void glr_m3d_pin() {
     if (glr_current && glr_current->w >= 480 * scale_int()) m3_dst = glr_current; }
 static uint32_t glr_cur_px(int x, int y) {   // one pixel of the target being drawn (probe)
     if (gl_hop()) { uint32_t r = 0; gl_sync([&] { r = glr_cur_px(x, y); }); return r; }
+    if (vk_ready()) return vkr_cur_px(x, y);
     uint8_t p[4] = {0, 0, 0, 0};
     DestGL* d = glr_current;
     if (!d) return 0;
@@ -2510,6 +2552,7 @@ static uint32_t glr_cur_px(int x, int y) {   // one pixel of the target being dr
 }
 static uint32_t glr_m3d_px(int k, int x, int y) {   // one pixel of copy k (probe)
     if (gl_hop()) { uint32_t r = 0; gl_sync([&] { r = glr_m3d_px(k, x, y); }); return r; }
+    if (vk_ready()) return vkr_m3d_px(k, x, y);
     uint8_t p[4] = {0, 0, 0, 0};
     if (!m3_fbo[k]) return 0;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, m3_fbo[k]); glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p);
@@ -2518,6 +2561,7 @@ static uint32_t glr_m3d_px(int k, int x, int y) {   // one pixel of copy k (prob
 }
 static void glr_m3d_copy(int k, int x0, int y0, int x1, int y1, bool cur = false) {
     if (gl_hop()) { gl_sync([&] { glr_m3d_copy(k, x0, y0, x1, y1, cur); }); return; }
+    if (vk_ready()) { vkr_m3d_copy(k, x0, y0, x1, y1, cur); return; }
     DestGL* d = cur && glr_current ? glr_current : m3_dst ? m3_dst : glr_current;   // cur: the target being drawn now (the page's own)
     if (cur && d && m3_fbo[2] && (m3_w != d->w || m3_h != d->h)) return;
     if (!d || !glr_m3d_ready(d)) return;
@@ -2534,6 +2578,7 @@ static void glr_m3d_copy(int k, int x0, int y0, int x1, int y1, bool cur = false
 }
 static bool glr_m3d_paste(int k, int x0, int y0, int x1, int y1, bool pin = false) {
     if (gl_hop()) { bool r = false; gl_sync([&] { r = glr_m3d_paste(k, x0, y0, x1, y1, pin); }); return r; }
+    if (vk_ready()) return vkr_m3d_paste(k, x0, y0, x1, y1, pin);
     DestGL* d = pin && m3_dst ? m3_dst : glr_current;
     if (!d || !m3_fbo[k] || m3_w != d->w || m3_h != d->h) return false;
     x0 = std::max(0, x0); y0 = std::max(0, y0); x1 = std::min(d->w, x1); y1 = std::min(d->h, y1);
@@ -2556,6 +2601,7 @@ static const char* MZO_VS = "#version 330 core\nvoid main(){ vec2 p = vec2(float
 static const char* MZO_FS = "#version 330 core\nuniform sampler2D src; uniform vec4 pz; uniform vec4 lim; uniform vec2 isz; out vec4 o; void main(){ vec2 s = clamp(pz.xy + (gl_FragCoord.xy - pz.xy) * pz.z, lim.xy, lim.zw); o = texture(src, s * isz); }\n";
 static bool glr_m3d_zoom(int k, int sx0, int sy0, int sx1, int sy1, float px, float py, float z, int ylim) {
     if (gl_hop()) { bool r = false; gl_sync([&] { r = glr_m3d_zoom(k, sx0, sy0, sx1, sy1, px, py, z, ylim); }); return r; }
+    if (vk_ready()) return vkr_m3d_zoom(k, sx0, sy0, sx1, sy1, px, py, z, ylim);
     DestGL* d = glr_current;
     if (!d || !m3_fbo[k] || m3_w != d->w || m3_h != d->h || z <= 1.0f || sx1 <= sx0 || sy1 <= sy0) return false;
     int x0 = std::max(0, (int)std::floor(px - (px - sx0) * z)), x1 = std::min(d->w, (int)std::ceil(px + (sx1 - px) * z));
@@ -2586,6 +2632,7 @@ static bool glr_m3d_zoom(int k, int sx0, int sy0, int sx1, int sy1, float px, fl
 // the BT3 map phase's 2D image pasted into the panel before its models are drawn: the GL state of the 3D is given back
 static bool glr_m3d_under(int x0, int y0, int x1, int y1) {
     if (gl_hop()) { bool r = false; gl_sync([&] { r = glr_m3d_under(x0, y0, x1, y1); }); return r; }
+    if (vk_ready()) return vkr_m3d_under(x0, y0, x1, y1);
     GlShadow g = gls;
     bool ok = glr_m3d_paste(2, x0, y0, x1, y1, true);
     if (g.vpk) glViewport(g.vp[0], g.vp[1], g.vp[2], g.vp[3]);
@@ -5578,6 +5625,7 @@ static GLuint gr_sh(GLenum ty, const char* src) {
     return s;
 }
 static bool gr_gl() {
+    if (vk_ready()) { gr_ok = 0; return false; }
     if (gr_ok >= 0) return gr_ok > 0;
     gr_ok = 0;
     T_grTfv tfv = (T_grTfv)gl_proc("glTransformFeedbackVaryings"); T_grTexb texb = (T_grTexb)gl_proc("glTexBuffer"); T_grAip aip = (T_grAip)gl_proc("glVertexAttribIPointer");
@@ -5816,6 +5864,7 @@ static inline int gq_cls(const Job& t, const TexState& e, int mainw, bool res) {
     return e.zwrite ? GQ_MAP : GQ_FX3;
 }
 static void glr_flush_queue() {
+    if (vk_ready()) { vkr_flush_queue(); return; }
     GlsFlush glsf_;
     if (glsf_.on) uc_reset();
     GqSpan gqs_;
@@ -6706,6 +6755,7 @@ static bool kk_begin(DestGL* d) {
 }
 static void glr_bars_back(bool begin) {
     if (gl_hop()) { gl_sync([&] { glr_bars_back(begin); }); return; }
+    if (vk_ready()) { vkr_bars_back(begin); return; }
     DestGL* d = glr_current;
     kk_rec = false;
     if (!patch_fx_keep_bars.val || !d || d->width < 480 * scale_int()) { bk_ok = false; kk_ok = false; return; }
@@ -6757,6 +6807,7 @@ static void fx_run(DestGL* d, int mainw, float wave) {
 
 // end of the frame with no HUD draw after the scene (every bar behind the fighters, HUD hidden): the screen effects run here
 static void glr_fx_late() {
+    if (vk_ready()) { vkr_fx_late(); return; }
     struct BkEnd { ~BkEnd() { bk_ok = false; kk_ok = false; kk_rec = false; } } bk_end_;
     DestGL* d = glr_current; int mainw = 480 * scale_int();
     if (!patch_fx_late.val || !d || d->width < mainw || wat_stale >= 30 || wat_done || !wat_3d || wat_split) return;
@@ -6773,6 +6824,7 @@ static void glr_fx_late() {
 // written or a colour other than the key; an optional plain line around the silhouette (TTT_GEN_OUTLINE px at x1, default 0)
 static void glr_cap_read() {
     if (gl_hop()) { gl_sync([&] { glr_cap_read(); }); return; }
+    if (vk_ready()) { vkr_cap_read(); return; }
     DestGL* d = cap_main;
     cap_main = nullptr;
     auto publish = [](std::vector<uint32_t>& o, int w, int h) { std::lock_guard<std::mutex> g(cap_mx); cap_out.swap(o); cap_w = w; cap_h = h; cap_done_tag = cap_tag; cap_ready = true; };
@@ -6834,6 +6886,7 @@ static void glr_cap_read() {
 
 static void glr_read(uint32_t dir, int width, int fmt) {
     if (gl_hop()) { gl_sync([&] { glr_read(dir, width, fmt); }); return; }
+    if (vk_ready()) { vkr_read(dir, width, fmt); return; }
     DestGL* d = nullptr;
     for (int i = 0; i < glr_dest_made; i++) if (glr_dest[i].dir == dir) d = &glr_dest[i];
     if (!d) return;
@@ -6851,6 +6904,7 @@ static void glr_read(uint32_t dir, int width, int fmt) {
 // menu probe: rows (or the whole image) of a finished target, bottom-up RGBA
 static bool glr_peek(uint32_t dir, int rows, std::vector<uint32_t>& px, int* w, int* h) {
     if (gl_hop()) { bool r = false; gl_sync([&] { r = glr_peek(dir, rows, px, w, h); }); return r; }
+    if (vk_ready()) return vkr_peek(dir, rows, px, w, h);
     DestGL* d = nullptr;
     for (int i = 0; i < glr_dest_made; i++) if (glr_dest[i].dir == dir) d = &glr_dest[i];
     if (!d) return false;
@@ -6866,6 +6920,7 @@ static bool glr_peek(uint32_t dir, int rows, std::vector<uint32_t>& px, int* w, 
 // paints a finished target black (port blackout while a scene hop shows a screen that should not be seen)
 static void glr_blank(uint32_t dir) {
     if (gl_hop()) { gl_sync([&] { glr_blank(dir); }); return; }
+    if (vk_ready()) { vkr_blank(dir); return; }
     DestGL* d = nullptr;
     for (int i = 0; i < glr_dest_made; i++) if (glr_dest[i].dir == dir) d = &glr_dest[i];
     if (!d) return;
@@ -6899,6 +6954,7 @@ static void glr_report() {
 
 static unsigned glr_twin_tex(uint32_t dir, int* w, int* h) {
     if (gl_hop()) { unsigned r = 0; gl_sync([&] { r = glr_twin_tex(dir, w, h); }); return r; }
+    if (vk_ready()) return vkr_twin_tex(dir, w, h);
     for (int i = 0; i < glr_dest_made; i++) if (glr_dest[i].dir == dir) { glr_resolve(&glr_dest[i]); *w = glr_dest[i].w; *h = glr_dest[i].h; return glr_dest[i].tex; }
     return 0;
 }
@@ -7149,6 +7205,7 @@ static int gd_mode() {   // TTT_GR_DIRECT: static resident meshes drawn by the r
 }
 std::string psp_gpu_bm(bool reset) {
     if (reset) { for (auto& x : bm_gq_ms) x = 0; bm_gq_worst = 0; bm_gq_n = 0; bm_ts_ms = bm_ts_worst = 0; bm_ts_n = 0; bm_sp_ms = 0; bm_sp_n = 0; psp_window_present_gpu(true); return ""; }
+    if (!bm_gl_name[0] && vk_ready()) snprintf(bm_gl_name, sizeof bm_gl_name, "Vulkan | %s | %s", vk_device_name(), vk_driver_info());
     std::string o = std::string("gl=") + (bm_gl_name[0] ? bm_gl_name : "?") + "\n";
     if (!bm_gq_n) return o + "gpu_n=0\n";
     char b[160]; double t = 0;
@@ -7257,6 +7314,7 @@ static void gq_frame() {
 }
 static bool glr_present(uint32_t dir) {
     if (gl_hop()) { bool r = false; gl_sync([&] { r = glr_present(dir); }); return r; }
+    if (vk_ready()) return vkr_present(dir);
     DestGL* d = nullptr;
     for (int i = 0; i < glr_dest_made; i++) if (glr_dest[i].dir == dir) d = &glr_dest[i];
     if (!d) return false;
@@ -7284,6 +7342,8 @@ static bool glr_present(uint32_t dir) {
     psp_window_present_end();
     return true;
 }
+
+#include "gpu/gpu_vk.h"
 
 #else
 struct SmV { int dst; }; static std::vector<SmV> sm_mv; static double sm_mvsum = 0; static int sm_mode() { return 0; }

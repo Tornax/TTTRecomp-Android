@@ -24,6 +24,10 @@ extern "C" __declspec(dllimport) unsigned __stdcall timeBeginPeriod(unsigned);
 #include <windows.h>
 #define TTT_GL_IMPL
 #include "gpu/gl.h"
+#define TTT_VK_IMPL
+#include "gpu/vk.h"
+#include "gpu/vk_ubo.h"
+#include "ui/window_vk.inc"
 
 // los drivers buscan estos simbolos exportados para asignar la GPU dedicada en equipos hibridos
 extern "C" {
@@ -488,6 +492,37 @@ double psp_window_present_gpu(bool reset) {
 
 static void pintar_gl() {
     lat_swap(true);
+    if (vk_ready()) {
+        int cw = 0, ch = 0;
+        if (!vk_frame_begin(&cw, &ch, true)) { lat_swap(false); return; }
+        cli_w = cw; cli_h = ch;
+        uint32_t fuente = (uint32_t)tex_ext;
+        bool canvas = false;
+        if (fuente && mid_show && tex_mid) fuente = (uint32_t)tex_mid;
+        valla_ext = nullptr;
+        if (!fuente) {
+            canvas = true;
+            tex_w = lien_w; tex_h = lien_h;
+            fuente = vk_win_sw_upload(pixeles, tex_w, tex_h);
+        }
+        int dx, dy, dw, dh;
+        destino_en(cli_w, cli_h, &dx, &dy, &dw, &dh);
+        if (dw >= 1 && dh >= 1) {
+            float su = tex_ext ? ext_su : 1.0f, sv = tex_ext ? ext_sv : 1.0f;
+            int tw = tex_ext ? ext_tw : tex_w, th = tex_ext ? ext_th : tex_h;
+            int busy = busy_now();
+            vk_pres_draw(fuente, tw, th, su, sv, dx, dy, dw, dh, cli_w, cli_h,
+                         filtro_modo(), sharpness(), 0.0f, 1.0f, busy ? 1.0f : 0.0f, canvas);
+            if (busy) busy_dibujar(dx, dy, dw, dh);
+            osk_dibujar(dx, dy, dw, dh);
+            fps_draw(cli_w, cli_h);
+            ck_draw(cli_w, cli_h);
+            ov_draw(cli_w, cli_h);
+        }
+        { PERF(PZ_SWAP); vk_frame_end_and_present(); }
+        lat_swap(false);
+        return;
+    }
     int dx, dy, dw, dh;
     destino(&dx, &dy, &dw, &dh);
     if (dw < 1 || dh < 1) return;
@@ -544,7 +579,7 @@ static BOOL CALLBACK dual_enum(HMONITOR m, HDC, LPRECT r, LPARAM p) {
 }
 
 static void dual_open() {
-    if (!usar_gl) { printf("ventana: la segunda pantalla necesita la presentacion por GL\n"); return; }
+    if (!usar_gl || vk_ready()) { printf("ventana: la segunda pantalla necesita la presentacion por GL\n"); return; }
     DualMon d = {MonitorFromWindow(ventana, MONITOR_DEFAULTTONEAREST), {0, 0, 0, 0}, false};
     EnumDisplayMonitors(nullptr, nullptr, dual_enum, (LPARAM)&d);
     const char* e = getenv("TTT_DUAL_TEST");
@@ -746,6 +781,26 @@ static void osk_pintar_panel(int w, int h, bool cursor) {
 
 static void osk_dibujar(int dx, int dy, int dw, int dh) {
     if (!osk_activo) return;
+    if (vk_ready()) {
+        int pw = dw * 3 / 5, ph = dh * 9 / 40;
+        if (pw < 320) pw = 320;
+        if (ph < 100) ph = 100;
+        bool cursor = ((GetTickCount() / 450) & 1) == 0;
+        char clave[80];
+        snprintf(clave, sizeof(clave), "%s|%d|%dx%d", osk_texto, cursor ? 1 : 0, pw, ph);
+        if (strcmp(clave, osk_dibujado)) {
+            snprintf(osk_dibujado, sizeof(osk_dibujado), "%s", clave);
+            osk_pintar_panel(pw, ph, cursor);
+            uint32_t tid = (uint32_t)tex_osk;
+            vk_win_upload_bgra_pm(&tid, osk_bits, pw, ph);
+            tex_osk = (GLuint)tid;
+        }
+        int px = dx + (dw - pw) / 2, py = dy + (dh - ph) / 2;
+        vk_ui_begin(cli_w, cli_h);
+        vk_ui_quad_px((uint32_t)tex_osk, (float)px, (float)py, (float)(px + pw), (float)(py + ph), 0xFFFFFF, 1.0f);
+        vk_ui_end();
+        return;
+    }
     if (!prog_osk) {
         prog_osk = gl_program(VS_PRES, FS_OSK);
         glGenTextures(1, &tex_osk);
@@ -836,6 +891,25 @@ static void busy_pintar(int w, int h, int kind, int done, int total, bool es) {
     DeleteDC(dc);
 }
 static void busy_dibujar(int dx, int dy, int dw, int dh) {
+    if (vk_ready()) {
+        int pw = std::max(360, dw / 2), ph = std::max(120, dh / 5);
+        int kind = busy_kind.load(), done = busy_done.load(), total = busy_total.load();
+        bool es = psp_window_language() == 3;
+        char clave[96];
+        snprintf(clave, sizeof(clave), "%d|%d|%d|%dx%d|%d", kind, done, total, pw, ph, (int)es);
+        if (busy_hecho != clave) {
+            busy_hecho = clave;
+            busy_pintar(pw, ph, kind, done, total, es);
+            uint32_t tid = (uint32_t)tex_busy;
+            vk_win_upload_bgra_pm(&tid, busy_bits.data(), pw, ph);
+            tex_busy = (GLuint)tid;
+        }
+        int px = dx + (dw - pw) / 2, py = dy + (dh - ph) / 2;
+        vk_ui_begin(cli_w, cli_h);
+        vk_ui_quad_px((uint32_t)tex_busy, (float)px, (float)py, (float)(px + pw), (float)(py + ph), 0xFFFFFF, 1.0f);
+        vk_ui_end();
+        return;
+    }
     if (!prog_osk) prog_osk = gl_program(VS_PRES, FS_OSK);
     if (!prog_osk) return;
     if (!tex_busy) {
@@ -1158,10 +1232,17 @@ bool psp_window_init(int esc) {
     info.bmiHeader.biBitCount = 32;
     info.bmiHeader.biCompression = BI_RGB;
     cli_w = vw; cli_h = vh;
-    {   // TTT_GL=0 vuelve al blit por GDI
+    {   // TTT_GL=0 vuelve al blit por GDI; TTT_GFX_API=vulkan inicia Vulkan con respaldo a OpenGL
         const char* e = getenv("TTT_GL");
-        if (!e || atoi(e) != 0) usar_gl = gl_init(ventana) && gl_recursos();
-        if (usar_gl) escala = psp_scale_refine((const char*)glGetString(GL_VENDOR), (const char*)glGetString(GL_RENDERER));
+        if (!e || atoi(e) != 0) {
+            if (vk_wanted() && vk_init(ventana)) {
+                usar_gl = true;
+                escala = psp_scale_refine(vk_device_name(), vk_device_name());
+            } else {
+                usar_gl = gl_init(ventana) && gl_recursos();
+                if (usar_gl) escala = psp_scale_refine((const char*)glGetString(GL_VENDOR), (const char*)glGetString(GL_RENDERER));
+            }
+        }
         if (!usar_gl) printf("gl: presentacion por GDI\n");
     }
     timeBeginPeriod(1);   // sin esto Sleep redondea a 15.6 ms y el ritmo se queda en 32 fps
@@ -1207,12 +1288,20 @@ void psp_window_wait(volatile bool* done) {
         }
         if (!abierta) _Exit(0);
         if (usar_gl) {
-            RECT rc; GetClientRect(ventana, &rc);
-            glViewport(0, 0, rc.right, rc.bottom);
-            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-            glClear(GL_COLOR_BUFFER_BIT);
-            wait_wheel(rc.right, rc.bottom);
-            gl_swap();
+            if (vk_ready()) {
+                int cw = 0, ch = 0;
+                if (vk_frame_begin(&cw, &ch, true)) {
+                    vk_wait_wheel(cw, ch, (unsigned)GetTickCount());
+                    vk_frame_end_and_present();
+                }
+            } else {
+                RECT rc; GetClientRect(ventana, &rc);
+                glViewport(0, 0, rc.right, rc.bottom);
+                glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+                wait_wheel(rc.right, rc.bottom);
+                gl_swap();
+            }
         }
         Sleep(15);
     }
@@ -1350,7 +1439,7 @@ void psp_window_texture(unsigned t, int tw, int th, int uw, int uh, void* valla)
     tex_ext = (GLuint)t; ext_tw = tw; ext_th = th;
     ext_su = tw ? (float)uw / (float)tw : 1.0f;
     ext_sv = th ? (float)uh / (float)th : 1.0f;
-    if (valla_ext) glDeleteSync(valla_ext);
+    if (valla_ext && !vk_ready()) glDeleteSync(valla_ext);
     valla_ext = (GLsync)valla;
 }
 

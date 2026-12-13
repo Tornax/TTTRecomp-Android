@@ -13,8 +13,15 @@
 #include <condition_variable>
 #define TTT_GL_IMPL
 #include "gpu/gl.h"
-// TTT_NATIVE_EGL: the pbuffer has its own size
-static void gl_drawable(SDL_Window* w, int* a, int* b) { if (ne_on() && ne_w > 0) { *a = ne_w; *b = ne_h; } else SDL_GL_GetDrawableSize(w, a, b); }
+#define TTT_VK_IMPL
+#include "gpu/vk.h"
+#include "gpu/vk_ubo.h"
+#include "ui/window_vk.inc"
+// TTT_NATIVE_EGL: the pbuffer has its own size; Vulkan uses its swapchain/headless drawable
+static void gl_drawable(SDL_Window* w, int* a, int* b) {
+    if (vk_ready()) { vk_drawable(w, a, b); return; }
+    if (ne_on() && ne_w > 0) { *a = ne_w; *b = ne_h; } else SDL_GL_GetDrawableSize(w, a, b);
+}
 
 // ---- getenv with a cache. The runtime reads its TTT_* settings with getenv in hot paths on purpose (the settings menu
 // changes them while the game runs), tens of thousands of times per frame; bionic's getenv compares the name against
@@ -181,7 +188,7 @@ static void mb_apply() {   // with mb_mx held and no present in progress: the ne
     if (!mb_new) return;
     mb_new = false;
     tex_ext = mb_t; ext_tw = mb_tw; ext_th = mb_th; ext_su = mb_su; ext_sv = mb_sv;
-    if (valla_ext) glDeleteSync(valla_ext);
+    if (valla_ext && !vk_ready()) glDeleteSync(valla_ext);
     valla_ext = mb_v; mb_v = nullptr;
     tex_mid = mb_mid; mid_mode = mb_mmode;
 }
@@ -340,6 +347,45 @@ static void dibujar(int cw, int ch, GLuint fuente, bool canvas) {
 
 static bool swap_late = false, swap_pending = false;
 static void pintar_gl() {
+    if (vk_ready()) {
+        if (!psp_gpu_gl_thread()) psp_ge_idle();
+        { std::unique_lock<std::mutex> lk(mb_mx); mb_cv.wait(lk, [] { return !mb_pres; }); mb_apply(); mb_paint = true; }
+        uint32_t fuente = (uint32_t)tex_ext;
+        bool canvas = false;
+        if (fuente && mid_show && tex_mid) fuente = (uint32_t)tex_mid;
+        valla_ext = nullptr;   // single-queue FIFO ordering already sequences GPU submit before window submit
+        int cw = 0, ch = 0;
+        if (!vk_frame_begin(&cw, &ch, true)) {
+            std::lock_guard<std::mutex> g(mb_mx);
+            mb_paint = false; mb_cv.notify_all();
+            return;
+        }
+        cli_w = cw; cli_h = ch;
+        if (!fuente) {
+            canvas = true;
+            tex_w = lien_w; tex_h = lien_h;
+            fuente = vk_win_sw_upload(pixeles, tex_w, tex_h);
+        }
+        int dx, dy, dw, dh;
+        destino_en(cli_w, cli_h, &dx, &dy, &dw, &dh);
+        if (dw >= 1 && dh >= 1) {
+            float su = tex_ext ? ext_su : 1.0f, sv = tex_ext ? ext_sv : 1.0f;
+            int tw = tex_ext ? ext_tw : tex_w, th = tex_ext ? ext_th : tex_h;
+            vk_pres_draw(fuente, tw, th, su, sv, dx, dy, dw, dh, cli_w, cli_h,
+                         filtro_modo(), sharpness(), 0.0f, 1.0f, 0.0f, canvas);
+            mn_draw_all(cli_w, cli_h);
+        }
+        uint64_t serWin = vk_frame_submit();
+        vk_headless_dump_maybe();
+        {
+            std::lock_guard<std::mutex> g(mb_mx);
+            mb_used = (GLsync)(uintptr_t)serWin;
+            mb_paint = false; mb_cv.notify_all();
+        }
+        if (swap_late) { swap_pending = true; return; }
+        { PERF(PZ_SWAP); vk_frame_present(); }
+        return;
+    }
     // the window visits happen every few ms during the game's logic, and the GE thread may be drawing the next frame
     // right then: a repeated or intermediate frame painted over that showed black flashes on Adreno (the cut-scenes at 30).
     // With the GL thread (TTT_GE_SPLIT) the GE thread draws nothing: the mailbox and the fences order a paint against the
@@ -645,7 +691,8 @@ static int touch_hl = -1;   // group highlighted by the controls editor
 // force: drawn even before the first touch (editor); editing: every control at full strength, the dragged group lit
 static void touch_draw_all(int cw, int ch, bool force, bool editing) {
     if (!force && !touch_on()) return;
-    if (!prog_touch) {
+    const bool use_vk = vk_ready();
+    if (!use_vk && !prog_touch) {
         prog_touch = gl_program(VS_TOUCH, FS_TOUCH);
         if (!prog_touch) { tcfg.show = 0; return; }
         u_t_c = glGetUniformLocation(prog_touch, "c"); u_t_r = glGetUniformLocation(prog_touch, "r");
@@ -653,11 +700,13 @@ static void touch_draw_all(int cw, int ch, bool force, bool editing) {
         u_t_sym = glGetUniformLocation(prog_touch, "sym");
     }
     if (touch_layout.empty()) touch_build(cw, ch);
-    glViewport(0, 0, cw, ch);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glUseProgram(prog_touch);
-    glUniform1f(u_t_a, touch_a);
+    if (!use_vk) {
+        glViewport(0, 0, cw, ch);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glUseProgram(prog_touch);
+        glUniform1f(u_t_a, touch_a);
+    }
     uint32_t held = editing ? 0 : botones.load();
     float ka = editing ? 1.6f : tcfg.alpha;
     // only the pixels around each disc are shaded (the shader discards the rest anyway): with the whole screen per disc the
@@ -666,8 +715,9 @@ static void touch_draw_all(int cw, int ch, bool force, bool editing) {
         float hx = r * (sym == 5 ? 1.6f : 1.0f) + 0.004f, hy = r + 0.004f, kx = (float)cw / touch_a, ky = (float)ch;
         glScissor((int)floorf((x - hx) * kx) - 1, (int)floorf((1.0f - y - hy) * ky) - 1, (int)ceilf(2.0f * hx * kx) + 3, (int)ceilf(2.0f * hy * ky) + 3);
     };
-    glEnable(GL_SCISSOR_TEST);
+    if (!use_vk) glEnable(GL_SCISSOR_TEST);
     auto disc = [&](float x, float y, float r, int sym, float cr, float cg, float cb, float al) {
+        if (use_vk) { vk_touch_disc(cw, ch, touch_a, x, y, r, sym, cr, cg, cb, al, ka); return; }
         // a dark shadow first, so the white rings also read over bright menus
         box(x, y, r * 1.05f, sym);   // the shadow is the larger one
         glUniform2f(u_t_c, x, y); glUniform1f(u_t_r, r * 1.05f); glUniform1i(u_t_sym, sym == 5 ? 5 : 0); glUniform4f(u_t_col, 0, 0, 0, std::min(1.0f, 0.3f * ka));
@@ -695,9 +745,11 @@ static void touch_draw_all(int cw, int ch, bool force, bool editing) {
             for (int i = 0; i < 4; i++) disc(b.x + DX[i] * b.r * 0.6f, b.y + DY[i] * b.r * 0.6f, b.r * 0.26f, 0, r, g, bl, (held & D[i]) ? 0.85f : 0.4f);
         } else disc(b.x, b.y, b.r, b.sym, r, g, bl, ((b.bit && (held & b.bit)) || (b.kind == TC_PD && touch_pd_down && !editing)) ? 0.85f : 0.4f);
     }
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_BLEND);
-    glUseProgram(prog_gl);
+    if (!use_vk) {
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_BLEND);
+        glUseProgram(prog_gl);
+    }
     touch_labels(cw, ch, ka);
 }
 
@@ -809,6 +861,7 @@ static bool eventos() {
         // (not while a sign-in waits in the browser: the press that closes the menu would cancel it, net/online.cpp)
         case SDL_APP_WILLENTERBACKGROUND:
         {
+            if (vk_ready()) vk_surface_suspend();
 #ifdef TTT_CURL
             bool fuera = net_account_browser_wait() || lib_browser_wait();   // sign-in in the browser, library picker
 #else
@@ -819,9 +872,10 @@ static bool eventos() {
         }
             break;
         case SDL_APP_DIDENTERFOREGROUND: {
+            if (vk_ready()) vk_surface_resume(ventana);
             int dw = 0, dh = 0;
             gl_drawable(ventana, &dw, &dh);
-            printf("ciclo: de vuelta, superficie %dx%d, contexto %s\n", dw, dh, gl_is_current_main() ? "activo" : "NO ACTIVO");
+            printf("ciclo: de vuelta, superficie %dx%d, contexto %s\n", dw, dh, vk_ready() ? "Vulkan activo" : (gl_is_current_main() ? "activo" : "NO ACTIVO"));
             touch_layout.clear(); fflush(stdout);
             psp_disc_sig_stale();   // files may have changed while away
             break;
@@ -937,24 +991,49 @@ bool psp_window_init(int esc) {
         if (vw > dm.w) { vh = (int)((int64_t)vh * dm.w / vw); vw = dm.w; }
         if (vh > dm.h) { vw = (int)((int64_t)vw * dm.h / vh); vh = dm.h; }
     }
-    gl_attributes();
-    Uint32 fl = (ne_on() ? 0 : SDL_WINDOW_OPENGL) | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;   // TTT_NATIVE_EGL: no GL on the X window
+    bool want_vk = vk_wanted();
+    if (!want_vk) gl_attributes();
+    Uint32 base_fl = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
+    Uint32 fl = base_fl | (want_vk ? (vk_native_headless() ? 0 : SDL_WINDOW_VULKAN) : (ne_on() ? 0 : SDL_WINDOW_OPENGL));
     int px = SDL_WINDOWPOS_CENTERED, py = SDL_WINDOWPOS_CENTERED;
     // Termux builds define __ANDROID__ too, so the choice follows SDL's video driver: the APK (android driver) is always
     // fullscreen; Termux:X11 (x11, no window manager) ignores fullscreen requests and SDL keeps a size the window does not
     // have, so there the window covers the whole X screen from the start (resolution set in the Termux:X11 app)
     const char* vd = SDL_GetCurrentVideoDriver();
     const char* tx = getenv("TTT_TERMUX");
-    if (vd && !strcmp(vd, "android")) fl |= SDL_WINDOW_FULLSCREEN;
+    Uint32 extra_fl = 0;
+    if (vd && !strcmp(vd, "android")) extra_fl |= SDL_WINDOW_FULLSCREEN;
     else if (tx && *tx == '1' && have_dm) {
         vw = dm.w; vh = dm.h; px = 0; py = 0;
-        fl |= SDL_WINDOW_BORDERLESS;
+        extra_fl |= SDL_WINDOW_BORDERLESS;
     }
+    fl |= extra_fl;
     ventana = SDL_CreateWindow("DBZ Tenkaichi Tag Team", px, py, vw, vh, fl);
+    if (!ventana && want_vk) {
+        printf("ventana: SDL_CreateWindow (Vulkan) fallo: %s; reintentando con OpenGL\n", SDL_GetError());
+        want_vk = false;
+        gl_attributes();
+        ventana = SDL_CreateWindow("DBZ Tenkaichi Tag Team", px, py, vw, vh, base_fl | (ne_on() ? 0 : SDL_WINDOW_OPENGL) | extra_fl);
+    }
     if (!ventana) { printf("ventana: SDL_CreateWindow fallo: %s\n", SDL_GetError()); return false; }
-    gl_drawable(ventana, &cli_w, &cli_h);
-    usar_gl = gl_init(ventana) && gl_recursos();
-    if (!usar_gl) { printf("ventana: sin OpenGL utilizable, no hay presentacion\n"); return false; }
+    if (want_vk) {
+        if (vk_init(ventana)) {
+            usar_gl = true;
+            vk_drawable(ventana, &cli_w, &cli_h);
+        } else {
+            printf("ventana: Vulkan no disponible, volviendo a OpenGL\n");
+            fflush(stdout);
+            SDL_DestroyWindow(ventana);
+            gl_attributes();
+            ventana = SDL_CreateWindow("DBZ Tenkaichi Tag Team", px, py, vw, vh, base_fl | (ne_on() ? 0 : SDL_WINDOW_OPENGL) | extra_fl);
+            if (!ventana) { printf("ventana: SDL_CreateWindow (fallback GL) fallo: %s\n", SDL_GetError()); return false; }
+        }
+    }
+    if (!vk_ready()) {
+        gl_drawable(ventana, &cli_w, &cli_h);
+        usar_gl = gl_init(ventana) && gl_recursos();
+        if (!usar_gl) { printf("ventana: sin OpenGL utilizable, no hay presentacion\n"); return false; }
+    }
     {
         const char* e = getenv("TTT_FULLSCREEN");
         if (e && *e == '1') alternar_completa();
@@ -984,6 +1063,16 @@ void psp_window_wait(volatile bool* done) {
     SDL_SetWindowTitle(ventana, "DBZ Tenkaichi Tag Team - Loading...");
     while (!*done) {
         if (!eventos()) _Exit(0);
+        if (vk_ready()) {
+            int cw = 0, ch = 0;
+            if (vk_frame_begin(&cw, &ch, true)) {
+                cli_w = cw; cli_h = ch;
+                vk_wait_wheel(cli_w, cli_h, SDL_GetTicks());
+                vk_frame_end_and_present();
+            }
+            SDL_Delay(15);
+            continue;
+        }
         gl_drawable(ventana, &cli_w, &cli_h);
         glViewport(0, 0, cli_w, cli_h);
         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
@@ -1088,6 +1177,12 @@ void psp_window_paint() {
     swap_late = false;
     if (!swap_pending) return;
     swap_pending = false;
+    if (vk_ready()) {
+        if (psp_hook_release()) { uint64_t t = perf_clock(); vk_frame_present(); perf_swap_par += perf_clock() - t; perf_swap_par_n++; }
+        else { PERF(PZ_SWAP); PERF_SUB("ventana: intercambio"); vk_frame_present(); }
+        ab_tick();
+        return;
+    }
     glFlush();
     if (psp_hook_release()) { uint64_t t = perf_clock(); gl_swap(); perf_swap_par += perf_clock() - t; perf_swap_par_n++; }
     else { PERF(PZ_SWAP); PERF_SUB("ventana: intercambio"); gl_swap(); }
@@ -1116,6 +1211,7 @@ static void paint_body() {
     if (cuadro_nuevo || repite) {
         { static int first = 0; if (cuadro_nuevo && first < 2) psp_boot_mark(first++ ? "segundo cuadro" : "primer cuadro"); }
         if (cuadro_nuevo) { t_rep = raw_clock(); lag_note(); PERF_SUB("ventana: espera al hilo GL"); mb_pull(); mid_begin(); }
+        if (cuadro_nuevo) { uint32_t m = psp_l32(0x08A7D880u); if (m >= 0x08800000u && m < 0x10000000u && psp_l32(m) == 4) win_game_frames++; }   // capture clock: frames of combat
         cuadro_nuevo = false;
         PERF(PZ_PRES);
         PERF_SUB("ventana: pintar");
@@ -1156,7 +1252,7 @@ void psp_window_texture(unsigned t, int tw, int th, int uw, int uh, void* valla)
     mb_t = (GLuint)t; mb_tw = tw; mb_th = th;
     mb_su = tw ? (float)uw / (float)tw : 1.0f;
     mb_sv = th ? (float)uh / (float)th : 1.0f;
-    if (mb_v) glDeleteSync(mb_v);   // a frame published but never painted
+    if (mb_v && !vk_ready()) glDeleteSync(mb_v);   // a frame published but never painted
     mb_v = (GLsync)valla;
     mb_new = true;
 }
