@@ -36,6 +36,8 @@ typedef SDL_Window* TttVkWindow;
 #include <vector>
 #include <string>
 #include <mutex>
+#include <condition_variable>
+#include <chrono>
 #include <atomic>
 #include <algorithm>
 #include <unordered_map>
@@ -496,6 +498,19 @@ static char g_vk_devname[256] = "Vulkan";
 static char g_vk_drvinfo[256] = "";
 static VkPipelineCache g_vk_pcache = VK_NULL_HANDLE;
 
+// Shaders are compiled ahead of time and kept on disk. Measured on an Adreno 830: a new ATM_FS variant takes 65-100 ms to
+// compile and GLR_FS 350 ms; from a loaded VkPipelineCache, under 1 ms. Without this every launch stalled on each effect's
+// first use (OpenGL does not: it precompiles its passes and Android keeps the driver's binaries).
+static uint64_t g_vk_spv_hash = 0xCBF29CE484222325ull;   // FNV-1a of every SPIR-V module: other shaders drop the old file
+static std::condition_variable g_vk_pipe_cv;
+static std::vector<uint64_t> g_vk_pipe_busy;              // shaders (program, spec constants) being compiled right now
+static std::atomic<uint32_t> g_vk_pipe_unsaved{0};
+static std::mutex g_vk_pc_mx;                             // one save at a time (not function-local: it must outlive atexit)
+static size_t g_vk_pc_disk = 0;                           // bytes of driver data in the file: it grows with each new shader
+static std::atomic<bool> g_vk_pc_stopping{false};
+static std::thread* g_vk_pc_thread = nullptr;             // on the heap: a joinable static std::thread aborts at exit
+static thread_local bool g_vk_pc_bg = false;              // set on the prewarm thread
+
 // Swapchain state
 static VkSwapchainKHR g_vk_sc = VK_NULL_HANDLE;
 static VkFormat g_vk_sc_fmt = VK_FORMAT_B8G8R8A8_UNORM;
@@ -735,6 +750,8 @@ static bool vk_build_progs() {
         VkProgObj& p = g_vk_progs[id];
         p.vs = vk_make_sm(vs, vsSz);
         p.fs = vk_make_sm(fs, fsSz);
+        for (size_t i = 0; i < vsSz / 4; i++) g_vk_spv_hash = (g_vk_spv_hash ^ vs[i]) * 0x100000001B3ull;
+        for (size_t i = 0; i < fsSz / 4; i++) g_vk_spv_hash = (g_vk_spv_hash ^ fs[i]) * 0x100000001B3ull;
         if (!p.vs || !p.fs) { printf("vk: fallo creando modulo shader %d\n", (int)id); return false; }
         p.hasUbo = hasUbo;
         std::vector<VkDescriptorSetLayoutBinding> b;
@@ -1088,6 +1105,75 @@ void vk_drawable(TttVkWindow win, int* w, int* h) {
 #endif
 }
 
+// ---- Pipeline cache file: our header (size, shader hash, checksum) and the driver's data ----
+static const uint32_t VK_PC_MAGIC = 0x31435054u;   // "TPC1"
+struct VkPcHead { uint32_t magic, size; uint64_t spv, sum; };
+
+static uint64_t vk_pc_sum(const uint8_t* p, size_t n) {
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 0x100000001B3ull;
+    return h;
+}
+
+static const char* vk_pc_path() {   // TTT_VK_PCACHE=0: no file; =path: another one
+    const char* e = getenv("TTT_VK_PCACHE");
+    if (e && !strcmp(e, "0")) return nullptr;
+    return e && *e ? e : "vk_pipeline_cache.bin";   // in the game's working folder, next to graphics.cfg
+}
+
+static void vk_pc_load() {
+    std::vector<uint8_t> d;
+    const char* path = vk_pc_path();
+    if (FILE* f = path ? fopen(path, "rb") : nullptr) {
+        VkPcHead h{};
+        if (fread(&h, 1, sizeof h, f) == sizeof h && h.magic == VK_PC_MAGIC && h.spv == g_vk_spv_hash && h.size >= 32 && h.size < (64u << 20)) {
+            d.resize(h.size);
+            if (fread(d.data(), 1, h.size, f) != h.size || vk_pc_sum(d.data(), d.size()) != h.sum) d.clear();
+        }
+        fclose(f);
+    }
+    if (d.size() >= 32) {   // the driver's header: data from another GPU or driver version is left out
+        uint32_t v[4];
+        memcpy(v, d.data(), 16);
+        if (v[1] != 1u || v[2] != g_vk_props.vendorID || v[3] != g_vk_props.deviceID || memcmp(d.data() + 16, g_vk_props.pipelineCacheUUID, 16)) d.clear();
+    }
+    VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    pcci.initialDataSize = d.size();
+    pcci.pInitialData = d.empty() ? nullptr : d.data();
+    if (vkf::vkCreatePipelineCache(g_vk_dev, &pcci, nullptr, &g_vk_pcache) != VK_SUCCESS) {
+        pcci.initialDataSize = 0; pcci.pInitialData = nullptr; d.clear();
+        vkf::vkCreatePipelineCache(g_vk_dev, &pcci, nullptr, &g_vk_pcache);
+    }
+    g_vk_pc_disk = d.size();
+    if (d.empty()) printf("vk: cache de pipelines nueva\n");
+    else printf("vk: cache de pipelines cargada (%zu KB)\n", d.size() / 1024);
+}
+
+static void vk_pc_save() {
+    std::lock_guard<std::mutex> lk(g_vk_pc_mx);
+    const char* path = vk_pc_path();
+    uint32_t n = g_vk_pipe_unsaved.exchange(0);
+    if (!path || !n || !g_vk_pcache) return;
+    size_t sz = 0;
+    if (vkf::vkGetPipelineCacheData(g_vk_dev, g_vk_pcache, &sz, nullptr) != VK_SUCCESS || !sz) return;
+    if (sz == g_vk_pc_disk) return;   // only new states of shaders already in the file
+    std::vector<uint8_t> d(sz);
+    if (vkf::vkGetPipelineCacheData(g_vk_dev, g_vk_pcache, &sz, d.data()) != VK_SUCCESS) { g_vk_pipe_unsaved += n; return; }   // it grew meanwhile
+    VkPcHead h{VK_PC_MAGIC, (uint32_t)sz, g_vk_spv_hash, vk_pc_sum(d.data(), sz)};
+    std::string tmp = std::string(path) + ".tmp";   // whole file or none: the app can be killed at any time
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (!f) return;
+    bool ok = fwrite(&h, 1, sizeof h, f) == sizeof h && fwrite(d.data(), 1, sz, f) == sz;
+    ok = fclose(f) == 0 && ok;
+#ifdef _WIN32
+    if (ok) remove(path);
+#endif
+    if (ok && rename(tmp.c_str(), path) == 0) { g_vk_pc_disk = sz; printf("vk: cache de pipelines guardada (%zu KB)\n", sz / 1024); }
+}
+
+static void vk_pc_start();
+static void vk_pc_stop();
+
 bool vk_init(TttVkWindow win) {
     g_vk_win = win;
     g_vk_headless = vk_native_headless();
@@ -1268,10 +1354,6 @@ bool vk_init(TttVkWindow win) {
 
     vkf::vkGetDeviceQueue(g_vk_dev, g_vk_qfam, 0, &g_vk_queue);
 
-    // Pipeline cache
-    VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-    vkf::vkCreatePipelineCache(g_vk_dev, &pcci, nullptr, &g_vk_pcache);
-
     // Semaphores for swapchain sync
     for (int i = 0; i < VK_INFLIGHT; i++) {
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
@@ -1283,7 +1365,9 @@ bool vk_init(TttVkWindow win) {
     if (!vk_rec_init(g_vk_rec_gpu, 12ull << 20, 24ull << 20, 32ull << 20)) return false;
     if (!vk_rec_init(g_vk_rec_win,  4ull << 20,  4ull << 20, 16ull << 20)) return false;
 
+    g_vk_spv_hash = 0xCBF29CE484222325ull;
     if (!vk_build_progs()) return false;
+    vk_pc_load();   // after the shader modules: the file is tied to their hash
     vk_make_dummies();
 
     int dw = 1280, dh = 720;
@@ -1306,12 +1390,14 @@ bool vk_init(TttVkWindow win) {
         g_vk_depth_fmt == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" : "D32S8");
     fflush(stdout);
     g_vk_ok = true;
+    vk_pc_start();
     return true;
 }
 
 void vk_shutdown() {
     if (!g_vk_ok) return;
     g_vk_ok = false;
+    vk_pc_stop();
     vk_wait_idle();
     vk_destroy_swapchain();
     if (g_vk_surf) { vkf::vkDestroySurfaceKHR(g_vk_inst, g_vk_surf, nullptr); g_vk_surf = VK_NULL_HANDLE; }
@@ -1320,6 +1406,7 @@ void vk_shutdown() {
 
 void vk_surface_suspend() {
     if (!g_vk_ok || g_vk_headless) return;
+    vk_pc_save();   // Android may kill the app while it is in the background
     vk_wait_idle();
     vk_destroy_swapchain();
     if (g_vk_surf) { vkf::vkDestroySurfaceKHR(g_vk_inst, g_vk_surf, nullptr); g_vk_surf = VK_NULL_HANDLE; }
@@ -1984,11 +2071,7 @@ static VkBlendFactor vk_safe_bf(uint8_t f) {
     return bf;
 }
 
-VkPipeline vk_pipe_get(const VkPipeKey& k, VkRenderPass rp) {
-    std::lock_guard<std::mutex> lk(g_vk_cache_mx);
-    auto it = g_vk_pipes.find(k);
-    if (it != g_vk_pipes.end()) return it->second;
-
+static VkPipeline vk_pipe_build(const VkPipeKey& k, VkRenderPass rp) {
     const VkProgObj& prog = g_vk_progs[k.prog];
     // Specialization constants (up to 8 bool constants for ATM_FS bits 0..7)
     VkSpecializationMapEntry specEntries[8];
@@ -2132,8 +2215,102 @@ VkPipeline vk_pipe_get(const VkPipeKey& k, VkRenderPass rp) {
     VkPipeline pipe = VK_NULL_HANDLE;
     VkResult res = vkf::vkCreateGraphicsPipelines(g_vk_dev, g_vk_pcache, 1, &pci, nullptr, &pipe);
     if (res != VK_SUCCESS) { printf("vk: vkCreateGraphicsPipelines fallo (%d) prog=%d\n", (int)res, (int)k.prog); return VK_NULL_HANDLE; }
-    g_vk_pipes[k] = pipe;
     return pipe;
+}
+
+VkPipeline vk_pipe_get(const VkPipeKey& k, VkRenderPass rp) {
+    const uint64_t shader = ((uint64_t)k.prog << 32) | k.specMask;
+    std::chrono::steady_clock::time_point t0;
+    {
+        std::unique_lock<std::mutex> lk(g_vk_cache_mx);
+        auto it = g_vk_pipes.find(k);
+        if (it != g_vk_pipes.end()) return it->second;
+        t0 = std::chrono::steady_clock::now();
+        // another thread is compiling this shader: wait for it, the driver then builds this state from the cache
+        while (std::find(g_vk_pipe_busy.begin(), g_vk_pipe_busy.end(), shader) != g_vk_pipe_busy.end()) {
+            g_vk_pipe_cv.wait(lk);
+            it = g_vk_pipes.find(k);
+            if (it != g_vk_pipes.end()) return it->second;
+        }
+        g_vk_pipe_busy.push_back(shader);
+    }
+    // without the lock: the other threads keep drawing with the pipelines they already have
+    VkPipeline pipe;
+    if (g_vk_pc_bg) pipe = vk_pipe_build(k, rp);
+    else { PERF_SUB("vk: compilar shader"); pipe = vk_pipe_build(k, rp); }
+    {
+        std::lock_guard<std::mutex> lk(g_vk_cache_mx);
+        g_vk_pipe_busy.erase(std::find(g_vk_pipe_busy.begin(), g_vk_pipe_busy.end(), shader));
+        if (pipe) g_vk_pipes[k] = pipe;
+    }
+    g_vk_pipe_cv.notify_all();
+    if (pipe) g_vk_pipe_unsaved++;
+    if (!g_vk_pc_bg) {
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        static std::atomic<int> logs{0};
+        if (ms > 4.0 && logs++ < 60) printf("vk: shader compilado durante el juego en %.0f ms (programa %d, variante %u)\n", ms, (int)k.prog, k.specMask);
+    }
+    return pipe;
+}
+
+// ---- Background prewarm: every shader and every atmosphere variant, then save what the game adds later ----
+static void vk_pc_run() {
+    g_vk_pc_bg = true;
+    struct P { VkProgId prog; uint8_t vtx, col, dep; uint32_t spec; };
+    std::vector<P> list;
+    auto add = [&](VkProgId p, uint8_t col, uint8_t dep = VKF_NONE, uint8_t vtx = VKV_NONE, uint32_t spec = 0) { list.push_back({p, vtx, col, dep, spec}); };
+    // the menus need these first
+    for (VkProgId p : {VKP_GLR_FULL, VKP_GLR_LITE, VKP_GLR_LITEC}) add(p, VKF_RGBA8, VKF_DEPTH, VKV_GE);
+    for (VkProgId p : {VKP_PRES, VKP_UI, VKP_TOUCH}) add(p, (uint8_t)g_vk_sc_fmt_id);
+    // then the passes of a fight
+    add(VKP_ATM, VKF_RGBA8);
+    for (VkProgId p : {VKP_WAT, VKP_FXC, VKP_FX_BLOOM, VKP_AFX, VKP_AFX_CAP, VKP_CDK, VKP_OL, VKP_COPY, VKP_RS, VKP_BARS0, VKP_BARS1, VKP_MZO, VKP_FXAA, VKP_SM_WARP, VKP_SM_WARP_MS}) add(p, VKF_RGBA8);
+    add(VKP_RS_DEP, VKF_NONE, VKF_DEPTH);
+    add(VKP_OCC, VKF_R8);
+    add(VKP_PF, VKF_R8);
+    add(VKP_KK, VKF_RGBA16F);
+    add(VKP_WSE, VKF_RGBA8, VKF_NONE, VKV_WSE);
+    add(VKP_PB, VKF_RGBA8, VKF_DEPTH, VKV_PB);
+    add(VKP_SM_MOT, VKF_RGBA16F, VKF_DEPTH, VKV_SM);
+    // atmosphere variants (1 water, 2 rain, 4 pan blur, 8 haze, 16 flames, 32 flare): the ones a fight switches mid-way first
+    for (uint32_t map : {0u, 8u, 1u, 9u, 2u, 10u, 3u, 11u})
+        for (uint32_t fx : {16u, 32u, 48u, 4u, 20u, 36u, 52u, 0u})
+            add(VKP_ATM, VKF_RGBA8, VKF_NONE, VKV_NONE, map | fx);
+
+    const char* e = getenv("TTT_VK_PREWARM");
+    if (!(e && *e == '0')) {
+        auto t0 = std::chrono::steady_clock::now();
+        int n = 0;
+        for (const P& p : list) {
+            if (g_vk_pc_stopping.load()) return;
+            VkRpKey r{};
+            r.colorFmt = p.col; r.depthFmt = p.dep; r.samples = 1;
+            VkPipeKey k{};
+            k.prog = (uint16_t)p.prog; k.vtxType = p.vtx; k.colorFmt = p.col; k.depthFmt = p.dep; k.specMask = p.spec;
+            if (vk_pipe_get(k, vk_rp_get(r)) && (++n & 15) == 0) vk_pc_save();
+        }
+        printf("vk: %d shaders preparados en segundo plano en %.0f ms\n", n, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        vk_pc_save();
+        fflush(stdout);
+    }
+    while (!g_vk_pc_stopping.load()) {
+        uint32_t seen = g_vk_pipe_unsaved.load();
+        for (int i = 0; i < 10 && !g_vk_pc_stopping.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (seen && seen == g_vk_pipe_unsaved.load()) vk_pc_save();   // a second without new ones
+    }
+}
+
+static void vk_pc_stop() {
+    g_vk_pc_stopping = true;
+    if (g_vk_pc_thread && g_vk_pc_thread->joinable()) g_vk_pc_thread->join();
+    g_vk_pc_thread = nullptr;
+    vk_pc_save();
+}
+
+static void vk_pc_start() {
+    g_vk_pc_stopping = false;
+    g_vk_pc_thread = new std::thread(vk_pc_run);
+    atexit(vk_pc_stop);   // before the static maps the thread uses are destroyed
 }
 
 VkDescriptorSet vk_desc_bind(VkRec& r, VkProgId progId, const uint32_t* texIds, int nTex, VkDeviceSize uboSize, uint32_t uboDynOff, VkBuffer uboBuf) {
