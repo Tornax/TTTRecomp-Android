@@ -43,6 +43,7 @@ int net_online_status(int* err, char* id);
 void net_online_stop();
 bool net_online_ranked();
 int net_online_rank_mode();
+int net_online_room_mode();
 int net_online_rank_free(int res, int team, int np);
 int net_online_rank_surv(int waves, int np);
 void net_online_ranking_refresh(int board);

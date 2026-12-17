@@ -1361,9 +1361,9 @@ static void mo_page_tick(uint32_t pg, int i) {
     }
     // ranked: the team step of page 1 (56_38 screen +0x31C: step, frames left) ends at once; the game's own timeout
     // path then keeps the room order teams (A rows 0-1, B rows 2-3) and moves to the character select
-    if (i == 1 && net_online_ranked()) {
+    if (i == 1 && (net_online_ranked() || pd_room_is_pd())) {
         uint32_t scr = psp_l32(pg + 8), step = scr >= 0x08800000u && scr < 0x10000000u ? scr + 0x31C : 0;
-        if (step && psp_l32(step) == 1 && (int32_t)psp_l32(step + 4) > 0) { psp_s32(step + 4, 0); printf("menu: pagina 1, clasificatoria: pantalla de equipos omitida (equipos por orden de sala)\n"); }
+        if (step && psp_l32(step) == 1 && (int32_t)psp_l32(step + 4) > 0) { psp_s32(step + 4, 0); printf("menu: pagina 1, %s: pantalla de equipos omitida (equipos por orden de sala)\n", net_online_ranked() ? "clasificatoria" : "batalla PD"); }
         if (step && psp_l32(scr + 0x2F8) == 11 && (int32_t)psp_l32(scr + 0x314) < 0x3B) psp_s32(scr + 0x314, 0x3B);
     }
     if (i != 2) rs_run_end(i == mo_pg_last ? "pagina" : "pagina nueva");
