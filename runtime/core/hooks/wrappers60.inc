@@ -373,6 +373,7 @@ static int rs_lost(const RsLife& v) {
     bool alive[2] = {};
     int cnt[2] = {};
     for (int k = 0; k < v.n; k++) { cnt[v.team[k]]++; if (v.life[k] > 0) alive[v.team[k]] = true; }
+    for (int t = 0; t < 2; t++) if (cnt[t] && pd_net_alive(t)) alive[t] = true;
     return cnt[0] && cnt[1] && alive[0] != alive[1] ? (alive[0] ? 1 : 0) : -1;
 }
 static const char* rs_lives(const RsLife& v) {
@@ -534,7 +535,7 @@ static bool pl_net() { return ld_on; }
 // item 81 step 10: port commands inside the lockstep input. Bits 26..31 of the buttons are no PSP button: each own entry carries one
 // nibble (bit 31 first nibble of a message, bit 30 valid, 26..29 data); they are taken out of raw pad k before 0x08819FA0 converts
 // it, the same lockstep frame on every machine, so the commands are applied in step everywhere
-static const int NC_LEN[16] = {0, 4, 1, 7, 8, 1, 8};   // data nibbles after the type nibble (1 test counter, 2 select style, 3 select choice, 4 select map, 5 select exit, 6 select choice for a COM row)
+static const int NC_LEN[16] = {0, 4, 1, 7, 8, 1, 8, 2, 10, 1};   // data nibbles after the type nibble (1 test counter, 2 select style, 3 select choice, 4 select map, 5 select exit, 6 select choice for a COM row, 7 PD request, 8 PD bench member, 9 TTT camera key)
 static std::deque<uint8_t> nc_out;   // 0x10 = first nibble
 static uint8_t nc_msg[4][24];
 static int nc_n[4] = {-1, -1, -1, -1};
@@ -578,6 +579,8 @@ static void nc_apply(int k, int type, const uint8_t* d) {
     static int logs = 0;
     if (type == 1 && logs++ < 60) printf("net: comando de prueba %d del jugador %d aplicado en el cuadro %u\n", d[0] << 12 | d[1] << 8 | d[2] << 4 | d[3], k + 1, ld_cur);
     if (type >= 2 && type <= 6) sm_net_cmd(k, type, d, ld_cur);
+    if (type == 7 || type == 8) pd_net_cmd(k, type, d, ld_cur);
+    if (type == 9) bc_net_cmd(k, d[0], ld_cur);
 }
 // 52b: a blast node lives its blast_params time after its hits and the attacker stays in the launch loop until the node's
 // destructor calls 0x08894ACC. Hits are counted on the victim side (0x0892424C, hit info +0x70 node, +0x74 attack); when
@@ -812,6 +815,12 @@ static bool ld_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
         if ((int32_t)f < 0) return true;
         memcpy(psp_p(s), psp_p(e), 16);
         psp_s32(s + 8, nc_put((int32_t)f, psp_l32(s + 8)));
+        if (sn_okp) {   // the confirm mask is in menu bits (0x089C7008): back to the raw PSP button the entry carries
+            static const uint32_t MB[5][2] = {{0x100, 0x2000}, {0x200, 0x4000}, {0x400, 0x1000}, {0x800, 0x8000}, {0x1000, 0x8}};
+            uint32_t m = psp_l32(0x08A793D4u), r = 0;
+            for (const auto& b : MB) if (m & b[0]) r |= b[1];
+            sn_okp = 0; psp_s32(s + 8, psp_l32(s + 8) | r);
+        }
         ld_tag[k][f & (LD_RING - 1)] = LD_LOCAL;
         ld_me = (int32_t)k;
         if ((int32_t)f > ld_own) ld_own = (int32_t)f;
@@ -2015,11 +2024,15 @@ static void psp_wrap_body(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
     if (dir == 0x088566C4u) { rs_result(c); orig(c); return; }
     if (dir == 0x08819FA0u) { nc_take(c.r[4]); orig(c); return; }
     if ((dir == 0x0881A140u || dir == 0x08905008u) && ws_wrap(dir, c, orig)) return;
+    if (dir == 0x0881158Cu && pd_net_keep(c.r[31])) return;
+    if (dir == 0x088115B0u && pd_net_on() && (ws_phase == 13 || ws_phase == 14)) return;   // never left: nothing to resume
     if ((dir == 0x088174ACu || dir == 0x088174FCu || dir == 0x08816E24u) && ld_wrap(dir, c, orig)) return;
     if (dir == 0x0883EE74u && ai_text(c)) return;
     if (dir == 0x0883EE74u && c.r[31] == 0x089F23E0u && kai_window_name(c)) return;
     if (dir == 0x0883EE74u && mv_wrap(c, orig)) return;
     if (dir == 0x0883EE74u && mpn_wrap(dir, c, orig)) return;
+    if (dir == 0x0883EE74u && lan_text(c)) return;
+    if ((dir == 0x08AB2DB4u || dir == 0x08AB26ACu || dir == 0x08AB0DDCu || dir == 0x08AA9124u) && lan_wrap(dir, c, orig)) return;
     if (dir == 0x0882FFA4u || dir == 0x08830274u || dir == 0x089D2828u) mpm_pak(dir, c);
     if (dir == 0x088404D8u && ro_bind(c, orig)) return;
     if (costume_wrap(dir, c, orig)) return;

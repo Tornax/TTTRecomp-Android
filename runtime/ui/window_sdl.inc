@@ -168,6 +168,16 @@ static void destino(int* dx, int* dy, int* dw, int* dh) { destino_en(cli_w, cli_
 
 // ---- presentation: the frame (renderer texture or software canvas) drawn as one triangle over the window
 static GLuint tex_gl = 0, prog_gl = 0, vao_gl = 0;
+static GLuint prog_cr0 = 0, prog_cr1 = 0, prog_bil = 0;
+static GLint u_cr0_sc = -1, u_cr0_it = -1, u_cr0_mx = -1;
+static GLint u_cr1_sc = -1, u_cr1_it = -1, u_cr1_mx = -1, u_cr1_d = -1, u_cr1_n = -1;
+static GLint u_bil_sc = -1, u_bil_it = -1, u_bil_mx = -1, u_bil_d = -1, u_bil_n = -1;
+static bool opt_pres_on() {
+    static int abv = -1, v = -1;
+    if (abv < 0) { const char* e = getenv("TTT_AB"); abv = e && *e ? 1 : 0; }
+    if (v < 0 || abv) { const char* e = getenv("TTT_OPT_PRES"); v = e && *e ? atoi(e) : 1; }
+    return v > 0;
+}
 static int tex_w = 0, tex_h = 0, filtro_var = -1;
 static GLuint tex_ext = 0;
 static float ext_su = 1.0f, ext_sv = 1.0f;
@@ -273,6 +283,83 @@ static const char* FS_PRES =
     "  salida = vec4(clamp(c, 0.0, 1.0), 1.0);\n"
     "}\n";
 
+static const char* FS_PRES_CR0 =
+    "#version 330 core\n"
+    "in vec2 uv;\n"
+    "uniform sampler2D lienzo;\n"
+    "uniform vec2 tc_scale;\n"
+    "uniform vec2 inv_tex;\n"
+    "uniform vec2 tc_max;\n"
+    "out mediump vec4 salida;\n"
+    "void main(){\n"
+    "  vec2 tc = uv * tc_scale;\n"
+    "  vec2 p = tc - 0.5; vec2 f = fract(p); vec2 b = floor(p) + 0.5;\n"
+    "  vec2 w0 = f*(-0.5 + f*(1.0 - 0.5*f)), w1 = 1.0 + f*f*(-2.5 + 1.5*f), w2 = f*(0.5 + f*(2.0 - 1.5*f)), w3 = f*f*(-0.5 + 0.5*f);\n"
+    "  vec2 w12 = w1 + w2;\n"
+    "  vec2 u0 = clamp(b - 1.0, vec2(0.5), tc_max) * inv_tex;\n"
+    "  vec2 u12 = clamp(b + w2 / w12, vec2(0.5), tc_max) * inv_tex;\n"
+    "  vec2 u3 = clamp(b + 2.0, vec2(0.5), tc_max) * inv_tex;\n"
+    "  mediump vec2 mw0 = w0, mw12 = w12, mw3 = w3;\n"
+    "  mediump vec3 c = (texture(lienzo, vec2(u0.x, u0.y)).rgb*mw0.x + texture(lienzo, vec2(u12.x, u0.y)).rgb*mw12.x + texture(lienzo, vec2(u3.x, u0.y)).rgb*mw3.x)*mw0.y\n"
+    "                 + (texture(lienzo, vec2(u0.x, u12.y)).rgb*mw0.x + texture(lienzo, vec2(u12.x, u12.y)).rgb*mw12.x + texture(lienzo, vec2(u3.x, u12.y)).rgb*mw3.x)*mw12.y\n"
+    "                 + (texture(lienzo, vec2(u0.x, u3.y)).rgb*mw0.x + texture(lienzo, vec2(u12.x, u3.y)).rgb*mw12.x + texture(lienzo, vec2(u3.x, u3.y)).rgb*mw3.x)*mw3.y;\n"
+    "  salida = vec4(clamp(c, 0.0, 1.0), 1.0);\n"
+    "}\n";
+
+static const char* FS_PRES_CR1 =
+    "#version 330 core\n"
+    "in vec2 uv;\n"
+    "uniform sampler2D lienzo;\n"
+    "uniform vec2 tc_scale;\n"
+    "uniform vec2 inv_tex;\n"
+    "uniform vec2 tc_max;\n"
+    "uniform vec2 sharp_d;\n"
+    "uniform mediump float nitidez;\n"
+    "out mediump vec4 salida;\n"
+    "void main(){\n"
+    "  vec2 tc = uv * tc_scale;\n"
+    "  vec2 p = tc - 0.5; vec2 f = fract(p); vec2 b = floor(p) + 0.5;\n"
+    "  vec2 w0 = f*(-0.5 + f*(1.0 - 0.5*f)), w1 = 1.0 + f*f*(-2.5 + 1.5*f), w2 = f*(0.5 + f*(2.0 - 1.5*f)), w3 = f*f*(-0.5 + 0.5*f);\n"
+    "  vec2 w12 = w1 + w2;\n"
+    "  vec2 u0 = clamp(b - 1.0, vec2(0.5), tc_max) * inv_tex;\n"
+    "  vec2 u12 = clamp(b + w2 / w12, vec2(0.5), tc_max) * inv_tex;\n"
+    "  vec2 u3 = clamp(b + 2.0, vec2(0.5), tc_max) * inv_tex;\n"
+    "  mediump vec2 mw0 = w0, mw12 = w12, mw3 = w3;\n"
+    "  mediump vec3 c = (texture(lienzo, vec2(u0.x, u0.y)).rgb*mw0.x + texture(lienzo, vec2(u12.x, u0.y)).rgb*mw12.x + texture(lienzo, vec2(u3.x, u0.y)).rgb*mw3.x)*mw0.y\n"
+    "                 + (texture(lienzo, vec2(u0.x, u12.y)).rgb*mw0.x + texture(lienzo, vec2(u12.x, u12.y)).rgb*mw12.x + texture(lienzo, vec2(u3.x, u12.y)).rgb*mw3.x)*mw12.y\n"
+    "                 + (texture(lienzo, vec2(u0.x, u3.y)).rgb*mw0.x + texture(lienzo, vec2(u12.x, u3.y)).rgb*mw12.x + texture(lienzo, vec2(u3.x, u3.y)).rgb*mw3.x)*mw3.y;\n"
+    "  vec2 sm = clamp(tc - sharp_d, vec2(0.5), tc_max) * inv_tex;\n"
+    "  vec2 sp = clamp(tc + sharp_d, vec2(0.5), tc_max) * inv_tex;\n"
+    "  vec2 sc = clamp(tc, vec2(0.5), tc_max) * inv_tex;\n"
+    "  mediump vec3 n = (texture(lienzo, vec2(sp.x, sc.y)).rgb + texture(lienzo, vec2(sm.x, sc.y)).rgb\n"
+    "                  + texture(lienzo, vec2(sc.x, sp.y)).rgb + texture(lienzo, vec2(sc.x, sm.y)).rgb) * 0.25;\n"
+    "  salida = vec4(clamp(c + (c - n) * nitidez, 0.0, 1.0), 1.0);\n"
+    "}\n";
+
+static const char* FS_PRES_BIL =
+    "#version 330 core\n"
+    "in vec2 uv;\n"
+    "uniform sampler2D lienzo;\n"
+    "uniform vec2 tc_scale;\n"
+    "uniform vec2 inv_tex;\n"
+    "uniform vec2 tc_max;\n"
+    "uniform vec2 sharp_d;\n"
+    "uniform mediump float nitidez;\n"
+    "out mediump vec4 salida;\n"
+    "void main(){\n"
+    "  vec2 tc = uv * tc_scale;\n"
+    "  mediump vec3 c = texture(lienzo, tc * inv_tex).rgb;\n"
+    "  if (nitidez > 0.0) {\n"
+    "    vec2 sm = clamp(tc - sharp_d, vec2(0.5), tc_max) * inv_tex;\n"
+    "    vec2 sp = clamp(tc + sharp_d, vec2(0.5), tc_max) * inv_tex;\n"
+    "    vec2 sc = clamp(tc, vec2(0.5), tc_max) * inv_tex;\n"
+    "    mediump vec3 n = (texture(lienzo, vec2(sp.x, sc.y)).rgb + texture(lienzo, vec2(sm.x, sc.y)).rgb\n"
+    "                    + texture(lienzo, vec2(sc.x, sp.y)).rgb + texture(lienzo, vec2(sc.x, sm.y)).rgb) * 0.25;\n"
+    "    c = clamp(c + (c - n) * nitidez, 0.0, 1.0);\n"
+    "  }\n"
+    "  salida = vec4(c, 1.0);\n"
+    "}\n";
+
 static bool gl_recursos() {
     prog_gl = gl_program(VS_PRES, FS_PRES);
     if (!prog_gl) return false;
@@ -296,6 +383,13 @@ static bool gl_recursos() {
     glUniform1f(u_velo, 0.0f);
     glUniform2f(u_escuv, 1.0f, 1.0f);
     glUniform2f(u_tramo, 0.0f, 1.0f);
+    prog_cr0 = gl_program(VS_PRES, FS_PRES_CR0);
+    if (prog_cr0) { glUseProgram(prog_cr0); glUniform1i(glGetUniformLocation(prog_cr0, "lienzo"), 0); u_cr0_sc = glGetUniformLocation(prog_cr0, "tc_scale"); u_cr0_it = glGetUniformLocation(prog_cr0, "inv_tex"); u_cr0_mx = glGetUniformLocation(prog_cr0, "tc_max"); }
+    prog_cr1 = gl_program(VS_PRES, FS_PRES_CR1);
+    if (prog_cr1) { glUseProgram(prog_cr1); glUniform1i(glGetUniformLocation(prog_cr1, "lienzo"), 0); u_cr1_sc = glGetUniformLocation(prog_cr1, "tc_scale"); u_cr1_it = glGetUniformLocation(prog_cr1, "inv_tex"); u_cr1_mx = glGetUniformLocation(prog_cr1, "tc_max"); u_cr1_d = glGetUniformLocation(prog_cr1, "sharp_d"); u_cr1_n = glGetUniformLocation(prog_cr1, "nitidez"); }
+    prog_bil = gl_program(VS_PRES, FS_PRES_BIL);
+    if (prog_bil) { glUseProgram(prog_bil); glUniform1i(glGetUniformLocation(prog_bil, "lienzo"), 0); u_bil_sc = glGetUniformLocation(prog_bil, "tc_scale"); u_bil_it = glGetUniformLocation(prog_bil, "inv_tex"); u_bil_mx = glGetUniformLocation(prog_bil, "tc_max"); u_bil_d = glGetUniformLocation(prog_bil, "sharp_d"); u_bil_n = glGetUniformLocation(prog_bil, "nitidez"); }
+    glUseProgram(prog_gl);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_BLEND);
     glDisable(GL_CULL_FACE);
@@ -321,17 +415,44 @@ static void dibujar(int cw, int ch, GLuint fuente, bool canvas) {
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     glViewport(dx, ch - dy - dh, dw, dh);
-    glUseProgram(prog_gl);
     float su = tex_ext ? ext_su : 1.0f, sv = tex_ext ? ext_sv : 1.0f;
     float tw = tex_ext ? (float)ext_tw : (float)tex_w, th = tex_ext ? (float)ext_th : (float)tex_h;
-    glUniform2f(u_escuv, su, sv);
-    glUniform2f(u_tamtex, tw, th);
-    glUniform2f(u_tramo, 0.0f, 1.0f);
-    glUniform2f(u_razon, su * tw / (float)dw, sv * th / (float)dh);
-    glUniform1f(u_nitidez, sharpness());
-    glUniform1i(u_modo, filtro_modo());
-    glUniform1f(u_velo, 0.0f);
-    glUniform1i(u_bgr, canvas ? 1 : 0);
+    float rx = su * tw / (float)dw, ry = sv * th / (float)dh;
+    float nit = sharpness();
+    int fm = filtro_modo();
+    bool fast_ok = opt_pres_on() && !canvas && tw > 0.0f && th > 0.0f;
+    if (fast_ok && fm < 2 && prog_bil) {
+        glUseProgram(prog_bil);
+        glUniform2f(u_bil_sc, su * tw, sv * th);
+        glUniform2f(u_bil_it, 1.0f / tw, 1.0f / th);
+        glUniform2f(u_bil_mx, su * tw - 0.5f, sv * th - 0.5f);
+        glUniform2f(u_bil_d, std::max(rx, 1.0f), std::max(ry, 1.0f));
+        glUniform1f(u_bil_n, nit);
+    } else if (fast_ok && fm >= 2 && rx <= 1.25f && ry <= 1.25f && (nit > 0.0f ? prog_cr1 : prog_cr0)) {
+        if (nit > 0.0f) {
+            glUseProgram(prog_cr1);
+            glUniform2f(u_cr1_sc, su * tw, sv * th);
+            glUniform2f(u_cr1_it, 1.0f / tw, 1.0f / th);
+            glUniform2f(u_cr1_mx, su * tw - 0.5f, sv * th - 0.5f);
+            glUniform2f(u_cr1_d, std::max(rx, 1.0f), std::max(ry, 1.0f));
+            glUniform1f(u_cr1_n, nit);
+        } else {
+            glUseProgram(prog_cr0);
+            glUniform2f(u_cr0_sc, su * tw, sv * th);
+            glUniform2f(u_cr0_it, 1.0f / tw, 1.0f / th);
+            glUniform2f(u_cr0_mx, su * tw - 0.5f, sv * th - 0.5f);
+        }
+    } else {
+        glUseProgram(prog_gl);
+        glUniform2f(u_escuv, su, sv);
+        glUniform2f(u_tamtex, tw, th);
+        glUniform2f(u_tramo, 0.0f, 1.0f);
+        glUniform2f(u_razon, rx, ry);
+        glUniform1f(u_nitidez, nit);
+        glUniform1i(u_modo, fm);
+        glUniform1f(u_velo, 0.0f);
+        glUniform1i(u_bgr, canvas ? 1 : 0);
+    }
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, fuente);
     if (tex_ext) {
@@ -342,6 +463,27 @@ static void dibujar(int cw, int ch, GLuint fuente, bool canvas) {
     }
     glBindVertexArray(vao_gl);
     glDrawArrays(GL_TRIANGLES, 0, 3);
+    if (const char* dp = getenv("TTT_GL_DUMP_PPM")) {
+        static int gl_dc = 0, gl_done = 0;
+        const char* df = getenv("TTT_GL_DUMP_FRAME");
+        int target = df && *df ? atoi(df) : 300;
+        if (!gl_done && ++gl_dc == target && dw > 0 && dh > 0) {
+            gl_done = 1;
+            std::vector<uint8_t> px((size_t)dw * dh * 4);
+            glReadPixels(dx, ch - dy - dh, dw, dh, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            if (FILE* f = fopen(dp, "wb")) {
+                fprintf(f, "P6\n%d %d\n255\n", dw, dh);
+                std::vector<uint8_t> row((size_t)dw * 3);
+                for (int y = dh - 1; y >= 0; y--) {
+                    const uint8_t* s = px.data() + (size_t)y * dw * 4;
+                    for (int x = 0; x < dw; x++) { row[3 * x] = s[4 * x]; row[3 * x + 1] = s[4 * x + 1]; row[3 * x + 2] = s[4 * x + 2]; }
+                    fwrite(row.data(), 1, row.size(), f);
+                }
+                fclose(f);
+                printf("gl: captura PPM %dx%d guardada en %s (cuadro %d)\n", dw, dh, dp, gl_dc);
+            }
+        }
+    }
     mn_draw_all(cw, ch);
 }
 

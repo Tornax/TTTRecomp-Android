@@ -431,9 +431,43 @@ static bool bc_net() { uint32_t m = psp_l32(0x08B48A28u); return m >= 11 && m <=
 
 // TTT camera: the same keys, side at +0x4D8 while locked on and the distance (+0x4CC, Options' three values 3..5); its pose feeds movement (+0x474),
 // so in network battles both stay as the game set them
+// network: the local fighter's keys leave as command 9 (1 left, 2 right, 3 distance) and every machine applies them to that
+// player's fighter at the same lockstep frame, so the pose that feeds movement stays equal everywhere
+static void bc_net_keys(uint32_t cb) {
+    static int prev = 0, rep = 0;
+    if ((int)psp_l32(cb + 0x2C) != local_slot_cache || !pl_net()) return;
+    int k = psp_input_cam(0);
+    uint8_t d[1] = {0};
+    if ((k & 4) && !(prev & 4)) d[0] = 3;
+    else if ((k & 3) && (!(prev & 3) || ++rep >= 10)) { rep = 0; d[0] = k & 1 ? 1 : 2; }
+    prev = k;
+    if (d[0]) nc_send(9, d);
+}
+static void bc_net_cmd(int k, int code, uint32_t f) {
+    uint32_t tb = psp_l32(0x08A7DBC8u), b = bc_ok(tb) ? psp_l32(tb + 4) : 0, n = bc_ok(tb) ? psp_l32(tb) : 0;
+    if (bc_on || !bc_ok(b) || n > 8) return;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t cb = b + 0x1A90u * i, t = psp_l32(cb + 4), m = psp_l32(cb + 8);
+        if (!psp_l32(cb + 0xC) || t > 1 || m > 1 || (int32_t)psp_l32(0x08B48E84u + 8 * t + 4 * m) != k || !entity_of(cb)) continue;
+        static int logs = 0;
+        if (code == 3) {
+            uint32_t v = psp_l32(cb + 0x4CC), pf = psp_l32(0x08A7F708u), p = v > 5 ? 0 : (v % 3 + 1) % 3;
+            psp_s32(cb + 0x4CC, (v < 3 ? 0 : 3) + p);
+            psp_s32(0x08B48A54u + 4u * t, 3 + p);
+            if ((int)psp_l32(cb + 0x2C) == local_slot_cache && bc_ok(pf)) { psp_s8(pf + 0x52C6, 3 + p); bc_save_byte(pf, 0x52C6); }
+            if (logs++ < 40) printf("cam: red: distancia TTT %u del jugador %d en el cuadro %u\n", p + 1, k + 1, f);
+        } else if ((code == 1 || code == 2) && bc_f(cb, 5)) {
+            float lim = bc_slim(cb);
+            ef(cb + 0x4D8, code == 1 ? -lim : lim);
+            if (logs++ < 40) printf("cam: red: lado %s del jugador %d en el cuadro %u\n", code == 1 ? "izquierdo" : "derecho", k + 1, f);
+        }
+        return;
+    }
+}
 static void bc_ttt(uint32_t cb) {
     uint32_t slot = psp_l32(cb + 0x2C);
     if (slot >= 8 || !entity_of(cb)) return;
+    if (bc_net()) { bc_net_keys(cb); return; }
     int pk = lmp_player(psp_l32(cb + 4), psp_l32(cb + 8));
     if (pk < 0) return;
     ChrCamS& s = bc_st[slot];

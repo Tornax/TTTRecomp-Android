@@ -102,7 +102,7 @@ static bool sm_fin(int k) { const SmSide& d = sm.s[k]; return d.st == SM_DONE &&
 // lockstep frame through the state 4 callback (ready byte + room), as a customize confirm; from the room on the game runs as is
 struct SnCmd { int k, t; uint8_t d[8]; };
 static uint32_t sn_xw = 0;   // the select the local player left
-struct SnState { bool on = false, sent = false, room = false, cus = true, com = false, hide = false, drawn = false, map = false, msent = false, mdone = false, d1 = false, mph = false, ex = false, gone = false; uint32_t w = 0, f = 0, hv = 0; float ext = 0; std::chrono::steady_clock::time_point t0; int me = -1, mapv = 0, mtry = 0, lk = 0, exy = 1, csent = 0, sty[4] = {-1, -1, -1, -1}, logs = 0, ls[4][8] = {}; std::vector<SnCmd> q; };
+struct SnState { bool pdgo = false, aout = false, on = false, sent = false, room = false, cus = true, com = false, hide = false, drawn = false, map = false, msent = false, mdone = false, d1 = false, mph = false, ex = false, gone = false; uint32_t w = 0, f = 0, hv = 0; float ext = 0; std::chrono::steady_clock::time_point t0; int me = -1, mapv = 0, mtry = 0, lk = 0, exy = 1, csent = 0, sty[4] = {-1, -1, -1, -1}, logs = 0, ls[4][8] = {}; std::vector<SnCmd> q; };
 static SnState sn;
 static bool sn_wr = false;
 static bool pl_net();
@@ -558,10 +558,10 @@ static bool sm_pd_mc(Ctx& c, int k, bool ok, bool bk, bool L, bool R, bool st) {
     else if (bk && P.n) { sm_pd_remove(c, k); P.fin = P.n > 0; P.cur = std::min(P.cur, std::min(P.n, 4)); mpm_sfx(c, 1, 0); }
     return true;
 }
-static bool sm_pd_on(uint32_t w, const int* cnt) { return pd_choice == 1 && pd_menu_on() && cnt[0] == 1 && cnt[1] == 1 && !sm_surv(w) && !(sn.on && sn.w == w) && !lmp_cfg_on; }
+static bool sm_pd_on(uint32_t w, const int* cnt) { return pd_choice == 1 && pd_menu_on() && cnt[0] == 1 && cnt[1] == 1 && !sm_surv(w) && (!(sn.on && sn.w == w) || pd_nroom) && !lmp_cfg_on; }
 static void sm_pd_begin(bool ret) {   // Back from the map or a new select after a PD battle keeps both teams (BT3 reopens the last strip); Sparking starts with one member
     if (!sm_pdm) { sm_pd_kept = false; return; }
-    bool sz = sm_style() == 2, keep = ret || (sm_pd_kept && sm_pt[0].n && sm_pt[1].n);
+    bool sz = sm_style() == 2, keep = !(sn.on && sn.w == sm.w) && (ret || (sm_pd_kept && sm_pt[0].n && sm_pt[1].n));
     for (int k = 0; k < sm.n; k++) {
         SmSide& d = sm.s[k];
         SmPd& P = sm_pt[d.team & 1];
@@ -1120,12 +1120,13 @@ static void mc_input(Ctx& c) {
         if (--mc.lock > 0 || ((psp_l32(pad + 0x2C) | edge) & km)) { mc.lock = std::max(mc.lock, 1); return; }
         mc.lock = 0;
     }
-    bool all = !sn.on;   // net: no Start hold, the choice goes as a command (sn_frame)
-    for (int k = 0; k < sm.n; k++) if (!sm_fin(k)) all = false;
+    bool all = !sn.on || (sm_pdm && !sn.sent && !sn.pdgo);   // net: no Start hold, the choice goes as a command (sn_frame); net PD: the hold closes my team
+    for (int k = 0; k < sm.n; k++) if (sn_mine(k) && !sm_fin(k)) all = false;
     if (all != mc.all) { mc.all = all; mc.rel = false; mc.ht = -1; if (all) printf("sel81: sparking: todos listos, mantener Start\n"); }
     if (all) {
-        if (!(held0 & 0x1000)) { mc.rel = true; mc.ht = -1; }
+        if (!((sn.on ? psp_l32(pad + 0x2C) : held0) & 0x1000)) { mc.rel = true; mc.ht = -1; }
         else if (mc.rel && mc.ht < 0) mc.ht = sm_now;
+        if (sn.on && mc.ht >= 0 && sm_now - mc.ht >= 60) { mc.ht = -1; mpm_sfx(c, 1, 6); sn.pdgo = true; printf("sel81: red: pd: Start mantenido, equipo cerrado (cuadro %u)\n", sn.f); return; }
         if (mc.ht >= 0 && sm_now - mc.ht >= 60) { mc.ht = -1; mpm_sfx(c, 1, 6); printf("sel81: sparking: Start mantenido, empieza\n"); mc.go = sm_now; mc.gv = psp_l32(0x08A78E14u); mc.d3 = sc_ready(); sm_finish(c); return; }
     }
     if ((raw0 & 0x300) && sm.n > 1 && !sn.on) {   // L / R, only J1: the active slot
@@ -1203,6 +1204,9 @@ static void sn_end(const char* why, uint32_t w = 0) {
 static void sn_begin(Ctx& c, uint32_t w, uint32_t drv) {
     if (sm_masked) { if (sm.w == w) sm_mask(w, false); else sm_masked = false; }   // a session the lockstep ended without sn_end (the other player left)
     sn = SnState(); sn.on = true; sn.w = w; sm.w = w; sn.t0 = std::chrono::steady_clock::now();
+    pd_nroom = pd_room_is_pd(); pd_choice = pd_nroom ? 1 : 0;
+    for (int t = 0; t < 2; t++) { pd_sel_n[t] = 0; pd_sel_m0[t] = -1; for (int i = 0; i < 5; i++) pd_sel_mi[t][i] = -1; }
+    if (pd_nroom) printf("sel81: red: sala de batalla PD\n");
     int rows[2][2], cnt[2], act = 0;
     bool fit = sm_rows(w, rows, cnt);
     for (int r = 0; r < 4; r++) {
@@ -1328,7 +1332,36 @@ static void sn_leave(Ctx& c, uint32_t w) {   // host: the game's stage select ta
     if (sm_gp(g) && (int)psp_l32(g + 0x48) != -1) mpm_call(c, 0x089D161Cu, g);
     printf("sel81: red: el anfitrion pasa a la seleccion de escenario del juego (cuadro %u)\n", sn.f);
 }
+static void sn_pd_send() {   // net PD: my team's members (command 8) before my choice; every machine fills the benches at the same frame
+    int own = sn_side(sn.me);
+    if (!sm_pdm || own < 0) return;
+    int t = sm.s[own].team & 1;
+    const SmPd& P = sm_pt[t];
+    if (P.n) sm_pd_put(sm.s[own], P.m[0]);
+    for (int i = 0; i < P.n; i++) {
+        const SmSide& m = P.m[i];
+        bool rd = sm_random(m.pos) && m.rp >= 0;
+        const RosterCell& cl = sm_cell(rd ? m.rp : m.pos);
+        int f = rd ? m.rf : m.form, mi = cl.ids[f < cl.n ? f : 0], sys = std::max(0, s3d_sys_of_menu(mi)), col = rd ? 0 : m.col;
+        uint8_t d[10] = {(uint8_t)t, (uint8_t)i, (uint8_t)P.n, (uint8_t)(sys >> 8 & 15), (uint8_t)(sys >> 4 & 15), (uint8_t)(sys & 15), (uint8_t)(col & 15), (uint8_t)(mi >> 8 & 15), (uint8_t)(mi >> 4 & 15), (uint8_t)(mi & 15)};
+        nc_send(8, d);
+    }
+    printf("sel81: red: pd: equipo %d de %d miembros enviado en el cuadro %u\n", t, P.n, sn.f);
+}
+static int sn_okp = 0;   // net PD: one confirm press into the own lockstep buttons (the room's OK after the team was closed)
+static bool sn_all_ok(uint32_t w, int me) {   // my row waits on the overview's "¿OK?" and every other human row has chosen (waiting or already confirmed)
+    for (int r = 0; r < 4; r++) {
+        uint32_t q = sm_cu(w, r), row = sm_row(w, r);
+        if (!psp_l32(row + 0x44) || psp_l32(row + 0x4C)) continue;
+        if (!sm_gp(q)) return false;
+        int st = (int)psp_l32(q + 0x78), nx = (int)psp_l32(q + 0x7C);
+        if (r == me) { if (st != 5 || nx != 5 || (int)psp_l32(q + 0x8C + 4 * 5) != 4) return false; }
+        else if (!(st == 5 && (nx == 5 || nx == -1)) && !(st == -1 && nx == -1)) return false;
+    }
+    return true;
+}
 static void sn_send_all(bool room) {   // my COM rows first (once), then my own row: the game starts the room when the humans are ready
+    sn_pd_send();
     for (int i = 0; i <= sm.n; i++) {
         int k = i < sm.n ? sm.ord[i] : sn_side(sn.me);
         if (k < 0 || !sn_mine(k) || sm.s[k].st != SM_DONE) continue;
@@ -1353,6 +1386,14 @@ static void sn_frame(Ctx& c, uint32_t w, uint32_t drv) {   // once per lockstep 
     cq.swap(sn.q);
     for (const SnCmd& m : cq) { if (!sn.on) break; if (m.t == 4) sn_apply_map(m); else if (m.t == 5) sn_exit(c, m.k); else sn_apply(c, m); }
     if (!sn.on || sn.w != w || sn.gone) return;
+    if (sn.aout) {   // the rows only passed through -1 (time up): the host is on the stage page after all
+        int hq = (int)psp_l32(sm_cu(w, 0) + 0x7C);
+        if (hq >= 7 && hq <= 11) {
+            sn.aout = false; sn.mdone = false;
+            printf("sel81: red: el anfitrion llega al escenario tras salir las filas (cuadro %u, mapa %s)\n", sn.f, sn.map ? "ya aplicado" : sn.msent ? "enviado" : "sin elegir");
+            if (sn.me == 0 && !sn.msent && sn.sty[0] == 1 && sm.w == w) { sm.on = false; sn.mph = true; mp_open(c, sm_cu(w, 0)); }
+        }
+    }
     sn_stage(c, w);
     sn_log_rows(w);
     if (sn.f == 600) for (int r = 0; r < 4; r++) if (sn.sty[r] < 0) printf("aviso: red: el jugador %d no anuncio su menu (version distinta?)\n", r + 1);
@@ -1391,7 +1432,22 @@ static void sn_frame(Ctx& c, uint32_t w, uint32_t drv) {   // once per lockstep 
         if (mz.on) return;
     }
     if (sn.sent) {
-        if (!port) sn.room = true;
+        if (!port) {
+            sn.room = true;
+            static uint32_t okl = 0;
+            if (sm_pdm && !sn.gone && sn_all_ok(w, sn.me) && sn.f - okl >= 30) {   // PD: the team is closed with Start / FIN, the room's OK goes by itself
+                sn_okp = 1; okl = sn.f;
+                static int logs = 0;
+                if (logs++ < 6) printf("sel81: red: pd: confirmacion de la sala enviada (cuadro %u, estado %d)\n", sn.f, qn);
+            }
+        }
+        else if (sn.room && sm_pdm) {   // PD: back on my team (Sparking slots, BT3 strip on FIN)
+            SmPd& P = sm_pt[me.team & 1];
+            sn.sent = sn.room = sn.pdgo = false; me.st = SM_DONE; mc.lock = 3; sn.lk = 3;
+            if (sm_style() == 1) { P.fin = false; P.cur = 5; P.t = P.fon = sm_now; }
+            sm_pd_show(c, own);
+            printf("sel81: red: pd: vuelve de la sala a su equipo (cuadro %u)\n", sn.f);
+        }
         else if (sn.room) { SmSide o = me; sn.sent = sn.room = false; me.st = sm_back_st(me); mc.lock = 3; sn.lk = 3; if (sm_style() == 1) sm_ev(own, o, false); printf("sel81: red: vuelve de la sala a elegir (cuadro %u)\n", sn.f); }
         return;
     }
@@ -1405,6 +1461,13 @@ static void sn_frame(Ctx& c, uint32_t w, uint32_t drv) {   // once per lockstep 
             e.st = SM_DONE;
             if (sm_style() == 1) sm_ev(k, o, false);
         }
+        if (sm_pdm) for (int k = 0; k < sm.n; k++) {   // PD: the team as built; an empty one gets the reel's fighter
+            SmSide& e = sm.s[k];
+            if (!sn_mine(k)) continue;
+            SmPd& P = sm_pt[e.team & 1];
+            if (!P.n) { P.m[0] = e; P.n = 1; }
+            P.fin = true; e.st = SM_DONE; sm_pd_put(e, P.m[0]);
+        }
         printf("sel81: red: el juego cerro la eleccion local (estado %d, cuadro %u)\n", qn, sn.f);
         sn_send_all(true);
         return;
@@ -1416,7 +1479,8 @@ static void sn_frame(Ctx& c, uint32_t w, uint32_t drv) {   // once per lockstep 
         if (sn.lk && (--sn.lk > 0 || ((psp_l32(pad + 0x2C) | psp_l32(pad + 0x30)) & km))) sn.lk = std::max(sn.lk, 1);   // the key that ended the last step must be gone first
         else sm_input(c, mc.k);
     }
-    if (sm_cur() >= 0) return;
+    if (sm_pdm && sm_style() == 2) { if (!sn.pdgo) return; sn.pdgo = false; }
+    else if (sm_cur() >= 0) return;
     sn_send_all(false);
 }
 static bool sn_all_out(uint32_t w) {   // every human row's cursor left for the battle (-1): a select without stage page (Survival)
@@ -1436,7 +1500,7 @@ static void sn_cursor(Ctx& c, void (*orig)(Ctx&)) {
     if (!ao) { if (o == sm_cu(w, 0)) ao_f = 0xFFFFFFFFu; }
     else if (ao_f == 0xFFFFFFFFu) ao_f = sn.f;
     if (ao && (sn.f - ao_f >= 3 || !pl_net())) {   // the battle starts without a stage confirm: the pages stay hidden as after one
-        sn.mdone = true; ao_f = 0xFFFFFFFFu;
+        sn.mdone = true; sn.aout = true; ao_f = 0xFFFFFFFFu;
         printf("sel81: red: todas las filas salen a la batalla sin escenario en el cuadro %u: paginas ocultas\n", sn.f);
         if (sm.on && sm.w == w && sm_style() == 2) { mc.go = sm_now; mc.gv = psp_l32(0x08A78E14u); mc.d3 = sc_ready(); }
         if (sm.on && sm.w == w) sm.on = false;
@@ -2857,7 +2921,7 @@ static void mc_pd_slots(float a, float t) {   // Sparking PD: the 5 slots of eac
         bool act = k == mc.k;
         if (!act) continue;   // SZ: only the team being chosen shows its slots (A left, B right)
         float ta = a;
-        bool rt = tm && s2.st == SM_DONE;   // SZ: team B on the right, above the grid on the left while a slot is chosen
+        bool rt = tm && s2.st == SM_DONE && !sn.on;   // SZ: team B on the right, above the grid on the left while a slot is chosen; net: only my team, on the left
         for (int i = 0; i < 5; i++) {
             float x = rt ? 426 - 44.0f * (4 - i) : 14 + 44.0f * i;
             bool on = act && i == P.cur, ed = on && s2.st != SM_DONE;
@@ -2895,25 +2959,32 @@ static void mc_draw(const Ctx& c, float xa = -1) {   // xa >= 0: the battle star
     }
     // the slots of the battle, the active one raised
     if (sm_pdm) mc_pd_slots(a, t);
-    else for (int i = 0; i < sm.n; i++) {
-        int k = sm.ord[i];
-        if (!sn_mine(k)) continue;   // net: only my slots (mine and my COM rows)
-        const SmSide& s2 = sm.s[k];
-        bool on = k == mc.k, chosen = s2.st != SM_GRID || on;
-        int vi = 0;
-        for (int j = 0; j < i; j++) if (sn_mine(sm.ord[j])) vi++;
-        float x = 14 + 44.0f * vi, y = 9 - (on ? 1.5f * sm_cl((t - mc.kt) / 6) : 0);
-        if (chosen) {
-            int m = mc_menu(s2);
-            if (m >= 0) sm_at(mc_mid(m), x + 3, y + 2, 34, 24, sm_a(a * (s2.st == SM_DONE || on ? 1 : 0.6f)));
-            else mz_txt("?", 2, x + 3, y + 3, 34, 22, 1, W, 20);
-            sm_at(mz_piece("slot"), x, y, 40, 28, W);
-        } else sm_at(mz_piece("slot_empty"), x, y, 40, 28, W);
-        if (on) sm_at(mz_piece("slot_on"), x - 2, y - 2, 44, 32, sm_a(a * (0.85f + 0.15f * sinf(t / 20 * TAU / 2))));
-        sm_at(mz_piece("slot_bar"), x, y + 29, 40, 3, sm_a(a, TC[s2.team & 1]));
-        std::string tg = s2.human ? (l ? "J" : "P") + std::to_string(s2.pad + 1) : "COM";
-        if (s2.st == SM_DONE) tg += l ? "  Listo" : "  Ready";
-        mz_txt(tg, 3, x, y + 33, 40, 6, 1, sm_a(a * (on ? 1 : 0.75f)));
+    else {   // Tag Team: team A, "VS", team B (1vs1, 2vs2, 1vs2, 2vs1), each slot tinted with its team's colour
+        int na = 0, nb = 0;
+        for (int i = 0; i < sm.n; i++) if (sn_mine(sm.ord[i])) (sm.s[sm.ord[i]].team & 1 ? nb : na)++;
+        bool vs = na && nb;
+        float vx = 14 + 44.0f * na;
+        if (vs) mz_txt("VS", 2, vx, 12, 22, 16, 1, sm_a(a, 0xFFD27A), 20);
+        for (int tm2 = 0, ia = 0, ib = 0; tm2 < 2; tm2++) for (int i = 0; i < sm.n; i++) {
+            int k = sm.ord[i];
+            if (!sn_mine(k)) continue;   // net: only my slots (mine and my COM rows)
+            const SmSide& s2 = sm.s[k];
+            if ((s2.team & 1) != tm2) continue;
+            bool on = k == mc.k, chosen = s2.st != SM_GRID || on;
+            uint32_t tc = TC[s2.team & 1];
+            float x = tm2 ? vx + (vs ? 24 : 0) + 44.0f * ib++ : 14 + 44.0f * ia++, y = 9 - (on ? 1.5f * sm_cl((t - mc.kt) / 6) : 0);
+            if (chosen) {
+                int m = mc_menu(s2);
+                if (m >= 0) sm_at(mc_mid(m), x + 3, y + 2, 34, 24, sm_a(a * (s2.st == SM_DONE || on ? 1 : 0.6f)));
+                else mz_txt("?", 2, x + 3, y + 3, 34, 22, 1, W, 20);
+                sm_at(mz_piece("slot"), x, y, 40, 28, sm_a(a, tc));
+            } else sm_at(mz_piece("slot_empty"), x, y, 40, 28, sm_a(a, tc));
+            if (on) sm_at(mz_piece("slot_on"), x - 2, y - 2, 44, 32, sm_a(a * (0.85f + 0.15f * sinf(t / 20 * TAU / 2))));
+            sm_at(mz_piece("slot_bar"), x, y + 29, 40, 3, sm_a(a, tc));
+            std::string tg = s2.human ? (l ? "J" : "P") + std::to_string(s2.pad + 1) : "COM";
+            if (s2.st == SM_DONE) tg += l ? "  Listo" : "  Ready";
+            mz_txt(tg, 3, x, y + 33, 40, 6, 1, sm_a(a * (on ? 1 : 0.75f), tc));
+        }
     }
     // the grid (the forms of the cell in the form step)
     bool grid = !(sm_pdm && d.st == SM_DONE);   // PD: the grid only while a slot is chosen (SZ)
@@ -2992,8 +3063,8 @@ static void mc_draw(const Ctx& c, float xa = -1) {   // xa >= 0: the battle star
         mz_txt(l ? "Personalizar" : "Customize", 3, 338, 176, 120, 7, 0, sm_a(a, 0xFFD27A));
         for (int i = 0; i < 4; i++) row(186 + 13.4f * i, d.cus == i, CU[l][i], "", false);
     }
-    // every slot done: hold Start
-    if (mc.all) {
+    // every slot done: hold Start (net: until my team is closed, then only the wait)
+    if (mc.all && !(sn.on && (sn.sent || sn.pdgo))) {
         float pa = sm_cl((t - mc.kt) / 8), hp = mc.ht >= 0 ? sm_cl((t - mc.ht) / 60) : 0;
         uint32_t P = sm_a(a * std::max(pa, 0.999f));
         float x0 = 180, y0 = 228, cx = x0 + 8, cy = y0 + 8;
@@ -3008,7 +3079,7 @@ static void mc_draw(const Ctx& c, float xa = -1) {   // xa >= 0: the battle star
         mz_txt(l ? "Comenzar batalla" : "Start battle", 3, x0 + 20, y0 + 4, 94, 8, 1, P);
     }
     if (sn.on && !ex) {   // net: the game's time limit, and the wait once the choice is sent
-        sn_clock(a, 214, 30);
+        sn_clock(a, sm_pdm ? 250 : 214, sm_pdm ? 23 : 30);
         if (sn.sent && !sn.gone) {
             std::string wt = sn_wait_txt(l);
             uint32_t P = sm_a(a * (0.75f + 0.25f * sinf(t / 30 * TAU / 2)));

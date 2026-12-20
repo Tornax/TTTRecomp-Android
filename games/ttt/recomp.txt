@@ -95,6 +95,7 @@
 0x08819FA0                        # raw pad conversion: port commands leave the lockstep buttons first (item 81)
 0x0882FFA4 0x08830274 0x089D2828  # pak load, preload and menu loader (sizes its buffer by index): local multiplayer uses the multiplayer free battle paks
 0x088174AC 0x088174FC 0x08816E24  # lockstep input store: lookup, store, clear (input delay per scene)
+0x0881158C 0x088115B0  # session sync leave / resume (item 90: a PD member change stays in the lockstep)
 0x088566C4                        # battle result setter (ranked online report)
 0x0880E480                        # fighter shadow silhouette: real silhouette at any distance (soft shadows)
 0x088B540C 0x0880CAF4 0x088B5CD0  # cel shading: aura colour per fighter, markers around each fighter draw and each aura draw
@@ -130,6 +131,7 @@
 17_11 0x08A81DC0 0x08A83508 0x08A83554 0x08A836F0  # main menu: input, wheel rotation, list load, list unload (Character Reference item)
 21_15 0x08A90930 0x08A8F1C4 0x08A8F450 0x08A8F7A0 0x08A8FB70 0x08A8FC08 0x08A8FE70 0x08A8FFC4  # Options audio page: init, selection, music bar, input, open, close, update, draw
 24_18 0x08A822E8 0x08A82578 0x08A82F74 0x08A83638  # Free battle mode menu (item 90): W update, setup, page callback, free
+56_38 0x08AB2DB4 0x08AB26AC 0x08AB0DDC 0x08AA9124      # Crear nueva sala (LAN, item 90): input, values refresh, destructor; room state 6
 48_30 0x08A8D6CC 0x08A8E950 0x08A8EAFC 0x08A8EE04 0x08A8F368 0x08A8FA08 0x08A8FD0C  # Training mode selector (item 90): W page callback, free, load, rows, input, update, draw
 
 # per-tick accumulator stores of the classes in [conv60]: they advance by half (psp_half)

@@ -356,3 +356,125 @@ static bool fbm_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
     }
     return false;
 }
+
+// ---- LAN room rule (item 90): Crear nueva sala (56_38 child +0x254) cycles Tag Team / Batalla PD / Supervivencia on its mode
+// row. The game keeps its two modes (+0xA4: 0 free battle, 1 battle select); PD is free battle limited to 2 players, the rule
+// travels with the host's HELLO (P_RULE). Mode values: AGS 32 of 57_menu_multiplayer.pak, states 0/1 Supervivencia, 2/3 Tag
+// Team, 8/9 Batalla PD (focused / not focused).
+static void cr_setup();
+bool psp_net_lan_pd();
+bool psp_net_lan_host_pd();
+bool net_online_on();
+static uint32_t cr_u16(const std::string& s, int buf);
+void psp_net_lan_rule(int pd);
+int psp_net_rule_of(const uint8_t* mac);
+static int lan_mode = 0;   // 0 Tag Team, 1 PD battle, 2 Survival
+static uint32_t lan_o = 0, lan_h = 0;   // the game's mode holder (+0x84) only has states 0..3: a holder of ours keeps 8/9
+static void lan_sync(uint32_t o) { if (psp_l8(o + 0xA4)) lan_mode = 2; else if (lan_mode == 2) lan_mode = 0; }
+static uint32_t lan_find(uint32_t h, uint32_t id) {
+    if (!h) return 0;
+    uint32_t tb = psp_l32(h + 4);
+    int n = (int)psp_l32(h + 0xC);
+    for (int i = 0; i < n && i < 64; i++) if (psp_l32(tb + 8 * i) == id) return psp_l32(tb + 8 * i + 4);
+    return 0;
+}
+static void lan_state(uint32_t o) {
+    uint32_t p = psp_l32(o + 0x84);
+    if (lan_mode != 1 || p < 0x08800000u || p >= 0x10000000u) return;
+    uint32_t want = psp_l32(o + 0xA0) == 1 ? 9 : 8, tb = o == lan_o ? psp_l32(lan_h + 4) : psp_l32(p + 4);
+    int n = o == lan_o ? (int)psp_l32(lan_h + 0xC) : (int)psp_l32(p + 0xC);
+    for (int i = 0; i < n && i < 64; i++) if (psp_l32(tb + 8 * i) == want) {
+        uint32_t e = psp_l32(tb + 8 * i + 4);
+        psp_s32(p, e);
+        if (e) psp_s32(e + 0x2C, 0);
+        return;
+    }
+    static int warned = 0;
+    if (!warned++) printf("menu: crear sala LAN, el AGS 32 no tiene el estado %u de Batalla PD\n", want);
+}
+static bool lan_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
+    uint32_t o = c.r[4];
+    Ctx c0 = c;
+    if (dir == 0x08AA9124u) {   // room state 6: a room of 2 goes to Seleccion de batalla (result 3); the PD room is a free battle (2, page 1)
+        uint32_t was = psp_l32(o + 0x68);
+        orig(c);
+        if (was != 3 && psp_l32(o + 0x68) == 3 && !net_online_on() && psp_net_lan_pd()) {
+            uint32_t gd = cl_call(c0, 0x08A816E8u, 0, 0, 0, 0, 0, 0);
+            psp_s32(o + 0x68, 2);
+            if (gd) psp_s8(gd + 0x1958, 1);
+            printf("menu: sala LAN de Batalla PD, partida como batalla libre (pagina 1)\n");
+        }
+        return true;
+    }
+    if (dir == 0x08AB0DDCu) {   // destructor: our holder goes first, the mode holder back on a state of its own
+        if (o == lan_o && lan_h) {
+            uint32_t p = psp_l32(o + 0x84), e = lan_find(p, 2);
+            if (p && e) psp_s32(p, e);
+            cl_call(c0, 0x089D248Cu, lan_h, 3, 0, 0, 0, 0);
+            lan_o = lan_h = 0;
+        }
+        orig(c);
+        return true;
+    }
+    if (dir == 0x08AB26ACu) {
+        if (o != lan_o && psp_l32(o + 0x74)) {
+            lan_h = cl_call(c0, 0x089BFDF4u, 0x54, 0, 0, 0, 0, 0);
+            if (lan_h) cl_call(c0, 0x089D1EE8u, lan_h, psp_l32(o + 0x74), 8, 9, 0, 0);
+            lan_o = lan_h ? o : 0;
+            printf("menu: crear sala LAN, estados de Batalla PD en 0x%08X (%u)\n", lan_h, lan_h ? psp_l32(lan_h + 0xC) : 0);
+        }
+        lan_sync(o); orig(c); lan_state(o); return true;
+    }
+    uint32_t edge = psp_l32(0x08B4E990u + 0x30);
+    lan_sync(o);
+    if (psp_l32(o + 0xA0) == 0 && (edge & 3) && !(edge & 0x100C)) {
+        lan_mode = (lan_mode + (edge & 2 ? 1 : 2)) % 3;
+        psp_s8(o + 0xA4, lan_mode == 2 ? 1 : 0);
+        mpm_call(c, 0x0881B170u, 1, 3);
+        mpm_call(c, 0x08AB26ACu, o, 1);
+        lan_state(o);
+        static const char* N[3] = {"Tag Team", "Batalla PD", "Supervivencia"};
+        printf("menu: crear sala LAN, modo %s\n", N[lan_mode]);
+        return true;
+    }
+    orig(c);
+    if (psp_l32(o + 0x9C) == 3) {
+        psp_net_lan_rule(lan_mode == 1);
+        printf("menu: crear sala LAN, sala creada (%s)\n", lan_mode == 1 ? "Batalla PD" : lan_mode == 2 ? "Supervivencia" : "Tag Team");
+    }
+    return true;
+}
+// mode texts 0x19A / 0x19B of the room list row, the join box and the request box: Tag Team / Supervivencia, Batalla PD by the host's
+// rule; 0x19F the help of the mode row in Crear nueva sala
+static bool lan_text(Ctx& c) {
+    uint32_t id = c.r[4], ra = c.r[31], info = 0;
+    if (id == 0x19Fu && ra == 0x08AB22A4u) {
+        static const char* H[2] = {"Choose Tag Team, PD Battle or Survival.", "Elige Tag Team, Batalla PD o Supervivencia."};
+        cr_setup();
+        c.r[2] = cr_u16(H[mpm_li(mpm_lang(c))], 39);
+        return true;
+    }
+    if (id != 0x19Au && id != 0x19Bu) return false;
+    if (ra == 0x08AAC270u) info = psp_l32(c.r[29] + 0xC0);
+    else if (ra == 0x08AA6E00u || ra == 0x08AA7AE8u) info = c.r[23] + 0x98;
+    else return false;
+    bool pd = false, panel = ra != 0x08AAC270u;   // host = member 0 of the room info, MAC at +0x40 (58.4)
+    if (info >= 0x08800000u && info < 0x10000000u) {
+        const uint8_t* mac = (const uint8_t*)psp_p(info + 0x40);
+        static const uint8_t z[6] = {};
+        pd = memcmp(mac, z, 6) ? psp_net_rule_of(mac) == 1 : panel && psp_net_lan_pd();
+    }
+    // the host's PD room is a free battle of 2: the game's room info (0x088118AC) takes the maximum, as the online rooms do
+    if (pd && panel && !net_online_on() && psp_net_lan_host_pd()) {
+        uint32_t net = cl_call(c, 0x08811A58u, 0, 0, 0, 0, 0, 0), ri = net ? cl_call(c, 0x088118ACu, net, 0, 0, 0, 0, 0) : 0;
+        if (ri >= 0x08800000u && ri < 0x10000000u && psp_l8(ri + 0x1D0) == 1 && (int8_t)psp_l8(ri + 0x1D2) > 2) {
+            printf("menu: sala LAN de Batalla PD, maximo del juego %d -> 2 jugadores\n", (int8_t)psp_l8(ri + 0x1D2));
+            psp_s8(ri + 0x1D2, 2);
+        }
+    }
+    static const char* T[3][2] = {{"Tag Team", "Tag Team"}, {"Survival", "Supervivencia"}, {"PD Battle", "Batalla PD"}};
+    int k = pd ? 2 : id == 0x19Bu ? 1 : 0;
+    cr_setup();
+    c.r[2] = cr_u16(T[k][mpm_li(mpm_lang(c))], 40 + k);
+    return true;
+}

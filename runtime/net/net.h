@@ -20,7 +20,7 @@ int net_udp_recv(void* d, int max);
 #define NET_WOULD_BLOCK 0x80410709u
 #define NET_TIMEOUT 0x80410715u
 
-enum { P_PRESENCE = 1, P_HELLO, P_JOIN, P_ACCEPT, P_CANCEL, P_BYE, P_DATA, P_DATAACK, P_PDP, P_ACK, P_MODS, P_INTRO, P_STATE, P_DELAY, P_PING, P_PONG, P_PDPU, P_STREAM, P_QUIT };
+enum { P_PRESENCE = 1, P_HELLO, P_JOIN, P_ACCEPT, P_CANCEL, P_BYE, P_DATA, P_DATAACK, P_PDP, P_ACK, P_MODS, P_INTRO, P_STATE, P_DELAY, P_PING, P_PONG, P_PDPU, P_STREAM, P_QUIT, P_RULE };
 enum { M_HELLO = 1, M_REQUEST, M_LEAVE, M_DENY, M_CANCEL, M_ACCEPT, M_ESTABLISHED, M_TIMEOUT, M_ERROR, M_BYE, M_DATA, M_DATA_ACK };
 
 static int net_log = -1;
@@ -86,10 +86,12 @@ static uint64_t net_mods_sig = 0;
 static std::string net_mods_txt;
 static std::map<uint64_t, uint64_t> net_peer_sig;
 static std::map<uint64_t, std::string> net_peer_mods;
+static std::map<uint64_t, int> net_peer_rule;   // item 90: room rule of each LAN host (P_RULE with its HELLO): 1 PD battle
+static std::atomic<int> net_lan_pd{0}, net_room_pd{0};   // host rule of Crear nueva sala; rule of the room in use, kept after the matching ends
 
 static uint64_t net_rank_sig = 0, net_game_sig = 0;
 // network rules: mixed into the header signature so builds with other gameplay rules never meet; bump on every rule change
-static const uint64_t NET_RULES = 0x52554C455300000Dull;
+static const uint64_t NET_RULES = 0x52554C455300000Full;
 static std::string net_game_txt;
 // rooms and LAN: the same character and map mods as the host (cosmetic ones are free); ranked: nobody with character or map mods
 static uint64_t net_sig() { return net_online_ranked() ? net_rank_sig : net_game_sig; }
@@ -342,7 +344,7 @@ static void net_dispatch(const uint8_t* p, int n) {
         break;
     case P_JOIN:
         if (mt.mode != 1) break;
-        if (m.state == 0 && mt_busy() >= mt.maxp - 1) { net_send(P_CANCEL, src, mt.port, 0, nullptr, 0); break; }
+        if (m.state == 0 && mt_busy() >= (net_lan_pd.load() ? std::min(mt.maxp, 2) : mt.maxp) - 1) { net_send(P_CANCEL, src, mt.port, 0, nullptr, 0); break; }
         if (!net_sig_ok(net_peer_sig[k])) {
             net_send(P_CANCEL, src, mt.port, 0, nullptr, 0);
             printf("net: %02X:%02X:%02X rechazado, sus mods no coinciden\n", src[3], src[4], src[5]);
@@ -391,6 +393,7 @@ static void net_process(const uint8_t* p, int n) {
     for (int i = 7; i >= 0; i--) sig = sig << 8 | p[40 + i];
     net_peer_sig[k] = sig ^ NET_RULES;
     if (type == P_MODS) { net_peer_mods[k].assign((const char*)(p + 48), len); return; }
+    if (type == P_RULE) { if (len >= 1) net_peer_rule[k] = p[48]; return; }
     if (type == P_INTRO && len >= 8) {
         uint32_t id = net_get32(p + 48), cnt = net_get32(p + 52);
         if (id != net_intro_id.load()) { net_intro_id = id; net_intro_cnt = cnt; }
@@ -475,6 +478,8 @@ static void net_pump() {
         mt.last = t;
         net_send(P_HELLO, nullptr, mt.port, 0, mt.opt.data(), (int)mt.opt.size());
         if (net_sig()) net_send(P_MODS, nullptr, mt.port, 0, (const uint8_t*)net_game_txt.data(), (int)net_game_txt.size());
+        uint8_t r = (uint8_t)net_lan_pd.load();
+        net_send(P_RULE, nullptr, mt.port, 0, &r, 1);
     }
     if (mt.alive && mt.active && mt.mode != 1) {
         for (auto it = mt.peers.begin(); it != mt.peers.end();) {
@@ -708,6 +713,7 @@ static bool net_hle(Ctx& c, const char* n, uint32_t* out) {
         res = 1;
     } else if (!strcmp(n, "sceNetAdhocMatchingCreate")) {
         mt.alive = true; mt.active = false; mt.mode = (int)a0; mt.maxp = (int)a1; mt.port = (int)a2;
+        net_room_pd = 0;
         mt.hello_us = t0 ? t0 : 1000000; mt.cb = psp_l32(c.r[29]); mt.peers.clear(); mt.opt.clear();
         res = 1;
         printf("net: emparejamiento modo %d, %d jugadores, puerto %d, callback 0x%08X\n", mt.mode, mt.maxp, mt.port, mt.cb);
@@ -732,6 +738,8 @@ static bool net_hle(Ctx& c, const char* n, uint32_t* out) {
         } else {
             net_send(P_JOIN, m, mt.port, 0, o.data(), (int)o.size());
             p.state = 1;
+            { auto it = net_peer_rule.find(mac64(m)); net_room_pd = it != net_peer_rule.end() && it->second == 1 ? 1 : 0; }
+            printf("net: sala LAN elegida, regla %s\n", net_room_pd.load() ? "Batalla PD" : "Tag Team");
         }
     } else if (!strcmp(n, "sceNetAdhocMatchingCancelTarget") || !strcmp(n, "sceNetAdhocMatchingCancelTargetWithOpt")) {
         uint8_t m[6]; mac_read(a1, m);
@@ -814,6 +822,16 @@ void psp_net_extra(int type, const uint8_t* d, int n) {
 uint32_t psp_net_intro(uint32_t* id) { *id = net_intro_id.load(); return net_intro_cnt.load(); }
 uint32_t psp_net_delay(uint32_t* epoch) { uint64_t v = net_delay_pack.load(); *epoch = (uint32_t)(v >> 32); return (uint32_t)v; }
 void psp_net_delay_reset() { net_delay_pack = 0; }
+// item 90: the LAN host's rule (Crear nueva sala) and the rule of a room by its host's MAC (own room: own rule)
+void psp_net_lan_rule(int pd) { net_lan_pd = pd ? 1 : 0; net_room_pd = pd ? 1 : 0; }
+int psp_net_rule_of(const uint8_t* mac) {
+    if (!memcmp(mac, net_mac, 6)) return net_lan_pd.load();
+    std::lock_guard<std::recursive_mutex> lock(net_mtx);
+    auto it = net_peer_rule.find(mac64(mac));
+    return it == net_peer_rule.end() ? 0 : it->second;
+}
+bool psp_net_lan_host_pd() { std::lock_guard<std::recursive_mutex> lock(net_mtx); return mt.alive && mt.mode == 1 && net_lan_pd.load() != 0; }
+bool psp_net_lan_pd() { return net_room_pd.load() != 0; }   // the room this machine hosts or joined (the game ends the matching before the select)
 void psp_net_dump() {
     if (!net_ready) return;
     std::lock_guard<std::recursive_mutex> lock(net_mtx);

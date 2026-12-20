@@ -955,6 +955,7 @@ void net_online_stop() {
 
 bool net_online_ranked() { return on_rank_now.load() && on_kind == AK_ACCOUNT; }
 int net_online_rank_mode() { return net_online_ranked() ? on_rank_kind.load() : -1; }
+int net_online_room_mode() { return net_online_on() ? on_rank_kind.load() : -1; }
 // ranked result n of this room, reported by every human: free battle res 1 won / 2 lost with the reporter's team, survival waves
 static int on_rank_post(const std::string& fields, const char* what) {
     if (!net_online_ranked()) return 0;
@@ -1481,6 +1482,7 @@ void net_mm_group(int, const char*) {}
 int net_mm_group_state(OnGroup* out) { if (out) *out = {}; return MG_NONE; }
 bool net_online_ranked() { return false; }
 int net_online_rank_mode() { return -1; }
+int net_online_room_mode() { return -1; }
 int net_online_rank_free(int, int, int) { return 0; }
 int net_online_rank_surv(int, int) { return 0; }
 void net_online_ranking_refresh(int) {}
