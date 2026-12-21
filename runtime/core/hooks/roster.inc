@@ -19,7 +19,7 @@ struct Roster {
     bool ready = false, custom = false, pf = false;
     std::vector<RosterCell> cells;
     uint8_t grid[RO_ALL];
-    bool valid[RO_MAX + 1], fresh[RO_MAX + 1], dyn = false, tfs = false;
+    bool valid[RO_MAX + 1], fresh[RO_MAX + 1], lock[RO_MAX + 1], dyn = false, tfs = false;
     uint32_t grid_t = 0, group_t = 0, sfx_t = 0, tab = 0, idtab = 0, sysid = 0, name_a = 0, name_b = 0, vline = 0, vbase = 0, pfbuf = 0, pf_count = 0, pf_sectors = 0;
     int total = 48, start = 44, nnew = 0;
     uint32_t slider = 0x3E2AAAABu;
@@ -35,6 +35,7 @@ static void ro_build() {
     for (int i = 0; i < RO_ALL; i++) ro.grid[i] = i < RO_SYS ? psp_l8(RO_GRID + i) : 0xFF;
     memset(ro.valid, 0, sizeof(ro.valid));
     memset(ro.fresh, 0, sizeof(ro.fresh));
+    memset(ro.lock, 0, sizeof(ro.lock));
     for (int i = 0; i < RO_RANDOM; i++) ro.valid[i] = true;
     if (!roster::defs().loaded && patch_roster.val) {
         std::string root; std::vector<std::string> mods;
@@ -49,7 +50,7 @@ static void ro_build() {
             int m = roster::menu_of(c.sysid);
             if (m >= neb) { over++; continue; }
             ro.grid[c.sysid] = (uint8_t)m;
-            ro.valid[m] = ro.fresh[m] = true;
+            ro.valid[m] = true; ro.fresh[m] = c.unlocked; ro.lock[m] = !c.unlocked;   // mod creator switch Unlocked
             ro.nnew++;
         }
 
@@ -232,6 +233,8 @@ static uint32_t ro_name_tab_b() { Roster& r = ro_get(); return r.name_b ? r.name
 
 static bool ro_valid(uint32_t id) { return id <= (uint32_t)RO_MAX && ro_get().valid[id]; }
 static bool ro_new_ok(uint32_t id) { return id <= (uint32_t)RO_MAX && ro_get().fresh[id]; }
+static bool ro_new_lock(uint32_t id) { return id <= (uint32_t)RO_MAX && ro_get().lock[id]; }
+static int ro_force(int m) { return m < 0 || m > RO_MAX ? 0 : ro_new_ok((uint32_t)m) ? 1 : ro_new_lock((uint32_t)m) ? -1 : 0; }   // 1 always open, -1 always locked, 0 the save decides
 
 // a new character is unlocked: its bit in the game's character bitmap ([0x08A7F708] + 0x184)
 static void ro_unlock(uint32_t id) {
@@ -239,6 +242,12 @@ static void ro_unlock(uint32_t id) {
     if (s < 0x08800000u || s >= 0x10000000u) return;
     uint32_t a = s + 0x184 + (id >> 5) * 4;
     psp_s32(a, psp_l32(a) | (1u << (id & 31)));
+}
+static void ro_relock(uint32_t id) {
+    uint32_t s = psp_l32(0x08A7F708u);
+    if (s < 0x08800000u || s >= 0x10000000u) return;
+    uint32_t a = s + 0x184 + (id >> 5) * 4;
+    psp_s32(a, psp_l32(a) & ~(1u << (id & 31)));
 }
 
 // PACKFILE index of a group: models 1427 + 5k + colour, voices 4441 + 126k + line; new groups after the original entries
@@ -421,9 +430,10 @@ void psp_after(uint32_t pc, Ctx& c) {
         case RO_VALID:
             c.r[rt] = ro_valid(c.r[rs]);
             if (ro_new_ok(c.r[rs])) ro_unlock(c.r[rs]);
+            else if (ro_new_lock(c.r[rs])) ro_relock(c.r[rs]);
             break;
         case RO_GHOST: if (c.r[16] == 0xFFu) c.r[5] = 0; break;   // grid draw: no locked frame on an empty position
-        case RO_AVAIL: if (ro_new_ok(c.r[16])) c.r[2] = 1; break;
+        case RO_AVAIL: if (ro_new_ok(c.r[16])) c.r[2] = 1; else if (ro_new_lock(c.r[16])) c.r[2] = 0; break;
         case RO_SKIP:
             if (c.r[s.r1] >= 0x47u && c.r[s.r1] < 0x4Cu) { c.r[s.r1] += 5; c.r[s.r2] += 20; }
             break;

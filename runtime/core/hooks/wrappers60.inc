@@ -68,7 +68,14 @@ static bool ar_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
     ar_spill[id].push_back(r);
     c.r[2] = r;
     static int logs = 0;
-    if (logs++ < 12) { printf("memoria: arena %u llena (%u de %u bytes), %u bytes van a la reserva 0x%08X (desde 0x%08X)\n", id, used, cap, size, r, c.r[31] - 8); fflush(stdout); }
+    if (logs++ < 12) { printf("memoria: arena %u llena (%u de %u bytes), %u bytes van a la reserva 0x%08X (desde 0x%08X)\n", id, used, cap, size, r, c.r[31] - 8);
+        if (size > cap) {   // a request bigger than the whole arena: the guest return addresses name who parsed what
+            printf("memoria: pedido mayor que la arena, a2 0x%08X a3 0x%08X s0 0x%08X s1 0x%08X s2 0x%08X, pila:", c.r[6], c.r[7], c.r[16], c.r[17], c.r[18]);
+            for (uint32_t k = 0, n = 0; k < 256 && n < 12; k++) { uint32_t v = psp_l32(c.r[29] + 4 * k); if (v >= 0x08804000u && v < 0x08A70000u && !(v & 3)) { printf(" 0x%08X", v); n++; } }
+            printf("\n");
+        }
+        fflush(stdout);
+    }
     return true;
 }
 bool psp_heap_arena(uint32_t* a, uint32_t* e);
@@ -1211,6 +1218,31 @@ static uint32_t ch_load(const std::string& nm, const char* tag) {
     printf("carga: %s cargada (%u bytes, tamano descomprimido %u) en 0x%08X\n", tag, (unsigned)b.size(), (unsigned)(b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]), g);
     return g;
 }
+// files of a character's extras in guest memory (pre_cman, transformation kits, charge animations and auras): a file changed since
+// it was read gets a new copy after a Ctrl+R reload (the old copy stays: sets parsed in place and cameras playing keep using it)
+int psp_disc_reload_gen();
+bool psp_file_sig(const std::string& f, uint64_t* sz, int64_t* date);
+struct HkFile { uint32_t g = 0; uint64_t sz = 0; int64_t date = 0; int gen = 0; bool read = false; };
+static uint32_t hk_file(const std::string& f, uint32_t min) {
+    static std::map<std::string, HkFile> files;
+    int gen = psp_disc_reload_gen();
+    HkFile& h = files[f];
+    if (h.read && h.gen == gen) return h.g;
+    uint64_t sz = 0; int64_t date = 0;
+    psp_file_sig(f, &sz, &date);
+    h.gen = gen;
+    if (h.read && h.sz == sz && h.date == date) return h.g;
+    bool again = h.read;
+    h.read = true; h.sz = sz; h.date = date; h.g = 0;
+    if (FILE* fp = fopen(f.c_str(), "rb")) {
+        std::vector<uint8_t> b; uint8_t buf[65536]; size_t n;
+        while ((n = fread(buf, 1, sizeof buf, fp)) > 0) b.insert(b.end(), buf, buf + n);
+        fclose(fp);
+        if (b.size() >= min) { h.g = psp_reserve((uint32_t)(b.size() + 63) & ~63u); memcpy(psp_p(h.g), b.data(), b.size()); }
+    }
+    if (again) printf("recarga: %s leido de nuevo (%u bytes)\n", f.c_str(), (unsigned)sz);
+    return h.g;
+}
 static uint32_t ch_alt_get(int w) {
     if (ch_alt_st[w]) return ch_alt[w];
     ch_alt_st[w] = 1;
@@ -1225,6 +1257,8 @@ std::string psp_cr_file(const std::string& rel);
 static uint32_t ch_own_get(uint32_t ent, int w) {
     struct Own { uint32_t a[2] = {0, 0}; };
     static std::map<std::string, Own> own;
+    static int own_gen = 0;
+    if (own_gen != psp_disc_reload_gen()) { own_gen = psp_disc_reload_gen(); own.clear(); }
     uint32_t hdr = psp_l32(ent + 0x14);
     if (!hdr || hdr >= 0x10000000u || psp_l32(hdr) != 0x6C644D70u) return 0;
     uint32_t pak = lip_pak(hdr);
@@ -1235,7 +1269,7 @@ static uint32_t ch_own_get(uint32_t ent, int w) {
     if (it == own.end()) {
         Own o;
         std::string b = "Packfile/" + d + "/charge/", fi = psp_cr_file(b + "phase1_in.tanm"), fl = psp_cr_file(b + "phase1.tanm");
-        if (!fi.empty() && !fl.empty()) { o.a[0] = ch_load(fi, (d + "/charge/phase1_in.tanm").c_str()); o.a[1] = ch_load(fl, (d + "/charge/phase1.tanm").c_str()); }
+        if (!fi.empty() && !fl.empty()) { o.a[0] = hk_file(fi, 16); o.a[1] = hk_file(fl, 16); }
         if (!o.a[0] || !o.a[1]) o.a[0] = o.a[1] = 0;
         printf("carga: %s %s\n", d.c_str(), o.a[0] ? "con animaciones de fase 1 propias del mod" : "sin animaciones de fase 1 propias, se usan las genericas");
         it = own.emplace(d, o).first;
@@ -1270,7 +1304,7 @@ static void ch_vfx_scale(int slot, int ph) {
 }
 // phase 2 aura of the character's mod (Packfile/<character>/charge/phase2_aura.pak = a 01_charge_aura): a second effect set S2 parsed like the
 // loader's (0x088C9474), served to the aura node created while phase >= 2 (0x088C95BC reads [[L+0x38]]); ticked and freed with the loader
-struct ChAura { uint32_t L = 0, S = 0, S2 = 0, pak = 0, kill = 0; std::string dir; int st = 0; };
+struct ChAura { uint32_t L = 0, S = 0, S2 = 0, pak = 0, kill = 0; std::string dir; int st = 0, gen = 0; };
 static ChAura ch_a[8];
 static std::string ch_dir_of(int slot) {
     uint32_t ent = psp_l32(0x08B61178u + 4u * slot), hdr = ent && ent < 0x10000000u ? psp_l32(ent + 0x14) : 0;
@@ -1289,19 +1323,28 @@ static uint32_t ch_a_get(Ctx& c, int slot) {
     if (!S || S >= 0x10000000u) { if (lgs < 6) { lgs++; printf("carga: casilla %d, aura de fase 2 sin cargador (tabla %08X, cargador %08X, datos %08X)\n", slot, R1, L, S); } a.L = 0; a.st = 0; return 0; }
     std::string d = ch_dir_of(slot);
     if (d.empty() && lgs < 6) { lgs++; uint32_t ent = psp_l32(0x08B61178u + 4u * slot), hdr = ent && ent < 0x10000000u ? psp_l32(ent + 0x14) : 0; printf("carga: casilla %d, aura de fase 2 sin carpeta del personaje (entidad %08X, modelo %08X)\n", slot, ent, hdr); }
-    if (a.L != L || a.S != S || a.dir != d) {
+    auto pak_of = [&](const std::string& dd) {
+        auto it = paks.find(dd);
+        if (it == paks.end()) {
+            std::string f = psp_cr_file("Packfile/" + dd + "/charge/phase2_aura.pak");
+            it = paks.emplace(dd, f.empty() ? 0u : hk_file(f, 16)).first;
+            if (!it->second) printf("carga: %s sin aura de fase 2 propia\n", dd.c_str());
+        }
+        return it->second;
+    };
+    int gen = psp_disc_reload_gen();
+    bool fresh = false;
+    if (a.gen != gen && a.L == L && a.S == S && a.dir == d && !d.empty()) { paks.erase(d); fresh = pak_of(d) != a.pak; }   // after a Ctrl+R: a changed or new pak
+    if (a.L != L || a.S != S || a.dir != d || fresh) {
         if (a.st == 2 && a.L == L) mpm_call(c, 0x088973B0u, a.S2, a.pak);
         a = ChAura(); a.L = L; a.S = S; a.dir = d;
     }
+    a.gen = gen;
     if (a.st == 0) {
         a.st = 1;
         if (d.empty()) return 0;
         auto it = paks.find(d);
-        if (it == paks.end()) {
-            std::string f = psp_cr_file("Packfile/" + d + "/charge/phase2_aura.pak");
-            it = paks.emplace(d, f.empty() ? 0u : ch_load(f, (d + "/charge/phase2_aura.pak").c_str())).first;
-            if (!it->second) printf("carga: %s sin aura de fase 2 propia\n", d.c_str());
-        }
+        if (it == paks.end()) { pak_of(d); it = paks.find(d); }
         if (!it->second) return 0;
         if (!s2[slot]) s2[slot] = psp_reserve(0x340);
         a.S2 = s2[slot]; a.pak = it->second;
@@ -1326,22 +1369,33 @@ static uint32_t kai_a_get(Ctx& c, int slot) {
     ChAura& a = kai_a[slot];
     if (!S || S >= 0x10000000u) { a.L = 0; a.st = 0; return 0; }
     std::string d = ch_dir_of(slot);
-    if (a.L != L || a.S != S || a.dir != d) {
+    auto pak_of = [&](const std::string& dd) {
+        auto it = paks.find(dd);
+        if (it == paks.end()) {
+            std::string f = psp_cr_file("Packfile/" + dd + "/charge/kaioken_aura.pak");
+            static std::set<uint32_t> laid;   // the layout is applied once per copy
+            it = paks.emplace(dd, f.empty() ? 0u : hk_file(f, 16)).first;
+            if (it->second && laid.insert(it->second).second) kai_aura_layout(it->second);
+        }
+        return it->second;
+    };
+    int gen = psp_disc_reload_gen();
+    bool fresh = false;
+    if (a.gen != gen && a.L == L && a.S == S && a.dir == d && !d.empty()) {   // after a Ctrl+R: a changed or new pak
+        uint32_t own = paks.count(d) ? paks[d] : 0;
+        paks.erase(d);
+        uint32_t now = pak_of(d);
+        fresh = now != own;
+    }
+    if (a.L != L || a.S != S || a.dir != d || fresh) {
         if (a.st == 2 && a.L == L) mpm_call(c, 0x088973B0u, a.S2, a.pak);
         a = ChAura(); a.L = L; a.S = S; a.dir = d;
     }
+    a.gen = gen;
     if (a.st == 0) {
         a.st = 1;
         uint32_t pk = 0;
-        if (!d.empty()) {
-            auto it = paks.find(d);
-            if (it == paks.end()) {
-                std::string f = psp_cr_file("Packfile/" + d + "/charge/kaioken_aura.pak");
-                it = paks.emplace(d, f.empty() ? 0u : ch_load(f, (d + "/charge/kaioken_aura.pak").c_str())).first;
-                if (it->second) kai_aura_layout(it->second);
-            }
-            pk = it->second;
-        }
+        if (!d.empty()) pk = pak_of(d);
         if (!pk) {
             if (!def_st) { def_st = true; def = ch_load("../../games/ttt/charge/kaioken_aura.pak", "ttt/charge/kaioken_aura.pak"); if (def) kai_aura_layout(def); }
             pk = def;
@@ -1652,6 +1706,7 @@ static void hw_mark(uint32_t dir, bool after) {
 static void sup_play(Ctx& c, void (*orig)(Ctx&)) {
     uint32_t o = c.r[4], ra = c.r[31], n = c.r[5];
     orig(c);
+    if (ra == 0x08930A98u) sup_last_obj = o;
     if (!patch_support_anim60.val || !psp_fps60() || !battle_active() || o < 0x08800000u || o >= 0x10000000u) return;
     float sp = lf(o + 0xB60 + 0x140);
     bool fix = sp == 2.0f;
@@ -1722,25 +1777,13 @@ static bool tfm_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
 }
 // CMAN in pre-animations: the camera cut of a technique (0x0896F3D8: class 2..4 -> attack 1..3, 0..1 -> skill), of the ultimate's start
 // (cut 0/3) and of a cinematic skill (cut 1/5) is replaced by the character's pre_cman file played on cman 0 like the event cameras
-// (0x089AAC30), relative to where the fighter was at the start, stopping at its end or when the fighter leaves the action
+// (0x089AAC30), relative to where the fighter was at the start, stopping at its end or when the fighter leaves the action.
+// A technique cut holds its last frame instead, until the game ends the cut (0x0891A49C, when the charge loop gives way to the fire)
 std::string psp_pre_cman(uint32_t pak, const std::string& name, std::string* where);
 static const char* const PC_NAME[6] = {"attack_1.cma", "attack_2.cma", "attack_3.cma", "attack_3_start.cma", "skill_1.cma", "skill_2.cma"};
 struct PreCam { uint32_t cma = 0, act = 0; };
 static PreCam pc_on[8];
-static uint32_t pc_file(const std::string& f) {
-    static std::map<std::string, uint32_t> files;
-    auto it = files.find(f);
-    if (it != files.end()) return it->second;
-    uint32_t g = 0;
-    if (FILE* fp = fopen(f.c_str(), "rb")) {
-        std::vector<uint8_t> b; uint8_t buf[65536]; size_t n;
-        while ((n = fread(buf, 1, sizeof buf, fp)) > 0) b.insert(b.end(), buf, buf + n);
-        fclose(fp);
-        if (b.size() >= 0x20) { g = psp_reserve((uint32_t)(b.size() + 63) & ~63u); memcpy(psp_p(g), b.data(), b.size()); }
-    }
-    files[f] = g;
-    return g;
-}
+static uint32_t pc_file(const std::string& f) { return hk_file(f, 0x20); }
 static bool pc_cut(Ctx& c, void (*orig)(Ctx&)) {   // 0x0891A464(combatant, table, cut)
     uint32_t cb = c.r[4], tb = c.r[5], ix = c.r[6], ra = c.r[31];
     int k = -1;
@@ -1762,7 +1805,8 @@ static bool pc_cut(Ctx& c, void (*orig)(Ctx&)) {   // 0x0891A464(combatant, tabl
     mpm_callf(c, 0x089AA57Cu, 0, 0, 0.0f);
     mpm_call(c, 0x089AA8E4u, 0);
     uint32_t dm = psp_l32(0x08A7E248u);
-    if (dm) psp_s32(dm + 0x7E8, psp_l32(dm + 0x7E8) | 0x18);   // 8: ends at its end, 0x10: the fighter's matrix frozen at the start (0x089AB094)
+    bool hold = ra == 0x0896F42Cu;   // without 8 the player (0x089AA5D4) clamps the frame to the last one and keeps playing
+    if (dm) psp_s32(dm + 0x7E8, psp_l32(dm + 0x7E8) | (hold ? 0x10u : 0x18u));   // 8: ends at its end, 0x10: the fighter's matrix frozen at the start (0x089AB094)
     if (slot < 8) { pc_on[slot].cma = cma; pc_on[slot].act = psp_l32(cb + 0x984); }
     return true;
 }
@@ -1773,11 +1817,50 @@ static void pc_tick(Ctx& c, uint32_t cb) {   // 0x08919EB4(combatant), per fight
     if (!dm || psp_l32(dm + 0x7A0) != pc_on[slot].cma || !(psp_l32(dm + 0x7E8) & 1)) { pc_on[slot] = PreCam(); return; }
     if (psp_l32(cb + 0x984) != pc_on[slot].act) { mpm_call(c, 0x089AA53Cu, 0); pc_on[slot] = PreCam(); }
 }
+// technique CMAN (effect_common sub-pak 8, entry T - 1) for a cinematic whose node is not class 2 or 9: those start it themselves
+// (0x088A3D40, 0x088AA834) with 0x0887EC84, and 0x0887F058 stops it when the attacker leaves the attack states. TTT_TECH_CMAN=0 turns it off
+static uint32_t tc_act[8], tc_n[8];
+static void tc_tick(Ctx& c, uint32_t cb) {
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("TTT_TECH_CMAN"); on = !(e && *e == '0'); }
+    uint32_t slot = cb ? psp_l32(cb) : 99;
+    if (!on || slot >= 8) return;
+    uint32_t act = psp_l32(cb + 0x984);
+    if (act < 0x13Cu || act > 0x13Eu) { tc_act[slot] = 0; return; }
+    if (tc_act[slot] != act) { tc_act[slot] = act; tc_n[slot] = 0; }
+    if (tc_n[slot] >= 2 || ++tc_n[slot] != 2) return;   // second tick of the state: the fighter's own entry tick is done
+    auto ok = [](uint32_t p) { return p >= 0x08800000u && p < 0x10000000u; };
+    auto be = [](uint32_t a) { uint32_t v = psp_l32(a); return v >> 24 | (v >> 8 & 0xFF00u) | (v << 8 & 0xFF0000u) | v << 24; };
+    uint32_t id = psp_l32(cb + 0x2C), ent = id < 64 ? psp_l32(0x08B61178u + 4u * id) : 0, t = act - 0x13Cu;
+    uint32_t bp = ok(ent) ? psp_l32(ent + 0x92C) : 0, pak = ok(ent) ? psp_l32(ent + 0x50) : 0;
+    if (!ok(bp) || !ok(pak)) return;
+    int cls = (int8_t)psp_l8(bp + 0x138 + t);
+    if (cls == 2 || cls == 9) return;
+    uint32_t cma = 0, s0 = be(pak + 32), s1 = be(pak + 36);
+    if (be(pak) >= 8 && s1 > s0 + 0x10 && s0 < 0x1000000u) {
+        uint32_t sub = pak + (s0 & ~3u), o0 = be(sub + 4 * (t + 1)), o1 = be(sub + 4 * (t + 2));
+        if (be(sub) >= t + 1 && o1 > o0 + 0x20 && o1 <= s1 - s0) cma = sub + (o0 & ~3u);
+    }
+    static int logs = 0;
+    if (logs++ < 20) { printf("cman tecnica: luchador %u accion 0x%X clase %d, %s\n", id, act, cls, cma ? "arranca la camara 07 de la tecnica" : "sin camara 07 para esta tecnica"); fflush(stdout); }
+    if (!cma) return;
+    static uint32_t d = 0;
+    if (!d) d = psp_reserve(0x10);
+    psp_s32(d, cma); psp_s32(d + 4, id); psp_s32(d + 8, (uint32_t)(int32_t)(int16_t)psp_l16(bp + 0x18 + 2 * t));
+    mpm_call(c, 0x0887EC84u, d);
+}
+static void pc_end(Ctx& c, uint32_t cb) {   // 0x0891A49C(combatant): the game ends the fighter's camera cut
+    uint32_t slot = cb ? psp_l32(cb) : 99;
+    if (slot >= 8 || !pc_on[slot].cma) return;
+    uint32_t dm = psp_l32(0x08A7E248u);
+    if (dm && psp_l32(dm + 0x7A0) == pc_on[slot].cma && (psp_l32(dm + 0x7E8) & 1)) mpm_call(c, 0x089AA53Cu, 0);
+    pc_on[slot] = PreCam();
+}
 // transformation kits: <colour>/1_p/transform/form{N}_in.tanm, form{N}.tanm (loop), form{N}_aura.pak, form{N}.cma for transformation N
 // (1..4) of the parameters, each optional: a missing file keeps the original (375/376, the effect byte's aura set, event camera 036); 377 stays
 std::string psp_char_sub(uint32_t pak, const std::string& sub, const std::string& name, std::string* where);
 static const char* const TK_EL[4] = {"_in.tanm", ".tanm", "_aura.pak", ".cma"};
-struct TkFighter { uint32_t pak = 0, file[4] = {0, 0, 0, 0}; int form = -1; bool done[4] = {false, false, false, false}; };
+struct TkFighter { uint32_t pak = 0, file[4] = {0, 0, 0, 0}; int form = -1, gen = 0; bool done[4] = {false, false, false, false}; };
 static TkFighter tk_f[8];
 struct TkSet { uint32_t mgr = 0, S = 0; bool on = false; };
 static std::map<uint32_t, TkSet> tk_sets;   // aura pak -> its emitter set, parsed again for every transformation manager
@@ -1801,7 +1884,7 @@ static uint32_t tk_get(uint32_t slot, int form, int el) {
     uint32_t pak = hdr && hdr < 0x10000000u && psp_l32(hdr) == 0x6C644D70u ? lip_pak(hdr) : 0;
     if (!pak) return 0;
     TkFighter& k = tk_f[slot];
-    if (k.pak != pak || k.form != form) { k = TkFighter(); k.pak = pak; k.form = form; }
+    if (k.pak != pak || k.form != form || k.gen != psp_disc_reload_gen()) { k = TkFighter(); k.pak = pak; k.form = form; k.gen = psp_disc_reload_gen(); }
     if (k.done[el]) return k.file[el];
     k.done[el] = true;
     std::string where, nm = "form" + std::to_string(form + 1) + TK_EL[el], f = psp_char_sub(pak, "transform", nm, &where);
@@ -2084,7 +2167,8 @@ static void psp_wrap_body(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
     if (dir == 0x088F7140u) { moon_start(c, orig); return; }
     if (dir == 0x088871A4u) { moon_draw(c, orig); return; }
     if (dir == 0x0891A464u && pc_cut(c, orig)) return;
-    if (dir == 0x08919EB4u) { pc_tick(c, c.r[4]); tk_tick(c.r[4]); ro_fighter(c.r[4]); }
+    if (dir == 0x08919EB4u) { pc_tick(c, c.r[4]); tk_tick(c.r[4]); ro_fighter(c.r[4]); tc_tick(c, c.r[4]); }
+    if (dir == 0x0891A49Cu) pc_end(c, c.r[4]);
     if (dir == 0x088F5600u && tk_kind(c, orig)) return;
     if (dir == 0x0892A9A0u) { tk_spawn(c, orig); return; }
     if ((dir == 0x088F5600u || dir == 0x088F70ECu || dir == 0x088F7080u) && tfm_wrap(dir, c, orig)) return;
@@ -2116,11 +2200,36 @@ static void psp_wrap_body(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
     if (dir == 0x089AECE0u) {                 // 53: entity +0xA60 bit 0x02000000 (mini camera) turns on the camera-inside-box test that draws the
         static int n = 0, on = 0;             // fighter as a flat silhouette (render flag 0x200000); TTT_CAM_SILHOUETTE=1 keeps it
         if ((n++ & 255) == 0) { const char* e = getenv("TTT_CAM_SILHOUETTE"); on = e && *e ? atoi(e) : 0; }
-        uint32_t a = c.r[4] + 0xA60, v = c.r[4] && c.r[4] < 0x10000000u ? psp_l32(a) : 0;
-        if (on || !(v & 0x02000000u)) { orig(c); return; }
-        psp_s32(a, v & ~0x02000000u);
-        orig(c);
-        psp_s32(a, psp_l32(a) | 0x02000000u);
+        uint32_t ent = c.r[4];
+        auto run = [&]() {
+            uint32_t a = ent + 0xA60, v = ent && ent < 0x10000000u ? psp_l32(a) : 0;
+            c.r[4] = ent;
+            if (on || !(v & 0x02000000u)) { orig(c); return; }
+            psp_s32(a, v & ~0x02000000u);
+            orig(c);
+            psp_s32(a, psp_l32(a) | 0x02000000u);
+        };
+        if (c6_log_on() && ent >= 0x08800000u && ent < 0x10000000u) { uint32_t scb = sup_owner(ent); if (scb) { run(); sup_log(ent, scb); return; } }
+        if (!(c6_obj && ent == c6_obj && battle_tick - c6_obj_tick < 8u && c6_log_on() && (psp_l32(ent + 0xA60) & 2u))) { run(); return; }
+        // TTT_C6_LOG=1: the class 6 model object per drawn frame: view verdict, cull box, matrix, skin of bone 8 and body submissions
+        auto okp = [](uint32_t p) { return p >= 0x08800000u && p < 0x10000000u; };
+        auto fv = [](uint32_t p) { uint32_t u = psp_l32(p); float x; memcpy(&x, &u, 4); return (double)x; };
+        uint32_t vp = psp_l32(ent + 0xB10);
+        run();
+        uint32_t f1 = okp(vp) ? psp_l32(vp) : 0;
+        static int ln = 0;
+        if (ln < 400) {
+            ln++;
+            uint32_t tb = psp_l32(ent + 0x16B0), ix = psp_l32(ent + 0x16B4), cp = psp_l32(0x08A7E25Cu);
+            tb = okp(tb) && ix < 8 ? psp_l32(tb + 4u * ix + 0xC) : 0;
+            uint32_t b8 = okp(tb) ? tb + 8u * 0x80u : 0;
+            printf("c6d: tick %u vb %u A60 0x%X vista 0x%X (%s) | caja (%.1f %.1f %.1f) (%.1f %.1f %.1f) | matriz (%.1f %.1f %.1f) piel8 (%.1f %.1f %.1f) | cuerpos %d | camara (%.1f %.1f %.1f)\n",
+                   battle_tick, psp_l32(0x08A78E14u), psp_l32(ent + 0xA60), f1, f1 & 2u ? "se dibuja" : "recortado",
+                   fv(ent + 0xB14), fv(ent + 0xB18), fv(ent + 0xB1C), fv(ent + 0xB20), fv(ent + 0xB24), fv(ent + 0xB28), fv(ent + 0x9F0), fv(ent + 0x9F4), fv(ent + 0x9F8),
+                   b8 ? fv(b8 + 0x30) : 0.0, b8 ? fv(b8 + 0x34) : 0.0, b8 ? fv(b8 + 0x38) : 0.0, psp_c6_calls,
+                   okp(cp) ? fv(cp + 544) : 0.0, okp(cp) ? fv(cp + 548) : 0.0, okp(cp) ? fv(cp + 552) : 0.0);
+            fflush(stdout);
+        }
         return;
     }
     if (dir == 0x0880740Cu) {                 // 54/86: animated map parts (group 7) add speed x 0.1 to their UV phase (+0x1C) on every draw;

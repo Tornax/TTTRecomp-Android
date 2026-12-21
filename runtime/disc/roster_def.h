@@ -30,7 +30,7 @@ static const uint8_t VANILLA[K_OLD] = {3, 4, 5, 6, 13, 14, 15, 16, 17, 18, 19, 2
 // select screen labels: [kind][lang] kind 0 name, 1 form right, 2 form left; lang 0 en, 1 es, 2 unused, 3 all; -2 unset, -1 empty, >= 0 a BT3 id
 struct Labels { int ref[3][4] = {{-2, -2, -2, -2}, {-2, -2, -2, -2}, {-2, -2, -2, -2}}; };
 struct VsLine { std::string rival; int rid = -2, line = 0; bool victory = false; };   // intro/victory line against a rival (key or BT3 id)
-struct Char { int sysid = -1, donor = 3, parent = -1; std::string mod, id, folder, name[3], form_old[2], key, tf_key[4], fu_key[3][2]; int form = -2, tf[4] = {-2, -2, -2, -2}, fu[3][2] = {{-2, -2}, {-2, -2}, {-2, -2}}; Labels lab; std::vector<VsLine> vs; };   // fu: fusion result and partner   // form: transformation text id (names as text), -1 none, -2 unset; tf: transformation targets (-2 as in the file, -1 none)
+struct Char { int sysid = -1, donor = 3, parent = -1; bool unlocked = true; std::string mod, id, folder, name[3], form_old[2], key, tf_key[4], fu_key[3][2]; int form = -2, tf[4] = {-2, -2, -2, -2}, fu[3][2] = {{-2, -2}, {-2, -2}, {-2, -2}}; Labels lab; std::vector<VsLine> vs; };   // fu: fusion result and partner   // form: transformation text id (names as text), -1 none, -2 unset; tf: transformation targets (-2 as in the file, -1 none)
 struct Rename { int sysid = -1, newid = -1, form = -2; std::string mod, name[3], form_old[2], tf_key[4], fu_key[3][2]; int tf[4] = {-2, -2, -2, -2}, fu[3][2] = {{-2, -2}, {-2, -2}, {-2, -2}}; Labels lab; std::vector<VsLine> vs; };   // an original character: own names, own BT3 id
 struct Defs {
     bool loaded = false;
@@ -287,6 +287,7 @@ inline void read_file(const std::string& path, const std::string& mod, bool take
             else if (k == "name" || k == "name_en") { cur->name[0] = v; if (k == "name") cur->name[1] = cur->name[2] = v; }
             else if (k == "name_es") cur->name[1] = v;
             else if (k == "voice_donor" || k == "base") cur->donor = v == "none" ? -1 : atoi(v.c_str());
+            else if (k == "unlocked") cur->unlocked = !(v == "0" || v == "no" || v == "off" || v == "false");
             else if (k == "form_en" || k == "form_es") cur->form_old[k == "form_es"] = v;
             else if (k == "form") cur->form = v == "none" ? -1 : atoi(v.c_str());
             else if (!ref_key(k, v, cur->tf_key, cur->fu_key, cur->vs)) label_key(k, v, cur->lab);

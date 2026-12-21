@@ -871,6 +871,7 @@ static void cm_open() {
         cm_ctl(L"BUTTON", L">", BS_OWNERDRAW | WS_TABSTOP, 128, 480, 28, 26, IDR_CNEXT);
         cm_ctl(L"BUTTON", L"Color files", BS_OWNERDRAW | WS_TABSTOP, 162, 480, 152, 26, IDR_F0);
         cm_ctl(L"BUTTON", L"Create", BS_OWNERDRAW | WS_TABSTOP, 16, 564, 76, 26, IDR_PCM);
+        cm_ctl(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, 16, 564, 34, 26, IDR_ULK);
         cm_ctl(L"STATIC", L"", 0, 16, 507, 1, 1, IDR_D_L);
         cm_ctl(L"BUTTON", L"Damaged (model)", BS_OWNERDRAW | WS_TABSTOP, 16, 507, 146, 26, IDR_D0);
         cm_ctl(L"BUTTON", L"Damaged (textures)", BS_OWNERDRAW | WS_TABSTOP, 168, 507, 146, 26, IDR_T0);

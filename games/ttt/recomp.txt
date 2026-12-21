@@ -25,7 +25,7 @@
 0x0898EFB4 0x08972760 0x0891DF68   # costume break: finishing technique test, action 0x113, throw start
 0x088553F0                        # change loader job: transformation waits for the new character
 0x0893A10C                        # clash event states: survival retries a dropped replacement request
-0x088581F8 0x08958724 0x08858C7C 0x08983E34 0x08984278 0x0890FBD0  # PD battles (item 90, pd_battle.inc): replacement gate, KO replace test, senzu count, fusion check / setup / member update
+0x088581F8 0x08958724 0x08858C7C 0x08983E34 0x08984278 0x0890FBD0 0x089982C4 0x08A5DDE0  # PD battles (item 90, pd_battle.inc): replacement gate, KO replace test, senzu count, fusion check / setup / member update, team defeated test
 0x089167E0                        # fighter special camera smoothing factor (item 51)
 0x0892424C 0x08894ACC             # blast end (52b): hit receive, attacker release
 0x089B303C 0x089AECE0             # team glow colour, render flags (close camera silhouette) (53)
@@ -38,7 +38,7 @@
 0x088F7140 0x088871A4             # transformation effect start, night moon sprite draw: stage sprite loaded in battle (core/hooks/wrappers60.inc moon_*)
 0x088F5600 0x088F70EC 0x088F7080  # transformation kind->set, manager update, manager term: artificial moon set from a mod (wrappers60.inc tfm_*)
 0x0892A9A0                        # transformation effect spawn: a kit aura with effect byte 0 (wrappers60.inc tk_spawn)
-0x0891A464 0x08919EB4             # fighter camera cut request, fighter demo camera update: pre-animation CMAN (wrappers60.inc pc_*)
+0x0891A464 0x08919EB4 0x0891A49C  # fighter camera cut request, fighter demo camera update, cut end: pre-animation CMAN (wrappers60.inc pc_*)
 0x089A6F28                        # stage collision BVH descent: depth guard (a cycle in the map data overflowed the stack)
 0x089DC2A0                        # HUD clash prompt
 0x0880E0C8                        # bone-matrix block size of objects (bone_room)

@@ -533,31 +533,37 @@ static void bc_mats(ChrCamS& s, float f) {
     }
 }
 
-// Power Impact camera (SZ): close shot of the locked hands, then a wide side shot of both with their auras. Every view copy takes it
-// (all fighters, local, LAN and online); local only, the fighters' cameras stay untouched
+// Power Impact camera (SZ), timed from the start of power_in: 0..0.40 s medium shot behind fighter A (wind-up), 0.47..0.87 s tight
+// tilted shot over A's shoulder (palms locked), then a high wide shot of both with their auras. Every view copy takes it
 static bool pw_cam(const Ctx& c, uint32_t pe, uint32_t pa) {
     if (!pwc_on || !pw_shared()) { pwc_on = false; return false; }
-    float A[3], B[3], M[3];
-    bc_look(pwc_a, A); bc_look(pwc_b, B);
-    for (int i = 0; i < 3; i++) M[i] = (A[i] + B[i]) * 0.5f;
+    float A[3], B[3], LA[3], LB[3];
+    bc_v(pwc_a + 0x40, A); bc_v(pwc_b + 0x40, B); bc_look(pwc_a, LA); bc_look(pwc_b, LB);
+    float M[3] = {(A[0] + B[0]) * 0.5f, (LA[1] + LB[1]) * 0.5f, (A[2] + B[2]) * 0.5f};
     float h = std::max(bc_h(pwc_a), bc_h(pwc_b)), dx = B[0] - A[0], dz = B[2] - A[2], l = sqrtf(dx * dx + dz * dz);
     float ux = l > 0.01f ? dx / l : 0.0f, uz = l > 0.01f ? dz / l : 1.0f, nx = uz, nz = -ux;
     if (pwc_side == 0.0f) {
-        pwc_side = (lf(pe) - M[0]) * nx + (lf(pe + 8) - M[2]) * nz >= 0.0f ? 1.0f : -1.0f;
-        printf("power: camara del evento, altura %.1f, separacion %.1f, lado %.0f\n", h, l, pwc_side);
+        pwc_side = 1.0f;   // fighter A on the left of the screen, as in SZ (measured: -1 mirrors it)
+        printf("power: camara del evento, altura %.1f, separacion %.1f, lado %.0f, inicio %d de %d\n", h, l, pwc_side, pwc_t0, pwc_t);
     }
-    float t = (float)pwc_t / (battle60() ? 60.0f : 30.0f), side, back, up, ang = 0.0f;
-    if (t < 1.2f) { float k = 1.0f - 0.15f * t / 1.2f; side = 0.75f * h * k; back = 0.35f * h * k; up = 0.1f * h; }
-    else { side = 2.4f * h; back = 0.6f * h; up = 0.45f * h; ang = 0.15f * bc_cl((t - 1.2f) / 3.3f, 0.0f, 1.0f) * pwc_side; }
-    float ox = nx * pwc_side * side - ux * back, oz = nz * pwc_side * side - uz * back, cs = cosf(ang), sn = sinf(ang);
-    float eye[3] = {M[0] + ox * cs + oz * sn, M[1] - up, M[2] + oz * cs - ox * sn};
+    float t = pwc_t0 < 0 ? 0.0f : (float)std::max(0, pwc_t - pwc_t0) / (battle60() ? 60.0f : 30.0f);
+    auto sm = [](float x) { x = bc_cl(x, 0.0f, 1.0f); return x * x * (3.0f - 2.0f * x); };
+    // per shot: along A->B, side, up, target along A->B, roll
+    float k1 = 1.0f - 0.10f * bc_cl(t / 0.40f, 0.0f, 1.0f), k2 = 1.0f - 0.08f * bc_cl((t - 0.40f) / 0.47f, 0.0f, 1.0f);
+    float x3 = bc_cl((t - 1.07f) / 3.0f, 0.0f, 1.0f), a3 = 0.855f - 0.995f * x3, e3 = 0.70f - 0.23f * x3, d3 = (4.4f - 0.9f * x3) * h;   // wide shot: orbits from behind A to the side, lower and closer (SZ)
+    float S1[5] = {-(0.5f * l + 0.9f * h) * k1, 0.55f * h * k1, 0.15f * h, 0.15f * l, 0.0f};
+    float S2[5] = {-0.75f * h * k2, 0.45f * h * k2, 0.2f * h, 0.0f, 0.35f};
+    float S3[5] = {-d3 * cosf(e3) * sinf(a3), d3 * cosf(e3) * cosf(a3), d3 * sinf(e3), 0.0f, 0.0f};
+    float w12 = sm((t - 0.40f) / 0.07f), w23 = sm((t - 0.87f) / 0.20f), P[5];
+    for (int i = 0; i < 5; i++) { P[i] = S1[i] + (S2[i] - S1[i]) * w12; P[i] += (S3[i] - P[i]) * w23; }
+    float eye[3] = {M[0] + ux * P[0] + nx * pwc_side * P[1], M[1] - P[2], M[2] + uz * P[0] + nz * pwc_side * P[1]};
     float lim = bc_gf(c, 0x089B7440u), le = bc_lxz(eye);
     if (lim > 1.0f && lim < le) { eye[0] *= lim / le; eye[2] *= lim / le; }
-    float d[3] = {M[0] - eye[0], M[1] - eye[1], M[2] - eye[2]}, len = bc_len(d);
+    float d[3] = {M[0] + ux * P[3] - eye[0], M[1] - eye[1], M[2] + uz * P[3] - eye[2]}, len = bc_len(d);
     if (len < 0.001f) return false;
     for (float& v : d) v = bc_cl(v / len, -1.0f, 1.0f);
     for (int i = 0; i < 3; i++) ef(pe + 4 * i, eye[i]);
-    ef(pa, asinf(-d[1])); ef(pa + 4, atan2f(d[0], d[2])); ef(pa + 8, 0.0f);
+    ef(pa, asinf(-d[1])); ef(pa + 4, atan2f(d[0], d[2])); ef(pa + 8, P[4] * pwc_side);
     return true;
 }
 

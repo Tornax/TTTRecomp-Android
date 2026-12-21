@@ -36,9 +36,9 @@ static void pdm_rows(const Ctx& c, uint32_t o) {
 }
 
 static int pdm_step(int sel, int d) {
-    int s = sel + d;
-    if (s == 1 && !pd_menu_on()) s += d;
-    return s < 0 || s > 2 ? sel : s;
+    int s = (sel + d + 3) % 3;
+    if (s == 1 && !pd_menu_on()) s = (s + d + 3) % 3;
+    return s;
 }
 
 // PD: rows 0 and 3 (1 vs 1) set as the team screen's confirm leaves them, start at the character select (G+0x2E8 = 0)
@@ -78,7 +78,7 @@ static bool pdm_page(Ctx& c) {
     return true;
 }
 
-// 0x08A8F368: up/down without wrap, confirm 6 (free training) for Tag Team / PD or 4 (guide), back 0xA
+// 0x08A8F368: up/down with wrap, confirm 6 (free training) for Tag Team / PD or 4 (guide), back 0xA
 static void pdm_input(const Ctx& c, uint32_t o) {
     uint32_t pad = 0x08B4E990u, rep = psp_l32(pad + 0x34);
     if (rep & 0xC) {

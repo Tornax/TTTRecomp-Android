@@ -1399,6 +1399,35 @@ static void roster_assets(const std::string& root_d) {
     std::string cache = disc_dir + "/cache/roster";
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::u8path(cache), ec);
+    // a new character without its own small / mid / big image gets a transparent one: a cell of its own, where the generated render goes
+    auto blank = [&](int w, int h) {
+        std::string f = cache + "/blank_" + std::to_string(w) + "x" + std::to_string(h) + ".png";
+        if (is_file(f)) return f;
+        std::vector<uint8_t> raw((size_t)h * (1 + 4 * (size_t)w), 0), z = {0x78, 0x01}, o = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+        uint32_t a1 = 1, a2 = 0;
+        for (uint8_t v : raw) { a1 = (a1 + v) % 65521; a2 = (a2 + a1) % 65521; }
+        for (size_t p = 0; p < raw.size(); p += 65535) {
+            size_t n = std::min<size_t>(65535, raw.size() - p);
+            z.push_back(p + n == raw.size()); z.push_back(n & 255); z.push_back(n >> 8); z.push_back(~n & 255); z.push_back((~n >> 8) & 255);
+            z.insert(z.end(), raw.begin() + p, raw.begin() + p + n);
+        }
+        for (int k = 3; k >= 0; k--) z.push_back((uint8_t)(((a2 << 16 | a1) >> (8 * k)) & 255));
+        auto be = [&](uint32_t v) { for (int k = 3; k >= 0; k--) o.push_back((uint8_t)(v >> (8 * k))); };
+        auto chunk = [&](const char* t, const std::vector<uint8_t>& d) {
+            be((uint32_t)d.size());
+            size_t st = o.size();
+            o.insert(o.end(), t, t + 4); o.insert(o.end(), d.begin(), d.end());
+            uint32_t c = 0xFFFFFFFFu;
+            for (size_t q = st; q < o.size(); q++) { c ^= o[q]; for (int b = 0; b < 8; b++) c = c >> 1 ^ (0xEDB88320u & (0u - (c & 1))); }
+            be(~c);
+        };
+        std::vector<uint8_t> hd = {(uint8_t)(w >> 24), (uint8_t)(w >> 16), (uint8_t)(w >> 8), (uint8_t)w, (uint8_t)(h >> 24), (uint8_t)(h >> 16), (uint8_t)(h >> 8), (uint8_t)h, 8, 6, 0, 0, 0};
+        chunk("IHDR", hd); chunk("IDAT", z); chunk("IEND", {});
+        FILE* fp = fopen(f.c_str(), "wb");
+        if (!fp) return std::string();
+        fwrite(o.data(), 1, o.size(), fp); fclose(fp);
+        return f;
+    };
     int files = 0;
     // the five per-number descriptors (mid, small, name, both form labels) keep the same state count (his rule: a
     // shorter one crashes the game); images retarget the new states of the first three, the rest copy number 0
@@ -1422,6 +1451,7 @@ static void roster_assets(const std::string& root_d) {
                     if (!base) break;
                     std::string f = k == 2 ? img(c, std::string("name_") + pk[1] + ".png") : std::string();
                     if (f.empty()) f = img(c, std::string(K[k].png) + ".png");
+                    if (f.empty() && k < 2) f = blank(k == 0 ? 46 : 68, k == 0 ? 30 : 48);
                     if (f.empty()) continue;
                     int w = 0, h = 0, cols = 0;
                     if (!png_cabecera(f, &w, &h, &cols)) { printf("roster: %s no es un png valido\n", f.c_str()); continue; }
@@ -1471,6 +1501,7 @@ static void roster_assets(const std::string& root_d) {
     if (sel0.empty() || room0.empty()) { printf("roster: faltan 041.ags o 112.ags en %s\n", ra.c_str()); return; }
     for (auto* c : cs) {
         std::string f = img(c, "big.png");
+        if (f.empty()) f = blank(264, 172);
         if (f.empty()) continue;
         uint32_t a = (uint32_t)top + 1;
         char n1[64], n2[64], n3[64];
@@ -4537,6 +4568,12 @@ static void bt3_conv_make(const std::string& real, int kind, Bt3Conv& b) {
     if (kind == 1) b.ok = bt3::anim_tanm(d.data(), (uint32_t)d.size(), false, b.out) >= 0;
     else if (kind == 2) b.ok = bt3::vfx_pak(d.data(), (uint32_t)d.size(), b.out, b.st);
     else if (kind == 3) b.ok = bt3::common_pak(d.data(), (uint32_t)d.size(), b.out, b.st);
+    if (!b.ok && kind == 2) {   // not a VFX pak in any format: the game gets an unused VFX, never the raw bytes
+        bt3::be_pak(std::vector<std::vector<uint8_t>>(1), b.out);
+        b.st = bt3::EffStats(); b.ok = true;
+        static int bad_logs = 0;
+        if (bad_logs++ < 20) printf("disc: %s no es un pak de VFX valido (%u bytes), se sirve vacio\n", real.c_str(), (unsigned)d.size());
+    }
     static int logs = 0;
     if (b.st.models && logs++ < 40) printf("disc: %s: %d modelos de VFX traducidos%s\n", real.c_str(), b.st.models, b.st.bad ? ", con errores" : "");
 }
@@ -4557,8 +4594,12 @@ static int bt3_file_kind(const std::string& key, const Part& q, const std::strin
     if (q.sz < 8) return 0;
     bool rd = head_bytes(real, h, 8) == 8;
     uint32_t le = bt3::u32(h), be = (uint32_t)h[0] << 24 | (uint32_t)h[1] << 16 | (uint32_t)h[2] << 8 | h[3];
-    if (!rd || le >= be) return 0;
-    return ends_with(l, "_effect_common.pak") ? 3 : 2;
+    int bt = ends_with(l, "_effect_common.pak") ? 3 : 2;
+    if (!rd) return 0;
+    if (le < be) return bt;
+    uint32_t first = (uint32_t)h[4] << 24 | (uint32_t)h[5] << 16 | (uint32_t)h[6] << 8 | h[7];
+    if (be && be <= 4096 && first >= 4 + 4 * (be + 1) && first <= q.sz) return 0;
+    return bt;   // neither a TTT pak nor a BT3 one: the conversion rejects it and it is served empty
 }
 
 // a container inside a new character's colour that takes what it lacks from its colour 1 (link): the mod files are colour 1's
@@ -4618,7 +4659,12 @@ static void bt3_file_scan(Container& c, const std::string& key, const std::strin
             if (have[j] == 2) continue;
             if (!have[j]) bt3_conv_cache[reals[j]] = made[j];
             Part& q = c.parts[idx[j]];
-            if (!made[j].ok) { bad++; continue; }
+            if (!made[j].ok) {
+                bad++; q.type = 9; q.id = kinds[j]; q.sz = 0;
+                static int bad_logs = 0;
+                if (bad_logs++ < 20) printf("disc: %s: %s no se pudo leer o convertir, queda vacio\n", key.c_str(), q.fpath.c_str());
+                continue;
+            }
             q.type = 9; q.id = kinds[j]; q.sz = (uint32_t)made[j].out.size();
             if (Bt3Size* z = bt3_size_of("C" + std::to_string(kinds[j]), reals[j], true)) { z->num[0] = q.sz; z->hud = 0; bt3_sizes_dirty = true; }
             if (kinds[j] == 1) anm++; else { vfx += std::max(1, made[j].st.paks); tex += made[j].st.tex; }
@@ -7381,6 +7427,17 @@ std::string psp_char_sub(uint32_t pak, const std::string& sub, const std::string
     return "";
 }
 std::string psp_pre_cman(uint32_t pak, const std::string& name, std::string* where) { return psp_char_sub(pak, "pre_cman", name, where); }
+int psp_disc_reload_gen() { return rl_gen; }
+bool psp_file_sig(const std::string& f, uint64_t* sz, int64_t* date) {
+    std::error_code ec;
+    auto p = std::filesystem::u8path(f);
+    uintmax_t n = std::filesystem::file_size(p, ec);
+    if (ec) return false;
+    auto t = std::filesystem::last_write_time(p, ec);
+    if (ec) return false;
+    *sz = (uint64_t)n; *date = (int64_t)t.time_since_epoch().count();
+    return true;
+}
 // the game has that file of an original character (group k; kinds as psp_original_path)
 bool psp_original_exists(int k, int kind) {
     if (!disc_ready || k < 0 || kind < 0 || kind > 5) return false;

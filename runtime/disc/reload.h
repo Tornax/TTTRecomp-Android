@@ -1,7 +1,7 @@
 // item 64, stage 1: Ctrl+R rereads changed files from assets/Packfile and mods/*/Packfile without a restart
 // a watcher thread per root collects changed paths (ReadDirectoryChangesW, no polling); the game thread applies them between frames:
 // mod listing updated, BT3 sources dropped, containers listed again, held/built copies dropped, sizes, sectors and the game's index
-// (0x08AF3240 or the roster copy) updated. New entries, damaged (#dmg) entries and audio containers still need a restart
+// (0x08AF3240 or the roster copy) updated. New entries (a colour's first 1_p_dmg too), closed damaged paks and audio containers still need a restart
 static std::mutex rl_mx;
 static std::set<std::string> rl_paths;
 static std::atomic<bool> rl_over(false), rl_req(false);
@@ -217,7 +217,11 @@ static void rl_apply() {
         else rels.push_back(rel);
         bool found = false, gone = false;
         for (auto& r : rels) {
-            if (mod && !rl_mod_file(real, r)) { if (lost.size() < 64) lost.push_back(r); gone = true; continue; }
+            if (mod && !rl_mod_file(real, r)) {
+                bool extra = r.find("/pre_cman/") != std::string::npos || r.find("/transform/") != std::string::npos || r.find("/charge/") != std::string::npos;   // read from the mod's folder when used
+                if (!extra && lost.size() < 64) lost.push_back(r);
+                gone = true; continue;
+            }
             for (size_t pos = r.size(); pos != std::string::npos && pos > 0; pos = r.find_last_of('/', pos - 1)) {
                 std::string pre = r.substr(0, pos);
                 auto it = by_key.find(pre);
@@ -243,12 +247,12 @@ static void rl_apply() {
         if (x0.folder) {
             const Container* oc = container_of(x0.key);
             int type = oc ? oc->type : 1;
-            if (dmg_key(x0.key) || type == 3 || type == 5 || !oc) { skipped += (int)gk.second.size(); continue; }
+            if ((dmg_key(x0.key) && dmg_raw.count(x0.key)) || type == 3 || type == 5 || !oc) { skipped += (int)gk.second.size(); continue; }
             for (auto it = disc_containers.lower_bound(x0.key); it != disc_containers.end() && (it->first == x0.key || rl_prefix(it->first, kp)); ++it) saved.push_back(*it);
             tex_ids(*oc, x0.key, rl_ids0);
             Container c;
             bool rs = disc_rescan; disc_rescan = true;
-            bool ok = list_container(c, x0.key, disc_dir + "/Packfile/" + x0.key, type);
+            bool ok = list_container(c, x0.key, disc_dir + "/Packfile/" + dmg_strip(x0.key), type);
             disc_rescan = rs;
             if (!ok) { skipped += (int)gk.second.size(); continue; }
             resolve_txt1(disc_dir + "/Packfile/");
@@ -318,13 +322,42 @@ static void rl_apply() {
     disc_cache_write();
     printf("recarga: %d archivos cambiados, %d entradas recargadas%s%s, %d sin recargar, %.0f ms\n", files, done, shown.empty() ? "" : ": ", shown.c_str(), skipped,
            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    for (size_t k = 0; k < paths.size() && k < 6; k++) printf("recarga: cambiado %s\n", paths[k].c_str());
     for (size_t k = 0; k < lost.size() && k < 8; k++) printf("recarga: %s no pertenece a ninguna entrada actual (necesita reiniciar)\n", lost[k].c_str());
+}
+
+// a changed file still being written (saved under 400 ms ago, or not readable yet) delays the reload, 3 s at most
+static bool rl_settled() {
+    static std::chrono::steady_clock::time_point t0;
+    static bool waiting = false;
+    std::vector<std::string> paths;
+    { std::lock_guard<std::mutex> g(rl_mx); if (rl_paths.size() <= 64) paths.assign(rl_paths.begin(), rl_paths.end()); }
+    auto fnow = std::filesystem::file_time_type::clock::now();
+    std::string busy;
+    for (auto& s : paths) {
+        std::error_code ec;
+        auto p = std::filesystem::u8path(s);
+        if (!std::filesystem::is_regular_file(p, ec)) continue;
+        auto t = std::filesystem::last_write_time(p, ec);
+        if (!ec && fnow - t < std::chrono::milliseconds(400)) { busy = s; break; }
+        FILE* f = open_file(s, "rb", true);
+        if (!f) { busy = s; break; }
+        fclose(f);
+    }
+    auto now = std::chrono::steady_clock::now();
+    if (!busy.empty()) {
+        if (!waiting) { waiting = true; t0 = now; }
+        if (now - t0 < std::chrono::seconds(3)) return false;
+        printf("recarga: %s sigue ocupado tras 3 s, se recarga igual\n", busy.c_str());
+    } else if (waiting) printf("recarga: espera de %.0f ms a que terminara de guardarse un archivo\n", std::chrono::duration<double, std::milli>(now - t0).count());
+    waiting = false;
+    return true;
 }
 
 void psp_disc_reload_poll(bool blocked) {
     if (!rl_req || !disc_ready) return;
     if (blocked) { rl_req = false; printf("recarga: no disponible en combates en red\n"); return; }
-    if (disc_reading > 0 || hold_busy >= 0) return;
+    if (disc_reading > 0 || hold_busy >= 0 || !rl_settled()) return;
     rl_req = false;
     rl_apply();
 }

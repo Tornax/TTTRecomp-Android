@@ -586,9 +586,13 @@ def abrir_eff(ruta):
     comun = entradas(top[5]) if len(top[5]) >= 8 else []
     camaras = entradas(comun[7]) if len(comun) > 7 and len(comun[7]) >= 8 else None
     rearmado = pak_le(top[:5] + [pak_le(comun[:7] + [pak_le(camaras) if camaras is not None else comun[7]] + comun[8:]) if comun else top[5]])
-    if rearmado != d:
-        print('aviso: %s no coincide al rearmar; queda cerrado' % ruta)
+    n = struct.unpack_from('<I', d, 0)[0]
+    o = struct.unpack_from('<%dI' % (n + 1), d, 4)
+    if any(o[i] > o[i + 1] for i in range(n)) or o[n] > len(d):
+        print('aviso: %s tiene un indice invalido; queda cerrado' % ruta)
         return None
+    if rearmado != d:   # packed by another tool (other alignment): same parts, opened as well
+        print('bt3: %s con otra alineacion, se abre igual' % ruta)
     destino = seccion(ruta, '3_effects')
     tmp = preparar(destino)
     for i in range(5):

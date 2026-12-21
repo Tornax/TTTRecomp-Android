@@ -92,6 +92,34 @@ static uint32_t cs_start_dmg(uint32_t ra, uint32_t mem, uint32_t e) {
     if (logs++ < 20) printf("costume: inicio con traje danado nivel 2, equipo %u miembro %u jugador %d, indice %u -> %u\n", t, m, row + 1, e & 0xFFFFu, d);
     return d;
 }
+// PD: the costume follows each member (chosen level, level 1 textures earned in battle); the level 2 model of a bench member
+// goes in its gauge variant byte, which the switch and the relay pass to the model request
+static int cs_pdm[4] = {-1, -1, -1, -1};
+static void cs_pd(const Ctx& c, uint32_t k, uint32_t f) {
+    int t = pd_live && psp_l32(f + 0xC) ? (int)psp_l32(f + 4) : -1;
+    if (t < 0 || t > 1 || !pd_init[t] || pd_t[t].f != f || pd_t[t].n < 2 || k > 3) { if (k < 4) cs_pdm[k] = -1; return; }
+    PdTeam& T = pd_t[t];
+    for (int i = 0; i < T.n; i++) {
+        PdMem& M = T.m[i];
+        if (M.dk || i == T.act) continue;
+        M.dk = true;
+        uint32_t d = 0;
+        if (M.dl == 2 && psp_disc_dmg(hud_guest(c, 0x089C6CA0u, M.ch, M.co) & 0xFFFFu, &d)) M.g[9] = 1;
+    }
+    int a = T.pend >= 0 || T.sw_to >= 0 ? -1 : T.act;
+    if (a < 0 || a == cs_pdm[k]) return;
+    if (cs_pdm[k] < 0) { if (cs_f[k].sel2) T.m[a].dl = 2; else if (cs_f[k].lv1 && !T.m[a].dl) T.m[a].dl = 1; cs_pdm[k] = a; return; }
+    if (cs_pdm[k] < T.n) T.m[cs_pdm[k]].l1 = cs_f[k].lv1;
+    PdMem& M = T.m[a];
+    uint32_t d = 0;
+    bool has2 = psp_disc_dmg(cs_index(c, f), &d);
+    cs_f[k].sel2 = M.dl == 2 && has2;
+    cs_f[k].lv1 = M.l1 || M.dl == 1;
+    cs_lv1_slot[psp_l32(f + 0x2C) & 7u] = cs_f[k].lv1;
+    cs_pdm[k] = a;
+    static int logs = 0;
+    if (logs++ < 20) printf("costume: pd equipo %d entra el miembro %d con traje %d (nivel 1 %s)\n", t, a, cs_f[k].sel2 ? 2 : M.dl, cs_f[k].lv1 ? "si" : "no");
+}
 static void cs_flag(uint32_t f) {
     uint8_t now = psp_l8(f + 0xDD4);
     if (now < psp_l8(f + 0x152B)) psp_s8(f + 0x11E7, psp_l8(f + 0xEA3));
@@ -106,11 +134,11 @@ static void costume_tick(const Ctx& c) {
     uint32_t n = psp_l32(t), b = psp_l32(t + 4);
     if (!n || n > 4 || !guest_ptr(b)) return;
     static bool start = false;
-    if (t != cs_table) { for (auto& x : cs_f) x = CsSt(); for (auto& x : cs_lv1_slot) x = false; for (auto& x : cs_thr_atk) x = 0; cs_table = t; start = true; }
+    if (t != cs_table) { for (auto& x : cs_pdm) x = -1; for (auto& x : cs_f) x = CsSt(); for (auto& x : cs_lv1_slot) x = false; for (auto& x : cs_thr_atk) x = 0; cs_table = t; start = true; }
     if (vb - cs_frame > 60) {   // a new battle starts with every fighter at full life (a pause in battle does not)
         bool full = true;
         for (uint32_t k = 0; k < n; k++) { uint32_t f = b + 0x1A90u * k; if (psp_l32(f + 0xC) && psp_l32(f + 0x1A34) != psp_l32(f + 0x1A38)) full = false; }
-        if (full) { for (auto& x : cs_f) { x.lv1 = false; x.sel2 = false; } for (auto& x : cs_lv1_slot) x = false; start = true; }
+        if (full) { for (auto& x : cs_pdm) x = -1; for (auto& x : cs_f) { x.lv1 = false; x.sel2 = false; } for (auto& x : cs_lv1_slot) x = false; start = true; }
     }
     if (start) {   // the costume chosen in the select: level 2 is already damaged (no break), level 1 starts with its textures
         cs_sel_load();
@@ -135,6 +163,7 @@ static void costume_tick(const Ctx& c) {
     cs_frame = vb;
     for (uint32_t k = 0; k < n; k++) {
         uint32_t f = b + 0x1A90u * k;
+        if (!start) cs_pd(c, k, f);
         int32_t life = (int32_t)psp_l32(f + 0x1A34), was = cs_f[k].life;
         cs_f[k].life = life;
         if (cs_f[k].sel2 && psp_l32(f + 0xC) && !cs_damaged(f)) {   // the battle setup clears the gauge variant after the start tick
