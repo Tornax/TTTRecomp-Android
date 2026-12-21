@@ -29,6 +29,7 @@ static bool vkr_m3d_paste(int k, int x0, int y0, int x1, int y1, bool pin);
 static bool vkr_m3d_zoom(int k, int sx0, int sy0, int sx1, int sy1, float px, float py, float z, int ylim);
 static bool vkr_m3d_under(int x0, int y0, int x1, int y1);
 static void vkr_flush_queue();
+static bool vkr_gr_gl_init();
 static void vkr_bars_back(bool begin);
 static void vkr_fx_late();
 static void vkr_cap_read();
@@ -6457,7 +6458,7 @@ static GLuint gr_sh(GLenum ty, const char* src) {
     return s;
 }
 static bool gr_gl() {
-    if (vk_ready()) { gr_ok = 0; return false; }
+    if (vk_ready()) return vkr_gr_gl_init();
     if (gr_ok >= 0) return gr_ok > 0;
     gr_ok = 0;
     T_grTfv tfv = (T_grTfv)gl_proc("glTransformFeedbackVaryings"); T_grTexb texb = (T_grTexb)gl_proc("glTexBuffer"); T_grAip aip = (T_grAip)gl_proc("glVertexAttribIPointer");

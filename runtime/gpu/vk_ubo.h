@@ -56,6 +56,49 @@ struct alignas(16) VkUboGlrLitec {
     float st_ref, _pf0, _pf1, _pf2;
 };
 
+struct alignas(16) VkUboGlrFast {
+    int32_t usar_tex, tf_modo, tf_alfa, tf_dbl;
+    int32_t at_fn, at_ref, at_msk, st_on;
+    int32_t alfa_doble, at_on, _p0, _p1;
+    float st_ref, _pf0, _pf1, _pf2;
+};
+
+struct alignas(16) VkUboGlrKi {
+    float toon_px[4];
+    float fx_lp[4][4];
+    float fx_lc[4][4];
+    float ki_a[4];
+    float ki_q[6][4];
+    float ki_cut, st_ref, _pf0, _pf1;
+    int32_t usar_tex, tf_modo, tf_alfa, tf_dbl;
+    int32_t at_fn, at_ref, at_msk, st_on;
+    int32_t alfa_doble, _p0, _p1, _p2;
+};
+
+struct alignas(16) VkUboGlrCel {
+    float toon_px[4];
+    float water_c[4];
+    float water_w[4];
+    float wet_k[4];
+    float chg_k[4];
+    float toon_k[4];
+    float toon_k2[4];
+    float toon_k3[4];
+    float toon_k4[4];
+    float toon_bolt[4];
+    float metal_nf[16][4];
+    float toon_edge, toon_tphl, st_ref, _pf0;
+    int32_t toon_mode, toon_tpx, usar_tex, tf_modo;
+    int32_t tf_alfa, tf_dbl, at_on, at_fn;
+    int32_t at_ref, at_msk, st_on, alfa_doble;
+};
+
+struct alignas(16) VkUboOlFuse2 {
+    int32_t u_n, _p0, _p1, _p2;
+    float u_off[4][4];
+    float u_box[4][4];
+};
+
 struct alignas(16) VkUboRs {
     int32_t n, _p0, _p1, _p2;
 };
@@ -172,6 +215,12 @@ struct alignas(16) VkUboPres {
     float razon[2], tramo[2];
     float nitidez, velo, _p0, _p1;
     int32_t modo, bgr, _i0, _i1;
+};
+
+struct alignas(16) VkUboPresFast {
+    float tc_off[2], tc_scale[2];
+    float inv_tex[2], tc_max[2];
+    float sharp_d[2], nitidez, _p0;
 };
 
 struct alignas(16) VkUboTouch {

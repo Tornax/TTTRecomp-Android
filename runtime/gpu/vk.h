@@ -24,6 +24,9 @@ typedef HWND TttVkWindow;
 #include <SDL.h>
 #include <SDL_vulkan.h>
 #include <dlfcn.h>
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
 typedef SDL_Window* TttVkWindow;
 #endif
 
@@ -108,6 +111,7 @@ typedef SDL_Window* TttVkWindow;
     X(vkCreateFramebuffer) \
     X(vkDestroyFramebuffer) \
     X(vkCreateGraphicsPipelines) \
+    X(vkCreateComputePipelines) \
     X(vkDestroyPipeline) \
     X(vkCreateDescriptorPool) \
     X(vkDestroyDescriptorPool) \
@@ -145,6 +149,7 @@ typedef SDL_Window* TttVkWindow;
     X(vkCmdBindIndexBuffer) \
     X(vkCmdDraw) \
     X(vkCmdDrawIndexed) \
+    X(vkCmdDispatch) \
     X(vkCmdClearAttachments) \
     X(vkCmdClearColorImage) \
     X(vkCmdClearDepthStencilImage) \
@@ -184,10 +189,14 @@ enum VkFmtId : uint8_t {
 
 enum VkVtxType : uint8_t {
     VKV_NONE = 0,
-    VKV_GE = 1,    // VtxGL (88 bytes)
-    VKV_WSE = 2,   // water splash particle (40 bytes)
-    VKV_SM = 3,    // smooth motion (32 bytes)
-    VKV_PB = 4     // planet burst (36 bytes)
+    VKV_GE = 1,          // VtxGL (88 bytes, 11 attrs)
+    VKV_WSE = 2,         // water splash particle (40 bytes)
+    VKV_SM = 3,          // smooth motion (40 bytes)
+    VKV_PB = 4,          // planet burst (36 bytes)
+    VKV_GE_FAST = 5,     // VtxGL (88 bytes, 3 attrs: pos, uv, col)
+    VKV_GE_FAST_MT = 6,  // VtxGL (88 bytes, 4 attrs: pos, uv, col, wat)
+    VKV_GE_KI = 7,       // VtxGL (88 bytes, 4 attrs: pos, uv, col, vps)
+    VKV_GE_POS_UV = 8    // VtxGL (88 bytes, 2 attrs: pos, uv)
 };
 
 // Shader program IDs (each backed by embedded SPIR-V in vk_spv.inc)
@@ -196,6 +205,17 @@ enum VkProgId : uint16_t {
     VKP_GLR_FULL,
     VKP_GLR_LITE,
     VKP_GLR_LITEC,
+    VKP_GLR_FAST0,
+    VKP_GLR_FAST_NOOP,
+    VKP_GLR_FAST_AT,
+    VKP_GLR_FAST_MT,
+    VKP_GLR_KI0,
+    VKP_GLR_KI_AT,
+    VKP_GLR_CEL0,
+    VKP_GLR_CEL_AT,
+    VKP_GLR_LITEC_FAST,
+    VKP_OL_FUSE1,
+    VKP_OL_FUSE2,
     VKP_RS,
     VKP_RS_DEP,
     VKP_OCC,
@@ -220,6 +240,9 @@ enum VkProgId : uint16_t {
     VKP_SM_WARP_MS,
     VKP_PB,
     VKP_PRES,
+    VKP_PRES_CR0,
+    VKP_PRES_CR1,
+    VKP_PRES_BIL,
     VKP_TOUCH,
     VKP_UI,
     VKP_COUNT
@@ -249,6 +272,7 @@ struct VkTexObj {
     uint8_t wrapU = 0, wrapV = 0;                      // 0=clamp, 1=repeat
     float aniso = 1.0f, lodBias = 0.0f;
     int maxLevel = 15;
+    mutable VkSampler cachedSmp = VK_NULL_HANDLE;
     uint64_t gen = 0; // incremented on image recreate (invalidates FBs/caches)
 };
 
@@ -263,6 +287,8 @@ struct VkRpKey {
     uint8_t storeCol = 0;    // 0=STORE, 1=DONT_CARE
     uint8_t loadDep = 0;     // 0=LOAD, 1=CLEAR, 2=DONT_CARE
     uint8_t storeDep = 0;    // 0=STORE, 1=DONT_CARE
+    uint8_t loadSt = 0;      // 0=LOAD, 1=CLEAR, 2=DONT_CARE
+    uint8_t storeSt = 0;     // 0=STORE, 1=DONT_CARE
     uint8_t colFinal = 0;    // 0=COLOR_ATT, 1=PRESENT, 2=SHADER_READ
     bool operator==(const VkRpKey& o) const { return memcmp(this, &o, sizeof(*this)) == 0; }
 };
@@ -304,8 +330,26 @@ struct VkRecSlot {
     int dpoolCur = 0;
     uint64_t serial = 0;
     bool submitted = false;
+    size_t grGpPos = 0;
+    size_t grOutVtxPos = 0;
     uint64_t ord = 0;   // which buffer of its recorder this is (see VkRec::nBegun)
 };
+
+struct VkDsCacheEnt {
+    uint64_t h1 = 0, h2 = 0;
+    VkBuffer uboBuf = VK_NULL_HANDLE;
+    uint32_t uboSize = 0;
+    uint32_t gen = 0;
+    uint16_t prog = 0;
+    VkDescriptorSet ds = VK_NULL_HANDLE;
+};
+struct VkPipeCacheEnt {
+    VkPipeKey key{};
+    VkPipeline pipe = VK_NULL_HANDLE;
+    bool valid = false;
+};
+static constexpr int VK_DS_CACHE_N = 1024;
+static constexpr int VK_PIPE_CACHE_N = 256;
 
 struct VkRec {
     VkRecSlot slots[VK_INFLIGHT];
@@ -320,15 +364,48 @@ struct VkRec {
     VkFmtId curColFmtId = VKF_NONE;
     VkFmtId curDepFmtId = VKF_NONE;
     int curW = 0, curH = 0, curSamples = 1;
+    int curAreaW = 0, curAreaH = 0;
     VkRenderPass curRp = VK_NULL_HANDLE;
     VkPipeline curPipe = VK_NULL_HANDLE;
     uint16_t curProg = 0;
-    // Descriptor cache for consecutive draws using the same samplers
-    VkDescriptorSet lastDs = VK_NULL_HANDLE;
-    uint16_t lastDsProg = 0;
-    uint64_t lastDsHash = 0;
+    // Per-slot descriptor set hash cache + bound descriptor/pipeline/buffer dedup
+    VkDsCacheEnt dsCache[VK_DS_CACHE_N];
+    uint32_t dsCacheGen = 1;
+    VkDescriptorSet boundDs = VK_NULL_HANDLE;
+    VkPipelineLayout boundPl = VK_NULL_HANDLE;
+    uint32_t boundDynOff = 0xFFFFFFFFu;
+    bool boundHasUbo = false;
+    // Lock-free per-recorder pipeline cache
+    VkPipeCacheEnt pipeCache[VK_PIPE_CACHE_N];
+    // Dynamic state & VBO/IBO bind dedup
+    uint8_t dynValid = 0;
+    float dvx = 0, dvy = 0, dvw = 0, dvh = 0;
+    int dsx = 0, dsy = 0, dsw = 0, dsh = 0;
+    float dBlend[4] = {};
+    float dBiasC = 0, dBiasS = 0;
+    uint32_t dStCmp = 0, dStWr = 0, dStRef = 0;
+    VkBuffer boundVbo = VK_NULL_HANDLE, boundIbo = VK_NULL_HANDLE;
+    VkDeviceSize boundVboOff = 0, boundIboOff = 0;
+    // Cached CPU-RAM copy of last UBO upload for fast L1 dedup (avoids WC readback)
+    VkBuffer lastUboBuf = VK_NULL_HANDLE;
+    uint32_t lastUboOff = 0;
+    size_t lastUboSz = 0;
+    uint8_t lastUboData[1024] = {};
     std::atomic<uint64_t> nBegun{0}, nSent{0}, nDone{0};   // command buffers started, handed to the queue and finished
 };
+
+// GPU resident mesh compute helpers (Vulkan counterpart to GL transform feedback gr_*)
+struct VkPushGr {
+    int32_t tmv, np, cbase, bbase;
+    uint32_t nv, gpBase, outBase, pad2;
+    float tu[24];
+};
+struct VkGrCopyRegion { uint32_t slot, n, off; };
+bool vk_gr_init(uint32_t* outMcap, uint32_t* outPcap);
+bool vk_gr_upload_gm(VkRec& r, const float* mstage, size_t mstageFloats, const VkGrCopyRegion* ups, size_t nUps, size_t mtVec4);
+void vk_gr_ensure_slot(VkRec& r, size_t gpBytes, uint32_t nv);
+VkBuffer vk_gr_dispatch(VkRec& r, const float* gpData, size_t gpBytes, VkPushGr& pc, VkDeviceSize* outVboOff);
+bool vk_gr_readback(VkRec& r, VkBuffer srcBuf, VkDeviceSize srcOff, size_t bytes, void* dst);
 
 // Public Vulkan core API
 bool vk_wanted();
@@ -374,18 +451,25 @@ void vk_wait_idle();
 void vk_gc_deferred();
 void* vk_ring_alloc(VkRec& r, VkRingBuf& rb, size_t bytes, size_t align, VkBuffer* outBuf, VkDeviceSize* outOff);
 bool vk_upload_ubo(VkRec& r, const void* data, size_t sz, VkBuffer* outBuf, uint32_t* outOff);
+bool vk_upload_ubo_dedup(VkRec& r, const void* data, size_t sz, VkBuffer* outBuf, uint32_t* outOff);
 bool vk_upload_vbo(VkRec& r, const void* data, size_t sz, VkBuffer* outBuf, VkDeviceSize* outOff);
 
 // Render passes, framebuffers, shaders & pipelines
 VkRenderPass vk_rp_get(const VkRpKey& k);
 VkFramebuffer vk_fb_get(VkRenderPass rp, VkImageView col, uint64_t colGen, VkImageView dep, uint64_t depGen, int w, int h);
+void vk_begin_pass_tex_ex(VkRec& r, uint32_t colId, uint32_t depId, uint8_t loadColOp, const float clearRgba[4], uint8_t loadDepOp, uint8_t loadStOp, float clearD, uint32_t clearS, int overrideH = 0, int areaW = 0, int areaH = 0, uint8_t storeDepOp = 0, uint8_t storeStOp = 0);
 void vk_begin_pass_tex(VkRec& r, uint32_t colId, uint32_t depId, bool clearCol, const float clearRgba[4], bool clearDep, float clearD, uint32_t clearS, int overrideH = 0);
+void vk_ensure_pass_tex_ex(VkRec& r, uint32_t colId, uint32_t depId, int overrideH = 0, int needW = 0, int needH = 0, int defAreaW = 0, int defAreaH = 0);
 void vk_ensure_pass_tex(VkRec& r, uint32_t colId, uint32_t depId, int overrideH = 0);
 void vk_ensure_pass_swap(VkRec& r);
 VkPipeline vk_pipe_get(const VkPipeKey& k, VkRenderPass rp);
+VkPipeline vk_pipe_get_rec(VkRec& r, const VkPipeKey& k, VkRenderPass rp);
 VkPipelineLayout vk_prog_layout(VkProgId id);
 VkDescriptorSet vk_desc_bind(VkRec& r, VkProgId prog, const uint32_t* texIds, int nTex, VkDeviceSize uboSize, uint32_t uboDynOff, VkBuffer uboBuf);
 void vk_bind_dyn_state(VkCommandBuffer cmd, float vx, float vy, float vw, float vh, int sx, int sy, int sw, int sh, const float blendConst[4] = nullptr, float biasConst = 0.0f, float biasSlope = 0.0f, uint32_t stRef = 0, uint32_t stCmpMask = 0xFF, uint32_t stWriteMask = 0xFF);
+void vk_bind_dyn_state_rec(VkRec& r, float vx, float vy, float vw, float vh, int sx, int sy, int sw, int sh, const float blendConst[4] = nullptr, float biasConst = 0.0f, float biasSlope = 0.0f, uint32_t stRef = 0, uint32_t stCmpMask = 0xFF, uint32_t stWriteMask = 0xFF);
+void vk_bind_vbo_rec(VkRec& r, VkBuffer vbo, VkDeviceSize off);
+void vk_bind_ibo_rec(VkRec& r, VkBuffer ibo, VkDeviceSize off);
 
 // Swapchain frame lifecycle (window thread)
 bool vk_frame_begin(int* outW, int* outH, bool clearBlack = true);
@@ -697,13 +781,14 @@ static bool vk_ring_create(VkRingBuf& rb, size_t cap, VkBufferUsageFlags usage) 
 }
 
 static VkDescriptorPool vk_make_dpool() {
-    VkDescriptorPoolSize ps[2] = {
+    VkDescriptorPoolSize ps[3] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 8192},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768}
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32}
     };
     VkDescriptorPoolCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     ci.maxSets = 8192;
-    ci.poolSizeCount = 2;
+    ci.poolSizeCount = 3;
     ci.pPoolSizes = ps;
     VkDescriptorPool dp = VK_NULL_HANDLE;
     vkf::vkCreateDescriptorPool(g_vk_dev, &ci, nullptr, &dp);
@@ -793,11 +878,23 @@ static bool vk_build_progs() {
     bool ok = true;
     // Main GE shaders:
     // GLR_FULL: UBO(0), tex0(1), texm[7](2), pal0(3), ramp0(4), metal0(5), dst0(6), occ0(7) -> 13 samplers
-    ok &= add(VKP_GLR_FULL,  VKSPV_GLR_VS, sizeof(VKSPV_GLR_VS), VKSPV_GLR_FS, sizeof(VKSPV_GLR_FS), true, {1, 7, 1, 1, 1, 1, 1});
+    ok &= add(VKP_GLR_FULL,      VKSPV_GLR_VS,         sizeof(VKSPV_GLR_VS),         VKSPV_GLR_FS,            sizeof(VKSPV_GLR_FS),            true,  {1, 7, 1, 1, 1, 1, 1});
     // GLR_LITE: UBO(0), tex0(1), texm[7](2), pal0(3) -> 9 samplers
-    ok &= add(VKP_GLR_LITE,  VKSPV_GLR_VS, sizeof(VKSPV_GLR_VS), VKSPV_GLR_LITE_FS, sizeof(VKSPV_GLR_LITE_FS), true, {1, 7, 1});
+    ok &= add(VKP_GLR_LITE,      VKSPV_GLR_VS,         sizeof(VKSPV_GLR_VS),         VKSPV_GLR_LITE_FS,       sizeof(VKSPV_GLR_LITE_FS),       true,  {1, 7, 1});
     // GLR_LITEC: UBO(0), tex0(1), pal0(2), dst0(3) -> 3 samplers
-    ok &= add(VKP_GLR_LITEC, VKSPV_GLR_VS, sizeof(VKSPV_GLR_VS), VKSPV_GLR_LITEC_FS, sizeof(VKSPV_GLR_LITEC_FS), true, {1, 1, 1});
+    ok &= add(VKP_GLR_LITEC,     VKSPV_GLR_VS,         sizeof(VKSPV_GLR_VS),         VKSPV_GLR_LITEC_FS,      sizeof(VKSPV_GLR_LITEC_FS),      true,  {1, 1, 1});
+    // Specialized FP16 GE shaders (1-3 samplers, lean vertex inputs)
+    ok &= add(VKP_GLR_FAST0,     VKSPV_GLR_VS_FAST,    sizeof(VKSPV_GLR_VS_FAST),    VKSPV_GLR_FS_FAST0,      sizeof(VKSPV_GLR_FS_FAST0),      true,  {1});
+    ok &= add(VKP_GLR_FAST_NOOP, VKSPV_GLR_VS_FAST,    sizeof(VKSPV_GLR_VS_FAST),    VKSPV_GLR_FS_FAST_NOOP,  sizeof(VKSPV_GLR_FS_FAST_NOOP),  true,  {1});
+    ok &= add(VKP_GLR_FAST_AT,   VKSPV_GLR_VS_FAST,    sizeof(VKSPV_GLR_VS_FAST),    VKSPV_GLR_FS_FAST_AT,    sizeof(VKSPV_GLR_FS_FAST_AT),    true,  {1});
+    ok &= add(VKP_GLR_FAST_MT,   VKSPV_GLR_VS_FAST_MT, sizeof(VKSPV_GLR_VS_FAST_MT), VKSPV_GLR_FS_FAST_MT,    sizeof(VKSPV_GLR_FS_FAST_MT),    true,  {1, 7});
+    ok &= add(VKP_GLR_KI0,       VKSPV_GLR_VS_KI,      sizeof(VKSPV_GLR_VS_KI),      VKSPV_GLR_FS_KI0,        sizeof(VKSPV_GLR_FS_KI0),        true,  {1});
+    ok &= add(VKP_GLR_KI_AT,     VKSPV_GLR_VS_KI,      sizeof(VKSPV_GLR_VS_KI),      VKSPV_GLR_FS_KI_AT,      sizeof(VKSPV_GLR_FS_KI_AT),      true,  {1});
+    ok &= add(VKP_GLR_CEL0,      VKSPV_GLR_VS,         sizeof(VKSPV_GLR_VS),         VKSPV_GLR_FS_CEL0,       sizeof(VKSPV_GLR_FS_CEL0),       true,  {1, 1, 1});
+    ok &= add(VKP_GLR_CEL_AT,    VKSPV_GLR_VS,         sizeof(VKSPV_GLR_VS),         VKSPV_GLR_FS_CEL_AT,     sizeof(VKSPV_GLR_FS_CEL_AT),     true,  {1, 1, 1});
+    ok &= add(VKP_GLR_LITEC_FAST,VKSPV_GLR_VS_FAST,    sizeof(VKSPV_GLR_VS_FAST),    VKSPV_GLR_FS_LITEC_FAST, sizeof(VKSPV_GLR_FS_LITEC_FAST), true,  {1, 1, 1});
+    ok &= add(VKP_OL_FUSE1,      VKSPV_OL_FUSE1_VS,    sizeof(VKSPV_OL_FUSE1_VS),    VKSPV_OL_FUSE1_FS,       sizeof(VKSPV_OL_FUSE1_FS),       false, {1, 1});
+    ok &= add(VKP_OL_FUSE2,      VKSPV_FS_TRI_VS,      sizeof(VKSPV_FS_TRI_VS),      VKSPV_OL_FUSE2_FS,       sizeof(VKSPV_OL_FUSE2_FS),       true,  {1, 1});
     // Utility / post-processing passes:
     ok &= add(VKP_RS,        VKSPV_FS_TRI_VS, sizeof(VKSPV_FS_TRI_VS), VKSPV_RS_FS, sizeof(VKSPV_RS_FS), true, {1});
     ok &= add(VKP_RS_DEP,    VKSPV_FS_TRI_VS, sizeof(VKSPV_FS_TRI_VS), VKSPV_RS_DEP_FS, sizeof(VKSPV_RS_DEP_FS), false, {1});
@@ -823,9 +920,12 @@ static bool vk_build_progs() {
     ok &= add(VKP_SM_WARP_MS,VKSPV_FS_TRI_VS, sizeof(VKSPV_FS_TRI_VS), VKSPV_SM_WARP_MS_FS, sizeof(VKSPV_SM_WARP_MS_FS), true, {1, 1, 1, 1});
     ok &= add(VKP_PB,        VKSPV_PB_VS, sizeof(VKSPV_PB_VS), VKSPV_PB_FS, sizeof(VKSPV_PB_FS), true, {1});
     // Presentation, touch controls, F1 menu UI:
-    ok &= add(VKP_PRES,      VKSPV_PRES_VS, sizeof(VKSPV_PRES_VS), VKSPV_PRES_FS, sizeof(VKSPV_PRES_FS), true, {1});
-    ok &= add(VKP_TOUCH,     VKSPV_PRES_VS, sizeof(VKSPV_PRES_VS), VKSPV_TOUCH_FS, sizeof(VKSPV_TOUCH_FS), true, {});
-    ok &= add(VKP_UI,        VKSPV_UI_VS, sizeof(VKSPV_UI_VS), VKSPV_UI_FS, sizeof(VKSPV_UI_FS), true, {1});
+    ok &= add(VKP_PRES,      VKSPV_PRES_VS, sizeof(VKSPV_PRES_VS), VKSPV_PRES_FS,     sizeof(VKSPV_PRES_FS),     true, {1});
+    ok &= add(VKP_PRES_CR0,  VKSPV_PRES_VS, sizeof(VKSPV_PRES_VS), VKSPV_PRES_CR0_FS, sizeof(VKSPV_PRES_CR0_FS), true, {1});
+    ok &= add(VKP_PRES_CR1,  VKSPV_PRES_VS, sizeof(VKSPV_PRES_VS), VKSPV_PRES_CR1_FS, sizeof(VKSPV_PRES_CR1_FS), true, {1});
+    ok &= add(VKP_PRES_BIL,  VKSPV_PRES_VS, sizeof(VKSPV_PRES_VS), VKSPV_PRES_BIL_FS, sizeof(VKSPV_PRES_BIL_FS), true, {1});
+    ok &= add(VKP_TOUCH,     VKSPV_PRES_VS, sizeof(VKSPV_PRES_VS), VKSPV_TOUCH_FS,    sizeof(VKSPV_TOUCH_FS),    true, {});
+    ok &= add(VKP_UI,        VKSPV_UI_VS,   sizeof(VKSPV_UI_VS),   VKSPV_UI_FS,       sizeof(VKSPV_UI_FS),       true, {1});
     return ok;
 }
 
@@ -1442,6 +1542,281 @@ VkRec& vk_rec_gpu() { return g_vk_rec_gpu; }
 VkRec& vk_rec_win() { return g_vk_rec_win; }
 VkPipelineLayout vk_prog_layout(VkProgId id) { return g_vk_progs[id].pl; }
 
+// ---- Native Vulkan Compute Resident Mesh Pipeline (gr_*) ----
+struct VkGrBuf {
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkMemAlloc mem{};
+    size_t cap = 0;
+};
+static bool g_vk_gr_ready = false;
+static uint32_t g_vk_gr_mcap = 0;
+static VkBuffer g_vk_gr_gm = VK_NULL_HANDLE;
+static VkMemAlloc g_vk_gr_gm_mem{};
+static size_t g_vk_gr_gm_cap = 0;
+static VkGrBuf g_vk_gr_gp[VK_INFLIGHT];
+static VkGrBuf g_vk_gr_out[VK_INFLIGHT];
+static VkDescriptorPool g_vk_gr_dpool = VK_NULL_HANDLE;
+static VkDescriptorSetLayout g_vk_gr_dsl = VK_NULL_HANDLE;
+static VkPipelineLayout g_vk_gr_pl = VK_NULL_HANDLE;
+static VkPipeline g_vk_gr_pipe = VK_NULL_HANDLE;
+static VkDescriptorSet g_vk_gr_ds[VK_INFLIGHT]{};
+static bool g_vk_gr_gm_written = false;
+
+static bool vk_gr_buf_make(VkGrBuf& b, size_t cap, VkBufferUsageFlags usage, VkMemoryPropertyFlags props) {
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = cap;
+    bi.usage = usage;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkf::vkCreateBuffer(g_vk_dev, &bi, nullptr, &b.buf) != VK_SUCCESS) return false;
+    VkMemoryRequirements mr{};
+    vkf::vkGetBufferMemoryRequirements(g_vk_dev, b.buf, &mr);
+    b.mem = vk_mem_alloc(mr, props, false);
+    if (!b.mem.mem) { vkf::vkDestroyBuffer(g_vk_dev, b.buf, nullptr); b.buf = VK_NULL_HANDLE; return false; }
+    vkf::vkBindBufferMemory(g_vk_dev, b.buf, b.mem.mem, b.mem.offset);
+    b.cap = cap;
+    return true;
+}
+
+static void vk_gr_buf_free_defer(VkGrBuf& b) {
+    if (!b.buf && !b.mem.mem) return;
+    VkDeferItem it{}; it.buf = b.buf; it.mem = b.mem;
+    vk_defer_push(it);
+    b.buf = VK_NULL_HANDLE; b.mem = {}; b.cap = 0;
+}
+
+static void vk_gr_ds_update(int slot) {
+    VkDescriptorBufferInfo bi[3]{};
+    bi[0] = {g_vk_gr_gm, 0, g_vk_gr_gm_cap};
+    bi[1] = {g_vk_gr_gp[slot].buf, 0, g_vk_gr_gp[slot].cap};
+    bi[2] = {g_vk_gr_out[slot].buf, 0, g_vk_gr_out[slot].cap};
+    VkWriteDescriptorSet ws[3]{};
+    for (int i = 0; i < 3; i++) {
+        ws[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        ws[i].dstSet = g_vk_gr_ds[slot];
+        ws[i].dstBinding = (uint32_t)i;
+        ws[i].descriptorCount = 1;
+        ws[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        ws[i].pBufferInfo = &bi[i];
+    }
+    vkf::vkUpdateDescriptorSets(g_vk_dev, 3, ws, 0, nullptr);
+}
+
+bool vk_gr_init(uint32_t* outMcap, uint32_t* outPcap) {
+    if (g_vk_gr_ready) {
+        if (outMcap) *outMcap = g_vk_gr_mcap;
+        if (outPcap) *outPcap = 4096;
+        return true;
+    }
+    if (!g_vk_dev || !vkf::vkCreateComputePipelines || !vkf::vkCmdDispatch) return false;
+    uint64_t maxSsbo = g_vk_props.limits.maxStorageBufferRange;
+    if (maxSsbo < (16ull << 20)) return false;
+    // GR_MT = 7 vec4s = 112 bytes per vertex; cap at 262144 verts (~28 MB)
+    uint32_t mcap = (uint32_t)std::min<uint64_t>(1u << 18, maxSsbo / 112ull);
+    size_t gmCap = (size_t)mcap * 112ull;
+
+    VkGrBuf gmTmp{};
+    if (!vk_gr_buf_make(gmTmp, gmCap, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+        printf("vk: gr_init fallo creando buffer gm (%zu MB)\n", gmCap >> 20);
+        return false;
+    }
+    g_vk_gr_gm = gmTmp.buf; g_vk_gr_gm_mem = gmTmp.mem; g_vk_gr_gm_cap = gmTmp.cap;
+
+    for (int i = 0; i < VK_INFLIGHT; i++) {
+        if (!vk_gr_buf_make(g_vk_gr_gp[i], 8ull << 20, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) return false;
+        if (!vk_gr_buf_make(g_vk_gr_out[i], 24ull << 20, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return false;
+    }
+
+    VkDescriptorSetLayoutBinding b[3]{};
+    for (uint32_t i = 0; i < 3; i++) {
+        b[i].binding = i;
+        b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        b[i].descriptorCount = 1;
+        b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo dci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dci.bindingCount = 3; dci.pBindings = b;
+    if (vkf::vkCreateDescriptorSetLayout(g_vk_dev, &dci, nullptr, &g_vk_gr_dsl) != VK_SUCCESS) return false;
+
+    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VkPushGr)};
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 1; plci.pSetLayouts = &g_vk_gr_dsl;
+    plci.pushConstantRangeCount = 1; plci.pPushConstantRanges = &pcr;
+    if (vkf::vkCreatePipelineLayout(g_vk_dev, &plci, nullptr, &g_vk_gr_pl) != VK_SUCCESS) return false;
+
+    VkShaderModule sm = vk_make_sm(VKSPV_GR_CS, sizeof(VKSPV_GR_CS));
+    if (!sm) return false;
+    VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpci.stage.module = sm;
+    cpci.stage.pName = "main";
+    cpci.layout = g_vk_gr_pl;
+    VkResult res = vkf::vkCreateComputePipelines(g_vk_dev, g_vk_pcache, 1, &cpci, nullptr, &g_vk_gr_pipe);
+    vkf::vkDestroyShaderModule(g_vk_dev, sm, nullptr);
+    if (res != VK_SUCCESS || !g_vk_gr_pipe) {
+        printf("vk: gr_init fallo creando pipeline de computo (%d)\n", (int)res);
+        return false;
+    }
+
+    VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * VK_INFLIGHT};
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpci.maxSets = VK_INFLIGHT; dpci.poolSizeCount = 1; dpci.pPoolSizes = &dps;
+    if (vkf::vkCreateDescriptorPool(g_vk_dev, &dpci, nullptr, &g_vk_gr_dpool) != VK_SUCCESS) return false;
+    VkDescriptorSetLayout dsls[VK_INFLIGHT];
+    for (int i = 0; i < VK_INFLIGHT; i++) dsls[i] = g_vk_gr_dsl;
+    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    dsai.descriptorPool = g_vk_gr_dpool; dsai.descriptorSetCount = VK_INFLIGHT; dsai.pSetLayouts = dsls;
+    if (vkf::vkAllocateDescriptorSets(g_vk_dev, &dsai, g_vk_gr_ds) != VK_SUCCESS) return false;
+    for (int i = 0; i < VK_INFLIGHT; i++) vk_gr_ds_update(i);
+
+    g_vk_gr_mcap = mcap;
+    g_vk_gr_ready = true;
+    g_vk_gr_gm_written = false;
+    if (outMcap) *outMcap = mcap;
+    if (outPcap) *outPcap = 4096;
+    printf("vk: gpu_res por computo listo (mallas hasta %u vertices, 4096 prims/vaciado, gm %zu MB)\n", mcap, gmCap >> 20);
+    fflush(stdout);
+    return true;
+}
+
+bool vk_gr_upload_gm(VkRec& r, const float* mstage, size_t mstageFloats, const VkGrCopyRegion* ups, size_t nUps, size_t mtVec4) {
+    if (!g_vk_gr_ready || !nUps || !mstageFloats) return true;
+    vk_rec_begin(r);
+    vk_rec_end_pass(r);
+    size_t nb = mstageFloats * 4;
+    VkBuffer sb = VK_NULL_HANDLE; VkDeviceSize soff = 0;
+    void* dst = vk_ring_alloc(r, r.slots[r.slotIdx].stg, nb, 16, &sb, &soff);
+    if (!dst) return false;
+    memcpy(dst, mstage, nb);
+    VkCommandBuffer cmd = r.slots[r.slotIdx].cmd;
+
+    if (g_vk_gr_gm_written) {
+        VkBufferMemoryBarrier bb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        bb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        bb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bb.buffer = g_vk_gr_gm; bb.offset = 0; bb.size = VK_WHOLE_SIZE;
+        vkf::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &bb, 0, nullptr);
+    }
+    static thread_local std::vector<VkBufferCopy> regs;
+    regs.resize(nUps);
+    size_t stride = mtVec4 * 16;
+    for (size_t i = 0; i < nUps; i++) {
+        regs[i].srcOffset = soff + (VkDeviceSize)ups[i].off * 4;
+        regs[i].dstOffset = (VkDeviceSize)ups[i].slot * stride;
+        regs[i].size = (VkDeviceSize)ups[i].n * stride;
+    }
+    vkf::vkCmdCopyBuffer(cmd, sb, g_vk_gr_gm, (uint32_t)regs.size(), regs.data());
+    VkBufferMemoryBarrier bb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    bb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    bb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    bb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bb.buffer = g_vk_gr_gm; bb.offset = 0; bb.size = VK_WHOLE_SIZE;
+    vkf::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &bb, 0, nullptr);
+    g_vk_gr_gm_written = true;
+    return true;
+}
+
+void vk_gr_ensure_slot(VkRec& r, size_t gpBytes, uint32_t nv) {
+    if (!g_vk_gr_ready || !r.recording) return;
+    VkRecSlot& sl = r.slots[r.slotIdx];
+    size_t gpOff = (sl.grGpPos + 255u) & ~255ull;
+    size_t outVtx = (sl.grOutVtxPos + 15u) & ~15ull;
+    if ((gpOff + gpBytes > g_vk_gr_gp[r.slotIdx].cap && sl.grGpPos > 0) ||
+        ((outVtx + nv) * 88ull > g_vk_gr_out[r.slotIdx].cap && sl.grOutVtxPos > 0)) {
+        vk_rec_submit(r);
+        vk_rec_begin(r);
+    }
+}
+
+VkBuffer vk_gr_dispatch(VkRec& r, const float* gpData, size_t gpBytes, VkPushGr& pc, VkDeviceSize* outVboOff) {
+    if (!g_vk_gr_ready || !pc.nv || !pc.np) return VK_NULL_HANDLE;
+    vk_rec_begin(r);
+    vk_rec_end_pass(r);
+    int s = r.slotIdx;
+    VkRecSlot& sl = r.slots[s];
+    size_t gpOff = (sl.grGpPos + 255u) & ~255ull;
+    size_t outVtx = (sl.grOutVtxPos + 15u) & ~15ull;
+    size_t outNeed = (size_t)pc.nv * 88ull;
+    bool dsDirty = false;
+    if (gpOff + gpBytes > g_vk_gr_gp[s].cap) {
+        if (sl.grGpPos == 0) {
+            size_t ncap = std::max<size_t>(gpBytes + gpBytes / 2, 8u << 20);
+            vk_gr_buf_free_defer(g_vk_gr_gp[s]);
+            if (!vk_gr_buf_make(g_vk_gr_gp[s], ncap, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) return VK_NULL_HANDLE;
+            dsDirty = true;
+        } else {
+            vk_rec_submit(r);
+            vk_rec_begin(r);
+            return vk_gr_dispatch(r, gpData, gpBytes, pc, outVboOff);
+        }
+    }
+    if ((outVtx + pc.nv) * 88ull > g_vk_gr_out[s].cap) {
+        if (sl.grOutVtxPos == 0) {
+            size_t ncap = std::max<size_t>(outNeed + outNeed / 2, 24u << 20);
+            vk_gr_buf_free_defer(g_vk_gr_out[s]);
+            if (!vk_gr_buf_make(g_vk_gr_out[s], ncap, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return VK_NULL_HANDLE;
+            dsDirty = true;
+        } else {
+            vk_rec_submit(r);
+            vk_rec_begin(r);
+            return vk_gr_dispatch(r, gpData, gpBytes, pc, outVboOff);
+        }
+    }
+    if (dsDirty) vk_gr_ds_update(s);
+    memcpy((uint8_t*)g_vk_gr_gp[s].mem.mapped + gpOff, gpData, gpBytes);
+    pc.gpBase = (uint32_t)(gpOff >> 4);
+    pc.outBase = (uint32_t)outVtx;
+    VkDeviceSize outOff = (VkDeviceSize)outVtx * 88ull;
+    if (outVboOff) *outVboOff = outOff;
+    sl.grGpPos = gpOff + gpBytes;
+    sl.grOutVtxPos = outVtx + pc.nv;
+
+    VkCommandBuffer cmd = r.slots[s].cmd;
+    vkf::vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk_gr_pipe);
+    vkf::vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk_gr_pl, 0, 1, &g_vk_gr_ds[s], 0, nullptr);
+    vkf::vkCmdPushConstants(cmd, g_vk_gr_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VkPushGr), &pc);
+    vkf::vkCmdDispatch(cmd, (pc.nv + 63u) >> 6, 1, 1);
+
+    VkBufferMemoryBarrier bb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    bb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    bb.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+    bb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bb.buffer = g_vk_gr_out[s].buf; bb.offset = outOff; bb.size = outNeed;
+    vkf::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, nullptr, 1, &bb, 0, nullptr);
+    return g_vk_gr_out[s].buf;
+}
+
+bool vk_gr_readback(VkRec& r, VkBuffer srcBuf, VkDeviceSize srcOff, size_t bytes, void* dst) {
+    if (!g_vk_gr_ready || !srcBuf || !bytes || !dst) return false;
+    vk_rec_begin(r);
+    vk_rec_end_pass(r);
+    VkBuffer sb = VK_NULL_HANDLE; VkDeviceSize soff = 0;
+    void* mapped = vk_ring_alloc(r, r.slots[r.slotIdx].stg, bytes, 16, &sb, &soff);
+    if (!mapped) return false;
+    VkCommandBuffer cmd = r.slots[r.slotIdx].cmd;
+    VkBufferMemoryBarrier bb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    bb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    bb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    bb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bb.buffer = srcBuf; bb.offset = srcOff; bb.size = bytes;
+    vkf::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &bb, 0, nullptr);
+    VkBufferCopy reg{srcOff, soff, bytes};
+    vkf::vkCmdCopyBuffer(cmd, srcBuf, sb, 1, &reg);
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkf::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    vk_rec_submit(r, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, true);
+    memcpy(dst, mapped, bytes);
+    vk_rec_begin(r);
+    return true;
+}
+
 uint32_t vk_tex_alloc_id() {
     std::lock_guard<std::mutex> lk(g_vk_tex_mx);
     uint32_t id = 0;
@@ -1646,6 +2021,8 @@ void vk_rec_begin(VkRec& r) {
     s.ubo.pos = 0;
     s.vbo.pos = 0;
     s.stg.pos = 0;
+    s.grGpPos = 0;
+    s.grOutVtxPos = 0;
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkf::vkBeginCommandBuffer(s.cmd, &bi);
@@ -1653,9 +2030,17 @@ void vk_rec_begin(VkRec& r) {
     r.inPass = false;
     r.curPipe = VK_NULL_HANDLE;
     r.curProg = 0;
-    r.lastDs = VK_NULL_HANDLE;
-    r.lastDsProg = 0;
-    r.lastDsHash = 0;
+    r.dsCacheGen++;
+    if (r.dsCacheGen == 0) { memset(r.dsCache, 0, sizeof(r.dsCache)); r.dsCacheGen = 1; }
+    r.boundDs = VK_NULL_HANDLE;
+    r.boundPl = VK_NULL_HANDLE;
+    r.boundDynOff = 0xFFFFFFFFu;
+    r.boundHasUbo = false;
+    r.dynValid = 0;
+    r.boundVbo = VK_NULL_HANDLE;
+    r.boundIbo = VK_NULL_HANDLE;
+    r.lastUboBuf = VK_NULL_HANDLE;
+    r.lastUboSz = 0;
 }
 
 void vk_rec_end_pass(VkRec& r) {
@@ -1666,6 +2051,11 @@ void vk_rec_end_pass(VkRec& r) {
     r.curPipe = VK_NULL_HANDLE;
     r.curProg = 0;
     r.curRp = VK_NULL_HANDLE;
+    r.curAreaW = 0;
+    r.curAreaH = 0;
+    r.boundDs = VK_NULL_HANDLE;
+    r.boundPl = VK_NULL_HANDLE;
+    r.boundDynOff = 0xFFFFFFFFu;
 }
 
 uint64_t vk_rec_submit(VkRec& r, VkSemaphore waitSem, VkPipelineStageFlags waitStage, VkSemaphore sigSem, bool waitFinish) {
@@ -1743,10 +2133,10 @@ void* vk_ring_alloc(VkRec& r, VkRingBuf& rb, size_t bytes, size_t align, VkBuffe
         // Flush current command buffer and switch to next slot (preserve pass if needed)
         bool wasPass = r.inPass;
         uint32_t col = r.curColTex, dep = r.curDepTex;
-        int oh = r.curH;
+        int oh = r.curH, aw = r.curAreaW, ah = r.curAreaH;
         vk_rec_submit(r);
         vk_rec_begin(r);
-        if (wasPass && col) vk_ensure_pass_tex(r, col, dep, oh);
+        if (wasPass && col) vk_ensure_pass_tex_ex(r, col, dep, oh, aw, ah, aw, ah);
         VkRingBuf& nrb = (&rb == &r.slots[(r.slotIdx + VK_INFLIGHT - 1) % VK_INFLIGHT].ubo) ? r.slots[r.slotIdx].ubo
                        : (&rb == &r.slots[(r.slotIdx + VK_INFLIGHT - 1) % VK_INFLIGHT].vbo) ? r.slots[r.slotIdx].vbo
                        : r.slots[r.slotIdx].stg;
@@ -1769,7 +2159,27 @@ bool vk_upload_ubo(VkRec& r, const void* data, size_t sz, VkBuffer* outBuf, uint
     if (!p) return false;
     memcpy(p, data, sz);
     *outOff = (uint32_t)off;
+    if (sz <= sizeof(r.lastUboData)) {
+        memcpy(r.lastUboData, data, sz);
+        r.lastUboBuf = *outBuf;
+        r.lastUboOff = *outOff;
+        r.lastUboSz = sz;
+    } else {
+        r.lastUboBuf = VK_NULL_HANDLE;
+        r.lastUboSz = 0;
+    }
     return true;
+}
+
+bool vk_upload_ubo_dedup(VkRec& r, const void* data, size_t sz, VkBuffer* outBuf, uint32_t* outOff) {
+    vk_rec_begin(r);
+    VkRecSlot& s = r.slots[r.slotIdx];
+    if (sz <= sizeof(r.lastUboData) && r.lastUboBuf == s.ubo.buf && r.lastUboSz == sz && memcmp(r.lastUboData, data, sz) == 0) {
+        *outBuf = r.lastUboBuf;
+        *outOff = r.lastUboOff;
+        return true;
+    }
+    return vk_upload_ubo(r, data, sz, outBuf, outOff);
 }
 
 bool vk_upload_vbo(VkRec& r, const void* data, size_t sz, VkBuffer* outBuf, VkDeviceSize* outOff) {
@@ -1899,9 +2309,9 @@ VkRenderPass vk_rp_get(const VkRpKey& k) {
         d.samples = sc;
         d.loadOp = toLoad(k.loadDep);
         d.storeOp = toStore(k.storeDep);
-        d.stencilLoadOp = toLoad(k.loadDep);
-        d.stencilStoreOp = toStore(k.storeDep);
-        d.initialLayout = (k.loadDep == 0) ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        d.stencilLoadOp = toLoad(k.loadSt);
+        d.stencilStoreOp = toStore(k.storeSt);
+        d.initialLayout = (k.loadDep == 0 || k.loadSt == 0) ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
         d.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         depRef.attachment = nAtt++;
     }
@@ -1955,7 +2365,11 @@ VkFramebuffer vk_fb_get(VkRenderPass rp, VkImageView col, uint64_t colGen, VkIma
     return fb;
 }
 
-void vk_begin_pass_tex(VkRec& r, uint32_t colId, uint32_t depId, bool clearCol, const float clearRgba[4], bool clearDep, float clearD, uint32_t clearS, int overrideH) {
+void vk_begin_pass_tex_ex(VkRec& r, uint32_t colId, uint32_t depId,
+                          uint8_t loadColOp, const float clearRgba[4],
+                          uint8_t loadDepOp, uint8_t loadStOp, float clearD, uint32_t clearS,
+                          int overrideH, int areaW, int areaH,
+                          uint8_t storeDepOp, uint8_t storeStOp) {
     vk_rec_begin(r);
     vk_rec_end_pass(r);
     VkTexObj* ct = colId ? vk_tex_get(colId) : nullptr;
@@ -1964,20 +2378,26 @@ void vk_begin_pass_tex(VkRec& r, uint32_t colId, uint32_t depId, bool clearCol, 
     VkCommandBuffer cmd = r.slots[r.slotIdx].cmd;
     int w = ct ? ct->w : dt->w;
     int h = overrideH > 0 ? std::min(overrideH, ct ? ct->h : dt->h) : (ct ? ct->h : dt->h);
+    int aw = (areaW > 0) ? std::min(areaW, w) : w;
+    int ah = (areaH > 0) ? std::min(areaH, h) : h;
     int samples = ct ? ct->samples : dt->samples;
 
-    // Transition attachments to attachment optimal (unless loadOp=CLEAR from UNDEFINED)
-    if (ct && !clearCol) vk_tex_transition(cmd, *ct, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    if (dt && !clearDep) vk_tex_transition(cmd, *dt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    // Transition attachments to attachment optimal when loading (or on first-ever partial renderArea use to zero margins)
+    if (ct && (loadColOp == 0 || (ct->layout == VK_IMAGE_LAYOUT_UNDEFINED && (aw < ct->w || ah < ct->h))))
+        vk_tex_transition(cmd, *ct, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    if (dt && (loadDepOp == 0 || loadStOp == 0 || (dt->layout == VK_IMAGE_LAYOUT_UNDEFINED && (aw < dt->w || ah < dt->h))))
+        vk_tex_transition(cmd, *dt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 
     VkRpKey rk{};
     rk.colorFmt = ct ? (uint8_t)ct->fmtId : VKF_NONE;
     rk.depthFmt = dt ? (uint8_t)dt->fmtId : VKF_NONE;
     rk.samples = (uint8_t)samples;
-    rk.loadCol = clearCol ? 1 : 0;
+    rk.loadCol = loadColOp;
     rk.storeCol = 0;
-    rk.loadDep = clearDep ? 1 : 0;
-    rk.storeDep = 0;
+    rk.loadDep = loadDepOp;
+    rk.storeDep = storeDepOp;
+    rk.loadSt = loadStOp;
+    rk.storeSt = storeStOp;
     rk.colFinal = 0;
 
     VkRenderPass rp = vk_rp_get(rk);
@@ -1996,7 +2416,7 @@ void vk_begin_pass_tex(VkRec& r, uint32_t colId, uint32_t depId, bool clearCol, 
     VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     rbi.renderPass = rp;
     rbi.framebuffer = fb;
-    rbi.renderArea = {{0, 0}, {(uint32_t)w, (uint32_t)h}};
+    rbi.renderArea = {{0, 0}, {(uint32_t)aw, (uint32_t)ah}};
     rbi.clearValueCount = ncv;
     rbi.pClearValues = cvs;
     vkf::vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
@@ -2011,17 +2431,39 @@ void vk_begin_pass_tex(VkRec& r, uint32_t colId, uint32_t depId, bool clearCol, 
     r.curColFmtId = ct ? ct->fmtId : VKF_NONE;
     r.curDepFmtId = dt ? dt->fmtId : VKF_NONE;
     r.curW = w; r.curH = h; r.curSamples = samples;
+    r.curAreaW = aw; r.curAreaH = ah;
     r.curRp = rp;
     r.curPipe = VK_NULL_HANDLE;
     r.curProg = 0;
 }
 
-void vk_ensure_pass_tex(VkRec& r, uint32_t colId, uint32_t depId, int overrideH) {
+void vk_begin_pass_tex(VkRec& r, uint32_t colId, uint32_t depId, bool clearCol, const float clearRgba[4], bool clearDep, float clearD, uint32_t clearS, int overrideH) {
+    uint8_t lc = clearCol ? 1 : 0, ld = clearDep ? 1 : 0;
+    vk_begin_pass_tex_ex(r, colId, depId, lc, clearRgba, ld, ld, clearD, clearS, overrideH, 0, 0);
+}
+
+void vk_ensure_pass_tex_ex(VkRec& r, uint32_t colId, uint32_t depId, int overrideH, int needW, int needH, int defAreaW, int defAreaH) {
     VkTexObj* ct = colId ? vk_tex_get(colId) : nullptr;
-    int h = overrideH > 0 ? overrideH : (ct ? ct->h : 0);
-    if (r.inPass && r.curColTex == colId && r.curDepTex == depId && r.curSwapImg == VK_NULL_HANDLE && (h == 0 || r.curH == h))
+    VkTexObj* dt = depId ? vk_tex_get(depId) : nullptr;
+    if (!ct && !dt) return;
+    int w = ct ? ct->w : dt->w;
+    int h = overrideH > 0 ? std::min(overrideH, ct ? ct->h : dt->h) : (ct ? ct->h : dt->h);
+    int nw = needW > 0 ? std::min(needW, w) : w;
+    int nh = needH > 0 ? std::min(needH, h) : h;
+    if (r.inPass && r.curColTex == colId && r.curDepTex == depId && r.curSwapImg == VK_NULL_HANDLE &&
+        r.curH == h && nw <= r.curAreaW && nh <= r.curAreaH)
         return;
-    vk_begin_pass_tex(r, colId, depId, false, nullptr, false, 1.0f, 0, overrideH);
+    int aw = std::min(w, std::max(nw, defAreaW > 0 ? defAreaW : nw));
+    int ah = std::min(h, std::max(nh, defAreaH > 0 ? defAreaH : nh));
+    if (r.inPass && r.curColTex == colId && r.curDepTex == depId && r.curSwapImg == VK_NULL_HANDLE && r.curH == h) {
+        aw = std::max(aw, r.curAreaW);
+        ah = std::max(ah, r.curAreaH);
+    }
+    vk_begin_pass_tex_ex(r, colId, depId, 0, nullptr, 0, 0, 1.0f, 0, overrideH, aw, ah);
+}
+
+void vk_ensure_pass_tex(VkRec& r, uint32_t colId, uint32_t depId, int overrideH) {
+    vk_ensure_pass_tex_ex(r, colId, depId, overrideH, 0, 0, 0, 0);
 }
 
 void vk_ensure_pass_swap(VkRec& r) {
@@ -2056,6 +2498,8 @@ void vk_ensure_pass_swap(VkRec& r) {
     r.curDepFmtId = VKF_NONE;
     r.curW = g_vk_sc_w;
     r.curH = g_vk_sc_h;
+    r.curAreaW = g_vk_sc_w;
+    r.curAreaH = g_vk_sc_h;
     r.curSamples = 1;
     r.curRp = rp;
     r.curPipe = VK_NULL_HANDLE;
@@ -2109,6 +2553,31 @@ static VkPipeline vk_pipe_build(const VkPipeKey& k, VkRenderPass rp) {
         vattrs[8]  = {8,  0, VK_FORMAT_R8G8B8A8_SNORM,      64};
         vattrs[9]  = {9,  0, VK_FORMAT_R8G8B8A8_SNORM,      68};
         vattrs[10] = {10, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 72};
+    } else if (k.vtxType == VKV_GE_FAST) {
+        nBind = 1; vbind = {0, 88, VK_VERTEX_INPUT_RATE_VERTEX};
+        nAttr = 3;
+        vattrs[0] = {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+        vattrs[1] = {1, 0, VK_FORMAT_R32G32_SFLOAT,       16};
+        vattrs[2] = {2, 0, VK_FORMAT_R8G8B8A8_UNORM,      24};
+    } else if (k.vtxType == VKV_GE_FAST_MT) {
+        nBind = 1; vbind = {0, 88, VK_VERTEX_INPUT_RATE_VERTEX};
+        nAttr = 4;
+        vattrs[0] = {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+        vattrs[1] = {1, 0, VK_FORMAT_R32G32_SFLOAT,       16};
+        vattrs[2] = {2, 0, VK_FORMAT_R8G8B8A8_UNORM,      24};
+        vattrs[3] = {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 48};
+    } else if (k.vtxType == VKV_GE_KI) {
+        nBind = 1; vbind = {0, 88, VK_VERTEX_INPUT_RATE_VERTEX};
+        nAttr = 4;
+        vattrs[0] = {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+        vattrs[1] = {1, 0, VK_FORMAT_R32G32_SFLOAT,       16};
+        vattrs[2] = {2, 0, VK_FORMAT_R8G8B8A8_UNORM,      24};
+        vattrs[3] = {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 72};
+    } else if (k.vtxType == VKV_GE_POS_UV) {
+        nBind = 1; vbind = {0, 88, VK_VERTEX_INPUT_RATE_VERTEX};
+        nAttr = 2;
+        vattrs[0] = {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+        vattrs[1] = {1, 0, VK_FORMAT_R32G32_SFLOAT,       16};
     } else if (k.vtxType == VKV_WSE) {
         nBind = 1; vbind = {0, 40, VK_VERTEX_INPUT_RATE_VERTEX};
         nAttr = 3;
@@ -2253,41 +2722,76 @@ VkPipeline vk_pipe_get(const VkPipeKey& k, VkRenderPass rp) {
     return pipe;
 }
 
-// ---- Background prewarm: every shader and every atmosphere variant, then save what the game adds later ----
+VkPipeline vk_pipe_get_rec(VkRec& r, const VkPipeKey& k, VkRenderPass rp) {
+    // Fast lock-free per-recorder 4-probe cache (avoids g_vk_cache_mx + std::unordered_map on hot draws)
+    const uint64_t* w = (const uint64_t*)&k;
+    uint64_t h = w[0] ^ (w[1] * 0x9e3779b97f4a7c15ull) ^ (w[2] * 0xbf58476d1ce4e5b9ull) ^ (w[3] * 0x94d049bb133111ebull);
+    h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ull; h ^= h >> 27;
+    uint32_t base = (uint32_t)h & (VK_PIPE_CACHE_N - 1);
+    for (uint32_t p = 0; p < 4; p++) {
+        VkPipeCacheEnt& e = r.pipeCache[(base + p) & (VK_PIPE_CACHE_N - 1)];
+        if (e.valid && e.key == k) return e.pipe;
+        if (!e.valid) {
+            VkPipeline pipe = vk_pipe_get(k, rp);
+            if (pipe) { e.key = k; e.pipe = pipe; e.valid = true; }
+            return pipe;
+        }
+    }
+    VkPipeline pipe = vk_pipe_get(k, rp);
+    if (pipe) {
+        VkPipeCacheEnt& e = r.pipeCache[base];
+        e.key = k; e.pipe = pipe; e.valid = true;
+    }
+    return pipe;
+}
+
+// ---- Background prewarm: active shaders + common ATM variants at low priority, saving once when done ----
 static void vk_pc_run() {
     g_vk_pc_bg = true;
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#elif defined(__linux__)
+    setpriority(PRIO_PROCESS, 0, 10);
+#endif
     struct P { VkProgId prog; uint8_t vtx, col, dep; uint32_t spec; };
     std::vector<P> list;
     auto add = [&](VkProgId p, uint8_t col, uint8_t dep = VKF_NONE, uint8_t vtx = VKV_NONE, uint32_t spec = 0) { list.push_back({p, vtx, col, dep, spec}); };
-    // the menus need these first
+    // Essential startup / menus first (no throttling)
+    for (VkProgId p : {VKP_GLR_FAST0, VKP_GLR_FAST_NOOP, VKP_GLR_FAST_AT, VKP_GLR_LITEC_FAST}) add(p, VKF_RGBA8, VKF_DEPTH, VKV_GE_FAST);
+    for (VkProgId p : {VKP_PRES_CR0, VKP_PRES_CR1, VKP_PRES_BIL, VKP_PRES, VKP_UI, VKP_TOUCH}) add(p, (uint8_t)g_vk_sc_fmt_id);
+    int nEssential = (int)list.size();
+    // Combat GE shaders & fused outlines
+    for (VkProgId p : {VKP_GLR_KI0, VKP_GLR_KI_AT}) add(p, VKF_RGBA8, VKF_DEPTH, VKV_GE_KI);
+    for (VkProgId p : {VKP_GLR_CEL0, VKP_GLR_CEL_AT}) add(p, VKF_RGBA8, VKF_DEPTH, VKV_GE);
+    add(VKP_GLR_FAST_MT, VKF_RGBA8, VKF_DEPTH, VKV_GE_FAST_MT);
     for (VkProgId p : {VKP_GLR_FULL, VKP_GLR_LITE, VKP_GLR_LITEC}) add(p, VKF_RGBA8, VKF_DEPTH, VKV_GE);
-    for (VkProgId p : {VKP_PRES, VKP_UI, VKP_TOUCH}) add(p, (uint8_t)g_vk_sc_fmt_id);
-    // then the passes of a fight
-    add(VKP_ATM, VKF_RGBA8);
-    for (VkProgId p : {VKP_WAT, VKP_FXC, VKP_FX_BLOOM, VKP_AFX, VKP_AFX_CAP, VKP_CDK, VKP_OL, VKP_COPY, VKP_RS, VKP_BARS0, VKP_BARS1, VKP_MZO, VKP_FXAA, VKP_SM_WARP, VKP_SM_WARP_MS}) add(p, VKF_RGBA8);
-    add(VKP_RS_DEP, VKF_NONE, VKF_DEPTH);
-    add(VKP_OCC, VKF_R8);
+    add(VKP_OL_FUSE1, VKF_RGBA8, VKF_NONE, VKV_GE_POS_UV);
+    add(VKP_OL_FUSE2, VKF_RGBA8, VKF_DEPTH, VKV_NONE);
+    // Atmosphere: 1 aux pipeline covers all md=0,1,2,4,5,6 + 8 common main combat variants
+    add(VKP_ATM, VKF_RGBA16F, VKF_NONE, VKV_NONE, 128u);
+    add(VKP_ATM, VKF_RGBA8, VKF_NONE, VKV_NONE, 128u);
+    for (uint32_t m : {0u, 32u, 16u, 48u, 4u, 36u, 1u, 8u})
+        add(VKP_ATM, VKF_RGBA8, VKF_NONE, VKV_NONE, 64u | m);
+    // Common post-processing passes
+    add(VKP_FX_BLOOM, VKF_RGBA8);
+    add(VKP_FX_BLOOM, vk_has_r11g11b10() ? VKF_R11G11B10F : VKF_RGBA16F);
+    for (VkProgId p : {VKP_FXC, VKP_WAT, VKP_COPY, VKP_OL, VKP_AFX, VKP_CDK}) add(p, VKF_RGBA8);
     add(VKP_PF, VKF_R8);
-    add(VKP_KK, VKF_RGBA16F);
-    add(VKP_WSE, VKF_RGBA8, VKF_NONE, VKV_WSE);
-    add(VKP_PB, VKF_RGBA8, VKF_DEPTH, VKV_PB);
-    add(VKP_SM_MOT, VKF_RGBA16F, VKF_DEPTH, VKV_SM);
-    // atmosphere variants (1 water, 2 rain, 4 pan blur, 8 haze, 16 flames, 32 flare): the ones a fight switches mid-way first
-    for (uint32_t map : {0u, 8u, 1u, 9u, 2u, 10u, 3u, 11u})
-        for (uint32_t fx : {16u, 32u, 48u, 4u, 20u, 36u, 52u, 0u})
-            add(VKP_ATM, VKF_RGBA8, VKF_NONE, VKV_NONE, map | fx);
+    add(VKP_OCC, VKF_R8);
 
     const char* e = getenv("TTT_VK_PREWARM");
     if (!(e && *e == '0')) {
         auto t0 = std::chrono::steady_clock::now();
         int n = 0;
-        for (const P& p : list) {
+        for (size_t idx = 0; idx < list.size(); idx++) {
             if (g_vk_pc_stopping.load()) return;
+            const P& p = list[idx];
             VkRpKey r{};
             r.colorFmt = p.col; r.depthFmt = p.dep; r.samples = 1;
             VkPipeKey k{};
             k.prog = (uint16_t)p.prog; k.vtxType = p.vtx; k.colorFmt = p.col; k.depthFmt = p.dep; k.specMask = p.spec;
-            if (vk_pipe_get(k, vk_rp_get(r)) && (++n & 15) == 0) vk_pc_save();
+            if (vk_pipe_get(k, vk_rp_get(r))) n++;
+            if ((int)idx >= nEssential) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         printf("vk: %d shaders preparados en segundo plano en %.0f ms\n", n, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         vk_pc_save();
@@ -2295,8 +2799,8 @@ static void vk_pc_run() {
     }
     while (!g_vk_pc_stopping.load()) {
         uint32_t seen = g_vk_pipe_unsaved.load();
-        for (int i = 0; i < 10 && !g_vk_pc_stopping.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        if (seen && seen == g_vk_pipe_unsaved.load()) vk_pc_save();   // a second without new ones
+        for (int i = 0; i < 80 && !g_vk_pc_stopping.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (seen && seen == g_vk_pipe_unsaved.load()) vk_pc_save();   // 8 seconds without new ones
     }
 }
 
@@ -2316,27 +2820,48 @@ static void vk_pc_start() {
 VkDescriptorSet vk_desc_bind(VkRec& r, VkProgId progId, const uint32_t* texIds, int nTex, VkDeviceSize uboSize, uint32_t uboDynOff, VkBuffer uboBuf) {
     const VkProgObj& p = g_vk_progs[progId];
     VkRecSlot& s = r.slots[r.slotIdx];
+    VkBuffer ub = p.hasUbo ? (uboBuf ? uboBuf : s.ubo.buf) : VK_NULL_HANDLE;
+    uint32_t usz = p.hasUbo ? (uint32_t)(uboSize ? uboSize : 256) : 0u;
 
-    // Compute fast hash of (uboBuf, uboSize, texIds + texGen + sampler params) to reuse descriptor set across draws
-    uint64_t h = (uint64_t)progId * 1099511628211ull ^ (uint64_t)(uintptr_t)uboBuf ^ (uboSize << 17);
+    // Two independent 64-bit hashes over (progId, uboBuf, uboSize, views[], cached samplers[])
+    uint64_t h1 = (uint64_t)progId * 0x100000001B3ull ^ (uint64_t)(uintptr_t)ub ^ ((uint64_t)usz << 17);
+    uint64_t h2 = (uint64_t)progId * 0x9E3779B97F4A7C15ull ^ ((uint64_t)(uintptr_t)ub * 0xBF58476D1CE4E5B9ull) ^ (uint64_t)usz;
     VkDescriptorImageInfo iis[16]{};
     int ni = 0;
+    VkTexObj* blackT = nullptr;
     for (int i = 0; i < p.numSamplers && ni < 16; i++) {
         uint32_t tid = (i < nTex && texIds && texIds[i]) ? texIds[i] : g_vk_black;
         VkTexObj* t = vk_tex_get(tid);
-        if (!t || !t->img) t = vk_tex_get(g_vk_black);
+        if (!t || !t->img) { if (!blackT) blackT = vk_tex_get(g_vk_black); t = blackT; }
         VkImageView vw = (t->fmtId == VKF_DEPTH && t->depthView) ? t->depthView : t->view;
-        VkSampler smp = vk_sampler_for(*t);
+        VkSampler smp = t->cachedSmp ? t->cachedSmp : (t->cachedSmp = vk_sampler_for(*t));
         iis[ni] = {smp, vw, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        h ^= (uint64_t)(uintptr_t)vw + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-        h ^= (uint64_t)(uintptr_t)smp + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        uint64_t kv = (uint64_t)(uintptr_t)vw, ks = (uint64_t)(uintptr_t)smp;
+        h1 ^= kv + 0x9e3779b97f4a7c15ull + (h1 << 6) + (h1 >> 2);
+        h1 ^= ks + 0x9e3779b97f4a7c15ull + (h1 << 6) + (h1 >> 2);
+        h2 = (h2 ^ kv) * 0x100000001B3ull;
+        h2 = (h2 ^ ks) * 0x100000001B3ull;
         ni++;
     }
 
+    uint32_t gen = r.dsCacheGen;
+    uint32_t slot = (uint32_t)(h1 ^ (h1 >> 32)) & (VK_DS_CACHE_N - 1);
     VkDescriptorSet ds = VK_NULL_HANDLE;
-    if (r.lastDs && r.lastDsProg == (uint16_t)progId && r.lastDsHash == h) {
-        ds = r.lastDs;
-    } else {
+    int emptySlot = -1;
+    for (uint32_t pr = 0; pr < 4; pr++) {
+        uint32_t idx = (slot + pr) & (VK_DS_CACHE_N - 1);
+        VkDsCacheEnt& e = r.dsCache[idx];
+        if (e.gen == gen) {
+            if (e.h1 == h1 && e.h2 == h2 && e.prog == (uint16_t)progId && e.uboBuf == ub && e.uboSize == usz) {
+                ds = e.ds;
+                break;
+            }
+        } else if (emptySlot < 0) {
+            emptySlot = (int)idx;
+        }
+    }
+
+    if (!ds) {
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         ai.descriptorPool = s.dpools[s.dpoolCur];
         ai.descriptorSetCount = 1;
@@ -2351,7 +2876,7 @@ VkDescriptorSet vk_desc_bind(VkRec& r, VkProgId progId, const uint32_t* texIds, 
         uint32_t nw = 0;
         VkDescriptorBufferInfo bi{};
         if (p.hasUbo) {
-            bi = {uboBuf ? uboBuf : s.ubo.buf, 0, uboSize ? uboSize : 256};
+            bi = {ub, 0, usz};
             wrs[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             wrs[nw].dstSet = ds;
             wrs[nw].dstBinding = 0;
@@ -2372,13 +2897,18 @@ VkDescriptorSet vk_desc_bind(VkRec& r, VkProgId progId, const uint32_t* texIds, 
             nw++;
         }
         if (nw) vkf::vkUpdateDescriptorSets(g_vk_dev, nw, wrs, 0, nullptr);
-        r.lastDs = ds;
-        r.lastDsProg = (uint16_t)progId;
-        r.lastDsHash = h;
+        uint32_t ins = (emptySlot >= 0) ? (uint32_t)emptySlot : slot;
+        r.dsCache[ins] = {h1, h2, ub, usz, gen, (uint16_t)progId, ds};
     }
 
     uint32_t dynOff = uboDynOff;
-    vkf::vkCmdBindDescriptorSets(s.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pl, 0, 1, &ds, p.hasUbo ? 1u : 0u, p.hasUbo ? &dynOff : nullptr);
+    if (r.boundDs != ds || r.boundPl != p.pl || r.boundHasUbo != p.hasUbo || (p.hasUbo && r.boundDynOff != dynOff)) {
+        vkf::vkCmdBindDescriptorSets(s.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pl, 0, 1, &ds, p.hasUbo ? 1u : 0u, p.hasUbo ? &dynOff : nullptr);
+        r.boundDs = ds;
+        r.boundPl = p.pl;
+        r.boundHasUbo = p.hasUbo;
+        r.boundDynOff = dynOff;
+    }
     return ds;
 }
 
@@ -2397,12 +2927,79 @@ void vk_bind_dyn_state(VkCommandBuffer cmd, float vx, float vy, float vw, float 
     vkf::vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, stRef);
 }
 
+void vk_bind_dyn_state_rec(VkRec& r, float vx, float vy, float vw, float vh, int sx, int sy, int sw, int sh, const float blendConst[4], float biasConst, float biasSlope, uint32_t stRef, uint32_t stCmpMask, uint32_t stWriteMask) {
+    VkCommandBuffer cmd = r.slots[r.slotIdx].cmd;
+    float avw = std::max(1.0f, vw), avh = std::max(1.0f, vh);
+    if (!(r.dynValid & 1) || r.dvx != vx || r.dvy != vy || r.dvw != avw || r.dvh != avh) {
+        VkViewport vp{vx, vy, avw, avh, 0.0f, 1.0f};
+        vkf::vkCmdSetViewport(cmd, 0, 1, &vp);
+        r.dvx = vx; r.dvy = vy; r.dvw = avw; r.dvh = avh;
+        r.dynValid |= 1;
+    }
+    int cx = std::max(0, sx), cy = std::max(0, sy);
+    int cw = std::max(0, sx + sw - cx), ch = std::max(0, sy + sh - cy);
+    if (!(r.dynValid & 2) || r.dsx != cx || r.dsy != cy || r.dsw != cw || r.dsh != ch) {
+        VkRect2D sc{{cx, cy}, {(uint32_t)cw, (uint32_t)ch}};
+        vkf::vkCmdSetScissor(cmd, 0, 1, &sc);
+        r.dsx = cx; r.dsy = cy; r.dsw = cw; r.dsh = ch;
+        r.dynValid |= 2;
+    }
+    static const float ZERO4[4] = {0, 0, 0, 0};
+    const float* bc = blendConst ? blendConst : ZERO4;
+    if (!(r.dynValid & 4) || memcmp(r.dBlend, bc, 16) != 0) {
+        vkf::vkCmdSetBlendConstants(cmd, bc);
+        memcpy(r.dBlend, bc, 16);
+        r.dynValid |= 4;
+    }
+    if (!(r.dynValid & 8) || r.dBiasC != biasConst || r.dBiasS != biasSlope) {
+        vkf::vkCmdSetDepthBias(cmd, biasConst, 0.0f, biasSlope);
+        r.dBiasC = biasConst; r.dBiasS = biasSlope;
+        r.dynValid |= 8;
+    }
+    if (!(r.dynValid & 16) || r.dStCmp != stCmpMask) {
+        vkf::vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, stCmpMask);
+        r.dStCmp = stCmpMask;
+        r.dynValid |= 16;
+    }
+    if (!(r.dynValid & 32) || r.dStWr != stWriteMask) {
+        vkf::vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, stWriteMask);
+        r.dStWr = stWriteMask;
+        r.dynValid |= 32;
+    }
+    if (!(r.dynValid & 64) || r.dStRef != stRef) {
+        vkf::vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, stRef);
+        r.dStRef = stRef;
+        r.dynValid |= 64;
+    }
+}
+
+void vk_bind_vbo_rec(VkRec& r, VkBuffer vbo, VkDeviceSize off) {
+    if (r.boundVbo != vbo || r.boundVboOff != off) {
+        vkf::vkCmdBindVertexBuffers(r.slots[r.slotIdx].cmd, 0, 1, &vbo, &off);
+        r.boundVbo = vbo;
+        r.boundVboOff = off;
+    }
+}
+
+void vk_bind_ibo_rec(VkRec& r, VkBuffer ibo, VkDeviceSize off) {
+    if (r.boundIbo != ibo || r.boundIboOff != off) {
+        vkf::vkCmdBindIndexBuffer(r.slots[r.slotIdx].cmd, ibo, off, VK_INDEX_TYPE_UINT32);
+        r.boundIbo = ibo;
+        r.boundIboOff = off;
+    }
+}
+
 void vk_tex_sampler_set(uint32_t id, uint8_t minF, uint8_t magF, uint8_t mipM, uint8_t wrapU, uint8_t wrapV, float aniso, float lodBias, int maxLvl) {
     VkTexObj* t = vk_tex_get(id);
     if (!t) return;
+    if (t->minFilter == minF && t->magFilter == magF && t->mipMode == mipM &&
+        t->wrapU == wrapU && t->wrapV == wrapV && t->aniso == aniso &&
+        t->lodBias == lodBias && t->maxLevel == maxLvl)
+        return;
     t->minFilter = minF; t->magFilter = magF; t->mipMode = mipM;
     t->wrapU = wrapU; t->wrapV = wrapV;
     t->aniso = aniso; t->lodBias = lodBias; t->maxLevel = maxLvl;
+    t->cachedSmp = VK_NULL_HANDLE;
 }
 
 void vk_prepare_sampled(VkRec& r, const uint32_t* texIds, int nTex) {
@@ -2491,6 +3088,8 @@ bool vk_frame_begin(int* outW, int* outH, bool clearBlack) {
     g_vk_rec_win.curDepFmtId = VKF_NONE;
     g_vk_rec_win.curW = g_vk_sc_w;
     g_vk_rec_win.curH = g_vk_sc_h;
+    g_vk_rec_win.curAreaW = g_vk_sc_w;
+    g_vk_rec_win.curAreaH = g_vk_sc_h;
     g_vk_rec_win.curSamples = 1;
     g_vk_rec_win.curRp = rp;
     g_vk_rec_win.curPipe = VK_NULL_HANDLE;

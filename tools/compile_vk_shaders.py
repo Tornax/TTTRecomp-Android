@@ -53,6 +53,61 @@ void main() {
 }
 """)
 
+# ---- Lean GE vertex shaders (fewer attribute fetches & varyings) ----
+add("VKSPV_GLR_VS_FAST", "vert", """
+#version 450
+layout(location=0) in vec4 pos;
+layout(location=1) in vec2 uv;
+layout(location=2) in mediump vec4 col;
+layout(location=0) out vec2 vuv;
+layout(location=1) out mediump vec4 vcol;
+void main() {
+    gl_Position = vec4(pos.x, pos.y, (pos.z + pos.w) * 0.5, pos.w);
+    vuv = uv; vcol = col;
+}
+""")
+
+add("VKSPV_GLR_VS_FAST_MT", "vert", """
+#version 450
+layout(location=0) in vec4 pos;
+layout(location=1) in vec2 uv;
+layout(location=2) in mediump vec4 col;
+layout(location=3) in vec4 wat;
+layout(location=0) out vec2 vuv;
+layout(location=1) out mediump vec4 vcol;
+layout(location=2) out mediump float vslot;
+void main() {
+    gl_Position = vec4(pos.x, pos.y, (pos.z + pos.w) * 0.5, pos.w);
+    vuv = uv; vcol = col; vslot = wat.w;
+}
+""")
+
+add("VKSPV_GLR_VS_KI", "vert", """
+#version 450
+layout(location=0) in vec4 pos;
+layout(location=1) in vec2 uv;
+layout(location=2) in mediump vec4 col;
+layout(location=3) in vec4 vps;
+layout(location=0) out vec2 vuv;
+layout(location=1) out mediump vec4 vcol;
+layout(location=2) out vec4 vpo;
+void main() {
+    gl_Position = vec4(pos.x, pos.y, (pos.z + pos.w) * 0.5, pos.w);
+    vuv = uv; vcol = col; vpo = vps;
+}
+""")
+
+add("VKSPV_OL_FUSE1_VS", "vert", """
+#version 450
+layout(location=0) in vec4 pos;
+layout(location=1) in vec2 uv;
+layout(location=0) out vec2 vuv;
+void main() {
+    gl_Position = vec4(pos.x, pos.y, (pos.z + pos.w) * 0.5, pos.w);
+    vuv = uv;
+}
+""")
+
 # ---- Main GE Full Fragment Shader ----
 add("VKSPV_GLR_FS", "frag", """
 #version 450
@@ -641,6 +696,521 @@ void main() {
 }
 """)
 
+# ---- Specialized FP16 GE Fragment Shaders (single-source, 1-3 samplers, Early-Z/LRZ friendly) ----
+_VK_FAST_UBO = """
+layout(set=0, binding=0, std140) uniform Ubo {
+    ivec4 i0; // usar_tex, tf_modo, tf_alfa, tf_dbl
+    ivec4 i1; // at_fn, at_ref, at_msk, st_on
+    ivec4 i2; // alfa_doble, at_on, p0, p1
+    vec4 f0;  // st_ref
+} u;
+"""
+
+_VK_TF_BODY = """
+    mediump vec4 col = vcol;
+    int usar_tex = u.i0.x, tf_modo = u.i0.y, tf_alfa = u.i0.z, tf_dbl = u.i0.w;
+    if (usar_tex != 0) {
+        mediump vec4 tc = texture(tex0, vuv);
+        if (tf_modo == 0) { col.rgb = vcol.rgb * tc.rgb; col.a = (tf_alfa == 1) ? vcol.a * tc.a : vcol.a; }
+        else if (tf_modo == 3) { col.rgb = tc.rgb; col.a = (tf_alfa == 1) ? tc.a : vcol.a; }
+        else if (tf_modo == 4) { col.rgb = vcol.rgb + tc.rgb; col.a = (tf_alfa == 1) ? vcol.a * tc.a : vcol.a; }
+        else { col.rgb = mix(vcol.rgb, tc.rgb, tc.a); col.a = vcol.a; }
+        if (tf_dbl == 1) col.rgb *= 2.0;
+    }
+"""
+
+_VK_AT_CHECK = """
+    int at_fn = u.i1.x, at_ref = u.i1.y, at_msk = u.i1.z;
+    int a = int(col.a * 255.0 + 0.5) & at_msk; int rf = at_ref & at_msk; bool p;
+    if (at_fn == 0) p = false; else if (at_fn == 1) p = true; else if (at_fn == 2) p = (a == rf);
+    else if (at_fn == 3) p = (a != rf); else if (at_fn == 4) p = (a < rf); else if (at_fn == 5) p = (a <= rf);
+    else if (at_fn == 6) p = (a > rf); else p = (a >= rf);
+"""
+
+add("VKSPV_GLR_FS_FAST0", "frag", f"""
+#version 450
+layout(location=0) in vec2 vuv;
+layout(location=1) in mediump vec4 vcol;
+{_VK_FAST_UBO}
+layout(set=0, binding=1) uniform mediump sampler2D tex0;
+layout(location=0) out mediump vec4 salida;
+void main() {{
+{_VK_TF_BODY}
+    col.rgb = clamp(col.rgb, 0.0, 1.0);
+    mediump float oa = (u.i2.x == 1) ? min(col.a * 2.0, 1.0) : col.a;
+    salida = vec4(col.rgb, (u.i1.w == 1) ? u.f0.x : oa);
+}}
+""")
+
+add("VKSPV_GLR_FS_FAST_NOOP", "frag", f"""
+#version 450
+layout(location=0) in vec2 vuv;
+layout(location=1) in mediump vec4 vcol;
+{_VK_FAST_UBO}
+layout(set=0, binding=1) uniform mediump sampler2D tex0;
+layout(location=0) out mediump vec4 salida;
+void main() {{
+{_VK_TF_BODY}
+    col.rgb = clamp(col.rgb, 0.0, 1.0);
+{_VK_AT_CHECK}
+    mediump float oa = (u.i2.x == 1) ? min(col.a * 2.0, 1.0) : col.a;
+    if (!p) {{ col.rgb = vec3(0.0); oa = 0.0; }}
+    salida = vec4(col.rgb, (u.i1.w == 1) ? u.f0.x : oa);
+}}
+""")
+
+add("VKSPV_GLR_FS_FAST_AT", "frag", f"""
+#version 450
+layout(location=0) in vec2 vuv;
+layout(location=1) in mediump vec4 vcol;
+{_VK_FAST_UBO}
+layout(set=0, binding=1) uniform mediump sampler2D tex0;
+layout(location=0) out mediump vec4 salida;
+void main() {{
+{_VK_TF_BODY}
+    col.rgb = clamp(col.rgb, 0.0, 1.0);
+{_VK_AT_CHECK}
+    if (!p) discard;
+    mediump float oa = (u.i2.x == 1) ? min(col.a * 2.0, 1.0) : col.a;
+    salida = vec4(col.rgb, (u.i1.w == 1) ? u.f0.x : oa);
+}}
+""")
+
+add("VKSPV_GLR_FS_FAST_MT", "frag", f"""
+#version 450
+layout(location=0) in vec2 vuv;
+layout(location=1) in mediump vec4 vcol;
+layout(location=2) in mediump float vslot;
+{_VK_FAST_UBO}
+layout(set=0, binding=1) uniform mediump sampler2D tex0;
+layout(set=0, binding=2) uniform mediump sampler2D texm[7];
+layout(location=0) out mediump vec4 salida;
+
+mediump vec4 tex_m(vec2 q) {{
+    int s = int(vslot + 0.5);
+    if (s <= 0) return texture(tex0, q);
+    vec2 gx = dFdx(q), gy = dFdy(q);
+    if (s == 1) return textureGrad(texm[0], q, gx, gy);
+    if (s == 2) return textureGrad(texm[1], q, gx, gy);
+    if (s == 3) return textureGrad(texm[2], q, gx, gy);
+    if (s == 4) return textureGrad(texm[3], q, gx, gy);
+    if (s == 5) return textureGrad(texm[4], q, gx, gy);
+    if (s == 6) return textureGrad(texm[5], q, gx, gy);
+    return textureGrad(texm[6], q, gx, gy);
+}}
+
+void main() {{
+    mediump vec4 col = vcol;
+    int usar_tex = u.i0.x, tf_modo = u.i0.y, tf_alfa = u.i0.z, tf_dbl = u.i0.w;
+    if (usar_tex != 0) {{
+        mediump vec4 tc = tex_m(vuv);
+        if (tf_modo == 0) {{ col.rgb = vcol.rgb * tc.rgb; col.a = (tf_alfa == 1) ? vcol.a * tc.a : vcol.a; }}
+        else if (tf_modo == 3) {{ col.rgb = tc.rgb; col.a = (tf_alfa == 1) ? tc.a : vcol.a; }}
+        else if (tf_modo == 4) {{ col.rgb = vcol.rgb + tc.rgb; col.a = (tf_alfa == 1) ? vcol.a * tc.a : vcol.a; }}
+        else {{ col.rgb = mix(vcol.rgb, tc.rgb, tc.a); col.a = vcol.a; }}
+        if (tf_dbl == 1) col.rgb *= 2.0;
+    }}
+    col.rgb = clamp(col.rgb, 0.0, 1.0);
+    if (u.i2.y == 1) {{
+{_VK_AT_CHECK}
+        if (!p) discard;
+    }}
+    mediump float oa = (u.i2.x == 1) ? min(col.a * 2.0, 1.0) : col.a;
+    salida = vec4(col.rgb, (u.i1.w == 1) ? u.f0.x : oa);
+}}
+""")
+
+_VK_KI_UBO = """
+layout(set=0, binding=0, std140) uniform Ubo {
+    vec4 toon_px;
+    vec4 fx_lp[4];
+    vec4 fx_lc[4];
+    vec4 ki_a;
+    vec4 ki_q[6];
+    vec4 f0;  // ki_cut, st_ref
+    ivec4 i0; // usar_tex, tf_modo, tf_alfa, tf_dbl
+    ivec4 i1; // at_fn, at_ref, at_msk, st_on
+    ivec4 i2; // alfa_doble, p0, p1, p2
+} u;
+"""
+
+_VK_KI_BODY = """
+    if (vpo.w > 0.5 && u.toon_px.z > 0.5) {
+        vec3 qx = dFdx(vpo.xyz), qy = dFdy(vpo.xyz);
+        float pp = dot(vpo.xyz, vpo.xyz);
+        vec4 den = max(u.ki_q[0] + u.ki_q[1] * vpo.x + u.ki_q[2] * vpo.y + u.ki_q[3] * vpo.z + pp, u.ki_q[4]);
+        float kb = dot(u.ki_q[5], 1.0 / den);
+        if (kb >= u.f0.x) {
+            vec3 fn = cross(qx, qy); float fl = dot(fn, fn);
+            fn = fl > 1e-20 ? fn * inversesqrt(fl) : vec3(0.0);
+            if (dot(fn, vpo.xyz) > 0.0) fn = -fn;
+            mediump vec3 kl = vec3(0.0);
+            vec4 r2q = den - u.ki_q[4];
+            if (all(greaterThanEqual(r2q, 1e-4 * (u.ki_q[0] + pp)))) {
+                vec4 fd = -0.5 * (u.ki_q[1] * fn.x + u.ki_q[2] * fn.y + u.ki_q[3] * fn.z) - dot(fn, vpo.xyz);
+                mediump vec4 w = vec4(u.fx_lc[0].w, u.fx_lc[1].w, u.fx_lc[2].w, u.fx_lc[3].w)
+                               * (0.35 + 0.65 * clamp(fd * inversesqrt(max(r2q, 1e-12)), 0.0, 1.0)) * u.ki_q[4] / den;
+                kl = u.fx_lc[0].rgb * w.x + u.fx_lc[1].rgb * w.y + u.fx_lc[2].rgb * w.z + u.fx_lc[3].rgb * w.w;
+            } else {
+                for (int i = 0; i < 4; i++) {
+                    if (u.ki_a[i] <= 0.0) continue;
+                    vec3 d = u.fx_lp[i].xyz - vpo.xyz; float r2 = dot(d, d), rr = u.fx_lp[i].w * u.fx_lp[i].w;
+                    float wr = 0.35 + 0.65 * max(dot(fn, d * inversesqrt(max(r2, 1e-12))), 0.0);
+                    kl += u.fx_lc[i].rgb * (u.fx_lc[i].w * wr * rr / (rr + r2));
+                }
+            }
+            mediump float kgn = u.toon_px.w;
+            mediump vec3 kc = col.rgb + min(kl * kgn, vec3(1.0)) * (0.35 + 0.65 * col.rgb);
+            mediump vec3 ov = max(kc - 0.75, 0.0);
+            col.rgb = max(min(kc, vec3(0.75)) + ov / (1.0 + ov * 4.0), col.rgb);
+        }
+    }
+"""
+
+add("VKSPV_GLR_FS_KI0", "frag", f"""
+#version 450
+layout(location=0) in vec2 vuv;
+layout(location=1) in mediump vec4 vcol;
+layout(location=2) in vec4 vpo;
+{_VK_KI_UBO}
+layout(set=0, binding=1) uniform mediump sampler2D tex0;
+layout(location=0) out mediump vec4 salida;
+void main() {{
+{_VK_TF_BODY}
+{_VK_KI_BODY}
+    col.rgb = clamp(col.rgb, 0.0, 1.0);
+    mediump float oa = (u.i2.x == 1) ? min(col.a * 2.0, 1.0) : col.a;
+    salida = vec4(col.rgb, (u.i1.w == 1) ? u.f0.y : oa);
+}}
+""")
+
+add("VKSPV_GLR_FS_KI_AT", "frag", f"""
+#version 450
+layout(location=0) in vec2 vuv;
+layout(location=1) in mediump vec4 vcol;
+layout(location=2) in vec4 vpo;
+{_VK_KI_UBO}
+layout(set=0, binding=1) uniform mediump sampler2D tex0;
+layout(location=0) out mediump vec4 salida;
+void main() {{
+{_VK_TF_BODY}
+{_VK_KI_BODY}
+    col.rgb = clamp(col.rgb, 0.0, 1.0);
+{_VK_AT_CHECK}
+    if (!p) discard;
+    mediump float oa = (u.i2.x == 1) ? min(col.a * 2.0, 1.0) : col.a;
+    salida = vec4(col.rgb, (u.i1.w == 1) ? u.f0.y : oa);
+}}
+""")
+
+_VK_CEL_HEAD = """
+#version 450
+layout(location=0) in vec2 vuv;
+layout(location=1) in vec4 vcol;
+layout(location=2) in vec2 vtoon;
+layout(location=3) in vec4 vtint;
+layout(location=4) in vec4 vext;
+layout(location=5) in vec4 vtp;
+layout(location=6) in vec4 vwat;
+layout(location=7) in vec4 vn;
+layout(location=8) in vec4 vl;
+layout(location=9) in vec4 vpo;
+
+layout(set=0, binding=0, std140) uniform Ubo {
+    vec4 toon_px;
+    mediump vec4 water_c;
+    mediump vec4 water_w;
+    vec4 wet_k;
+    mediump vec4 chg_k;
+    mediump vec4 toon_k;
+    mediump vec4 toon_k2;
+    mediump vec4 toon_k3;
+    mediump vec4 toon_k4;
+    mediump vec4 toon_bolt;
+    vec4 metal_nf[16];
+    vec4 f0;  // toon_edge, toon_tphl, st_ref, pad
+    ivec4 i0; // toon_mode, toon_tpx, usar_tex, tf_modo
+    ivec4 i1; // tf_alfa, tf_dbl, at_on, at_fn
+    ivec4 i2; // at_ref, at_msk, st_on, alfa_doble
+} u;
+
+layout(set=0, binding=1) uniform mediump sampler2D tex0;
+layout(set=0, binding=2) uniform mediump sampler2D ramp0;
+layout(set=0, binding=3) uniform mediump sampler2D metal0;
+
+float wnz(vec2 q) {
+    vec2 i = floor(q), f = fract(q);
+    f = f * f * (3.0 - 2.0 * f);
+    vec4 h = fract(sin(vec4(dot(i, vec2(127.1, 311.7)), dot(i + vec2(1.0, 0.0), vec2(127.1, 311.7)),
+                            dot(i + vec2(0.0, 1.0), vec2(127.1, 311.7)), dot(i + vec2(1.0, 1.0), vec2(127.1, 311.7)))) * 43758.5453);
+    return mix(mix(h.x, h.y, f.x), mix(h.z, h.w, f.x), f.y);
+}
+"""
+
+_VK_CEL_BODY = """
+    float toon_edge = u.f0.x; mediump float toon_tphl = u.f0.y, st_ref = u.f0.z;
+    int toon_mode = u.i0.x, toon_tpx = u.i0.y, usar_tex = u.i0.z, tf_modo = u.i0.w;
+    int tf_alfa = u.i1.x, tf_dbl = u.i1.y, st_on = u.i2.z, alfa_doble = u.i2.w;
+
+    mediump vec4 col = vcol; mediump vec4 ve = vext;
+    if (usar_tex != 0) {
+        mediump vec4 tc = texture(tex0, vuv);
+        if (tf_modo == 0) { col.rgb = col.rgb * tc.rgb; col.a = (tf_alfa == 1) ? col.a * tc.a : col.a; }
+        else if (tf_modo == 3) { col.rgb = tc.rgb; col.a = (tf_alfa == 1) ? tc.a : col.a; }
+        else if (tf_modo == 4) { col.rgb = col.rgb + tc.rgb; col.a = (tf_alfa == 1) ? col.a * tc.a : col.a; }
+        else { col.rgb = mix(col.rgb, tc.rgb, tc.a); }
+        if (tf_dbl == 1) col.rgb *= 2.0;
+    }
+    if (vtoon.x < -2.0 && vtoon.y > 0.5) col.rgb += col.rgb * (vec3(0.85, 0.93, 1.0) * u.toon_bolt.w + ve.rgb * 1.5);
+    if (vtoon.x < -2.0 && ve.a > 0.0) {
+        mediump float kl = dot(col.rgb, vec3(0.3, 0.59, 0.11));
+        col.rgb = mix(col.rgb, vec3(min(1.0, kl * 1.5 + col.r * 0.25), kl * 0.35, kl * 0.28), ve.a * 0.8);
+    }
+    if (toon_mode > 0 && vtoon.x > -2.0) {
+        mediump vec3 b = col.rgb;
+        mediump float mx = max(max(b.r, b.g), b.b), sat = mx > 0.001 ? (mx - min(min(b.r, b.g), b.b)) / mx : 0.0;
+        mediump float skin = (b.r > 0.45 && b.r >= b.g && b.g >= b.b && b.r - b.b > 0.08 && b.r - b.b < 0.55 && sat < 0.6) ? u.toon_k.w : 0.0;
+        bool face = vtoon.y > 2.0; float fc = face ? vtoon.y - 4.0 : vtoon.y;
+        float nl = vtoon.x, nb = vtoon.x;
+        if (u.toon_px.x > 0.5 && dot(vn.xyz, vn.xyz) > 0.01) {
+            vec3 N = normalize(vn.xyz), V = normalize(-vpo.xyz), L = normalize(vl.xyz + u.toon_px.y * V);
+            nl = dot(N, L); fc = dot(N, V); nb = dot(N, normalize(vl.xyz));
+        }
+        mediump float fw = max(fwidth(nl), float(u.toon_k2.y)) + skin * 0.12;
+        mediump float lit = smoothstep(toon_edge - fw, toon_edge + fw, nl), hi = smoothstep(float(u.toon_k2.z) - fw, float(u.toon_k2.z) + fw, nl);
+        if (face) lit = 1.0 - (1.0 - lit) * u.toon_k2.x;
+        mediump vec3 sh = b * mix(vec3(1.0), b, u.toon_k.x) * 0.85 * vec3(0.95, 0.93, 1.0);
+        sh = mix(sh, b, skin * 0.35);
+        mediump vec3 tc = vtint.rgb; mediump float tmx = max(max(tc.r, tc.g), tc.b);
+        mediump vec3 tn = tmx > 0.02 ? tc / tmx : vec3(1.0);
+        mediump float a8 = floor(vtint.a * 255.0 + 0.5), phase = mod(a8, 2.0), ai = a8 / 255.0;
+        mediump float ph = clamp(u.toon_k.y * phase + u.toon_k.z * ai, 0.0, 1.0);
+        mediump vec3 tw = mix(tn, tn * vec3(1.0, 0.68, 0.32), u.toon_k3.x);
+        sh = mix(sh, sh * mix(vec3(1.0), tw, 0.6) + tw * ph * 0.06, ph);
+        mediump vec3 li = mix(b, b * tw * 1.12, ph * 0.55 * (1.0 - 0.8 * sat));
+        mediump vec3 hl = mix(b * 0.3 * (1.0 - 0.4 * sat), tn * 0.3, ph) * u.toon_k2.w;
+        float tpr = floor(vtp.x * 255.0 + 0.5), tpf = floor(vtp.y * 255.0 + 0.5);
+        mediump float rimk = 1.0, glowk = 1.0;
+        if (toon_mode == 2) {
+            float uu = clamp(0.5 + 0.5 * nb, 0.0, 1.0);
+            float tpm = floor(vtp.z * 255.0 + 0.5);
+            if (tpr > 0.5) { mediump vec3 rp = texture(ramp0, vec2(uu, (tpr + 0.5) / 256.0)).rgb; col.rgb = tpm > 2.5 ? b - rp : tpm > 1.5 ? b * rp * 2.0 : b + rp; }
+            else col.rgb = mix(b, b * (0.55 + 0.4 * b) * (1.0 - 0.15 * step(uu, 0.125)), step(uu, 0.3125));
+            col.rgb += ve.rgb * (0.35 + 0.65 * b);
+            float ms = floor(tpf / 4.0);
+            if (ms > 0.5 && dot(vn.xyz, vn.xyz) > 0.01) {
+                int mi = int(ms) - 1; vec3 N = normalize(vn.xyz);
+                vec2 o = vec2(float(mi % 4) * 256.0, float(mi / 4) * 128.0);
+                vec4 nq = u.metal_nf[mi / 2]; vec2 nf = (mi % 2) == 0 ? nq.xy : nq.zw;
+                vec2 su = clamp(vec2(0.5 + 0.5 * N.x, 0.5 - 0.5 * N.y) * 128.0, 0.5, 127.5);
+                vec2 mu = clamp(fract(vuv) * 128.0, 0.5, 127.5);
+                mediump float dk = 1.0 - clamp((length(vpo.xyz) - nf.x) / max(nf.y - nf.x, 1.0), 0.0, 1.0);
+                col.rgb += texture(metal0, (o + su) / 1024.0).rgb * texture(metal0, (o + vec2(128.0, 0.0) + mu) / 1024.0).r * dk;
+            }
+            rimk = 0.0; glowk = 0.0;
+        } else if (tpr > 0.5) {
+            mediump vec3 rp = texture(ramp0, vec2(clamp(0.5 + 0.5 * nl, 0.0, 1.0), (tpr + 0.5) / 256.0)).rgb;
+            mediump vec3 tb = floor(vtp.z * 255.0 + 0.5) > 1.5 ? b * rp * 2.0 : b + rp;
+            if ((toon_tpx & 1) == 0) tb = mix(tb, tb * tw * 1.12, ph * 0.55 * (1.0 - 0.8 * sat));
+            bool nolight = mod(floor(tpf / 2.0), 2.0) > 0.5;
+            mediump vec3 ml = (toon_tpx & 4) != 0 ? vec3(1.0) : mix(u.toon_k4.rgb, u.toon_k3.yzw, lit);
+            mediump vec3 ex = (toon_tpx & 2) != 0 ? vec3(0.0) : ve.rgb * mix(vec3(1.0), b * 2.0, ve.a);
+            col.rgb = nolight ? tb : tb * ml + hl * hi * u.toon_k4.w * u.toon_k3.yzw * toon_tphl + ex;
+            rimk = (mod(tpf, 2.0) > 0.5 || (toon_tpx & 8) != 0) ? 0.0 : 1.0;
+            if ((toon_tpx & 8) != 0) glowk = 0.0;
+        } else {
+            col.rgb = mix(sh * u.toon_k4.rgb, li * u.toon_k3.yzw, lit) + hl * hi * u.toon_k4.w * u.toon_k3.yzw + ve.rgb * mix(vec3(1.0), b * 2.0, ve.a);
+        }
+        col.rgb += b * u.toon_bolt.rgb * mix(0.45, 1.0, lit);
+        mediump float rim = smoothstep(0.72, 0.9, 1.0 - clamp(float(fc), 0.0, 1.0)) * rimk;
+        col.rgb += rim * (0.12 * lit + 0.18 * ph) * mix(vec3(1.0, 0.97, 0.92), tn, clamp(ph * 1.5, 0.0, 1.0));
+        col.rgb += tn * ai * u.toon_k.z * 0.12 * glowk;
+        if (vwat.z > 0.0 && u.wet_k.x > 0.5) {
+            mediump float w = vwat.z; mediump vec3 dk = col.rgb * mix(vec3(1.0), col.rgb * 1.6, 0.35);
+            col.rgb = mix(col.rgb, dk * 0.82, 0.55 * w);
+            col.rgb += vec3(0.72, 0.8, 0.9) * pow(1.0 - clamp(float(fc), 0.0, 1.0), 4.0) * 0.32 * w;
+            if (dot(vn.xyz, vn.xyz) > 0.01) {
+                vec3 N = normalize(vn.xyz), V = normalize(-vpo.xyz), H = normalize(normalize(vl.xyz) + V);
+                mediump float sp = smoothstep(0.86, 0.93, pow(max(dot(N, H), 0.0), 40.0));
+                col.rgb += vec3(0.95, 0.97, 1.0) * sp * 0.45 * w * (0.4 + 0.6 * lit);
+            }
+            mediump float rv = smoothstep(0.74, 0.92, wnz(vec2(vpo.x * 2.2, vpo.y * 0.45 + u.wet_k.y * 2.5))) * smoothstep(0.3, 0.8, wnz(vpo.xy * 0.7 + 9.0));
+            col.rgb += vec3(0.85, 0.9, 1.0) * rv * 0.3 * w * u.wet_k.z;
+        } else if (vwat.z > 0.0) {
+            mediump float wz = vwat.z;
+            col.rgb *= 1.0 - u.water_w.x * wz;
+            col.rgb += vec3(0.85, 0.92, 1.0) * max(hi, rim) * u.water_w.y * wz;
+        }
+    } else if (vtoon.x < -2.0 && vwat.z > 0.0 && u.wet_k.x > 0.5) {
+        mediump float w = vwat.z; mediump float wl = dot(col.rgb, vec3(0.3, 0.59, 0.11)); mediump vec3 dk = max(mix(vec3(wl), col.rgb, 1.3), 0.0) * 0.6;
+        vec3 fn = cross(dFdx(vpo.xyz), dFdy(vpo.xyz)); float fl = dot(fn, fn);
+        fn = fl > 1e-20 ? fn * inversesqrt(fl) : vec3(0.0, 0.0, 1.0); if (dot(fn, vpo.xyz) > 0.0) fn = -fn;
+        float fc = dot(fn, normalize(-vpo.xyz + vec3(0.0, 0.0, 1e-6)));
+        col.rgb = mix(col.rgb, dk, 0.8 * w);
+        col.rgb += vec3(0.72, 0.8, 0.9) * pow(1.0 - clamp(fc, 0.0, 1.0), 4.0) * 0.24 * w;
+        mediump float rv = smoothstep(0.74, 0.92, wnz(vec2(vpo.x * 2.2, vpo.y * 0.45 + u.wet_k.y * 2.5))) * smoothstep(0.3, 0.8, wnz(vpo.xy * 0.7 + 9.0));
+        col.rgb += vec3(0.85, 0.9, 1.0) * rv * 0.3 * w * u.wet_k.z;
+    }
+    if (vwat.x > -9000.0) {
+        mediump float sub = smoothstep(-float(u.water_w.z), float(u.water_w.z), vwat.x);
+        mediump float wy = vwat.y;
+        col.rgb = mix(col.rgb, col.rgb * u.water_c.rgb, max(wy, sub * u.water_c.w));
+    }
+    if (u.chg_k.x > 0.0) {
+        if (vpo.w > 0.2) col.rgb *= 1.0 + 0.08 * u.chg_k.x;
+        else if (toon_mode != 0 && vtoon.x > -2.0) col.rgb *= 1.0 + 0.12 * u.chg_k.x;
+    }
+    col.rgb = clamp(col.rgb, 0.0, 1.0);
+"""
+
+add("VKSPV_GLR_FS_CEL0", "frag", f"""
+{_VK_CEL_HEAD}
+layout(location=0) out mediump vec4 salida;
+void main() {{
+{_VK_CEL_BODY}
+    mediump float oa = (alfa_doble == 1) ? min(col.a * 2.0, 1.0) : col.a;
+    salida = vec4(col.rgb, (st_on == 1) ? st_ref : oa);
+}}
+""")
+
+add("VKSPV_GLR_FS_CEL_AT", "frag", f"""
+{_VK_CEL_HEAD}
+layout(location=0, index=0) out mediump vec4 salida;
+layout(location=0, index=1) out mediump vec4 salida_mezcla;
+void main() {{
+{_VK_CEL_BODY}
+    if (u.i1.z == 1) {{
+        int at_fn = u.i1.w, at_ref = u.i2.x, at_msk = u.i2.y;
+        int a = int(col.a * 255.0 + 0.5) & at_msk; int rf = at_ref & at_msk; bool p;
+        if (at_fn == 0) p = false; else if (at_fn == 1) p = true; else if (at_fn == 2) p = (a == rf);
+        else if (at_fn == 3) p = (a != rf); else if (at_fn == 4) p = (a < rf); else if (at_fn == 5) p = (a <= rf);
+        else if (at_fn == 6) p = (a > rf); else p = (a >= rf);
+        if (!p) discard;
+    }}
+    mediump float oa = (alfa_doble == 1) ? min(col.a * 2.0, 1.0) : col.a;
+    salida_mezcla = vec4(oa);
+    salida = vec4(col.rgb, (st_on == 1) ? st_ref : oa);
+}}
+""")
+
+add("VKSPV_GLR_FS_LITEC_FAST", "frag", """
+#version 450
+layout(location=0) in vec2 vuv;
+layout(location=1) in mediump vec4 vcol;
+
+layout(set=0, binding=0, std140) uniform Ubo {
+    ivec4 i0; // tf_modo, tf_alfa, tf_dbl, at_on
+    ivec4 i1; // at_fn, at_ref, at_msk, st_on
+    ivec4 i2; // alfa_doble, rt_fmt, clut_desp, clut_masc
+    ivec4 i3; // mezcla_prog, p0, p1, p2
+    vec4 f0;  // st_ref
+} u;
+
+layout(set=0, binding=1) uniform sampler2D tex0;
+layout(set=0, binding=2) uniform mediump sampler2D pal0;
+layout(set=0, binding=3) uniform mediump sampler2D dst0;
+
+layout(location=0) out mediump vec4 salida;
+
+uint empaquetar(vec4 c) {
+    int rt_fmt = u.i2.y;
+    uint r = uint(c.r * 255.0 + 0.5), g = uint(c.g * 255.0 + 0.5), b = uint(c.b * 255.0 + 0.5), a = uint(c.a * 255.0 + 0.5);
+    if (rt_fmt == 3) return r | (g << 8) | (b << 16) | (a << 24);
+    if (rt_fmt == 0) return (r >> 3) | ((g >> 2) << 5) | ((b >> 3) << 11);
+    if (rt_fmt == 1) return (r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10) | ((a >= 128u) ? 32768u : 0u);
+    return (r >> 4) | ((g >> 4) << 4) | ((b >> 4) << 8) | ((a >> 4) << 12);
+}
+
+void main() {
+    int tf_modo = u.i0.x, tf_alfa = u.i0.y, tf_dbl = u.i0.z, at_on = u.i0.w;
+    int at_fn = u.i1.x, at_ref = u.i1.y, at_msk = u.i1.z, st_on = u.i1.w;
+    int alfa_doble = u.i2.x, clut_desp = u.i2.z, clut_masc = u.i2.w;
+    int mezcla_prog = u.i3.x;
+    mediump float st_ref = u.f0.x;
+
+    mediump vec4 col = vcol;
+    ivec2 tam = textureSize(tex0, 0); vec2 q = vuv * vec2(tam);
+    uint w = empaquetar(texelFetch(tex0, clamp(ivec2(q), ivec2(0), tam - 1), 0));
+    mediump vec4 tc = texelFetch(pal0, ivec2(int(((w >> uint(clut_desp)) & uint(clut_masc)) & 255u), 0), 0);
+    if (tf_modo == 0) { col.rgb = vcol.rgb * tc.rgb; col.a = (tf_alfa == 1) ? vcol.a * tc.a : vcol.a; }
+    else if (tf_modo == 3) { col.rgb = tc.rgb; col.a = (tf_alfa == 1) ? tc.a : vcol.a; }
+    else if (tf_modo == 4) { col.rgb = vcol.rgb + tc.rgb; col.a = (tf_alfa == 1) ? vcol.a * tc.a : vcol.a; }
+    else { col.rgb = mix(vcol.rgb, tc.rgb, tc.a); col.a = vcol.a; }
+    if (tf_dbl == 1) col.rgb *= 2.0;
+    col.rgb = clamp(col.rgb, 0.0, 1.0);
+    if (at_on == 1) {
+        int a = int(col.a * 255.0 + 0.5) & at_msk; int rf = at_ref & at_msk; bool p;
+        if (at_fn == 0) p = false; else if (at_fn == 1) p = true; else if (at_fn == 2) p = (a == rf);
+        else if (at_fn == 3) p = (a != rf); else if (at_fn == 4) p = (a < rf); else if (at_fn == 5) p = (a <= rf);
+        else if (at_fn == 6) p = (a > rf); else p = (a >= rf);
+        if (!p) discard;
+    }
+    if (mezcla_prog == 1) {
+        mediump vec3 d = texelFetch(dst0, ivec2(gl_FragCoord.xy), 0).rgb;
+        col.rgb = abs(col.rgb - d);
+    }
+    mediump float oa = (alfa_doble == 1) ? min(col.a * 2.0, 1.0) : col.a;
+    salida = vec4(col.rgb, (st_on == 1) ? st_ref : oa);
+}
+""")
+
+# ---- Fused single-pass game outline (Pass 1a+1b without ABSDIFF copy; Pass 2 multiplicative 3-layer combine) ----
+add("VKSPV_OL_FUSE1_FS", "frag", """
+#version 450
+layout(location=0) in vec2 vuv;
+layout(set=0, binding=1) uniform sampler2D tex0;
+layout(set=0, binding=2) uniform mediump sampler2D pal0;
+layout(location=0) out mediump vec4 salida;
+void main() {
+    ivec2 tam = textureSize(tex0, 0);
+    ivec2 p0 = clamp(ivec2(gl_FragCoord.xy), ivec2(0), tam - 1);
+    int a0 = int(texelFetch(tex0, p0, 0).a * 255.0 + 0.5) & 127;
+    if (vuv.x < -100.0) { salida = texelFetch(pal0, ivec2(a0, 0), 0); return; }
+    ivec2 p1 = clamp(ivec2(vuv * vec2(tam)), ivec2(0), tam - 1);
+    int a1 = int(texelFetch(tex0, p1, 0).a * 255.0 + 0.5) & 127;
+    if (a0 == a1) { salida = vec4(0.0); return; }
+    mediump vec4 c0 = texelFetch(pal0, ivec2(a0, 0), 0);
+    mediump vec4 c1 = texelFetch(pal0, ivec2(a1, 0), 0);
+    salida = vec4(abs(c1.rgb - c0.rgb), c1.a);
+}
+""")
+
+add("VKSPV_OL_FUSE2_FS", "frag", """
+#version 450
+layout(set=0, binding=0, std140) uniform Ubo {
+    ivec4 ip;
+    vec4 u_off[4];
+    vec4 u_box[4];
+} u;
+layout(set=0, binding=1) uniform sampler2D tex0;
+layout(set=0, binding=2) uniform mediump sampler2D pal0;
+layout(location=0) out mediump vec4 salida;
+
+int pack565_sh5(vec4 c) {
+    uint g = uint(c.g * 255.0 + 0.5) >> 2u;
+    uint b = uint(c.b * 255.0 + 0.5) >> 3u;
+    return int((g | (b << 6u)) & 255u);
+}
+
+void main() {
+    vec2 fc = gl_FragCoord.xy;
+    ivec2 tam = textureSize(tex0, 0);
+    int un = u.ip.x;
+    mediump vec3 M = vec3(1.0);
+    for (int k = 0; k < 4; k++) {
+        if (k >= un) break;
+        vec4 bx = u.u_box[k];
+        if (fc.x >= bx.x && fc.x < bx.z && fc.y >= bx.y && fc.y < bx.w) {
+            ivec2 q = clamp(ivec2(fc + u.u_off[k].xy), ivec2(0), tam - 1);
+            int idx = pack565_sh5(texelFetch(tex0, q, 0));
+            M *= texelFetch(pal0, ivec2(idx, 0), 0).rgb;
+        }
+    }
+    if (all(greaterThanEqual(M, vec3(0.998)))) discard;
+    salida = vec4(M, 1.0);
+}
+""")
+
 # ---- MSAA resolve (average RGB, keep sample 0 alpha for outline IDs) ----
 add("VKSPV_RS_FS", "frag", """
 #version 450
@@ -778,11 +1348,11 @@ void main() {
 add("VKSPV_FXC_FS", "frag", """
 #version 450
 layout(set=0, binding=0, std140) uniform Ubo { vec4 wr; vec4 p; } u;
-layout(set=0, binding=1) uniform sampler2D glow;
-layout(location=0) out vec4 o;
+layout(set=0, binding=1) uniform mediump sampler2D glow;
+layout(location=0) out mediump vec4 o;
 void main() {
-    vec3 g = texture(glow, (gl_FragCoord.xy - u.wr.zw) / u.wr.xy).rgb;
-    float bk = u.p.x;
+    mediump vec3 g = texture(glow, (gl_FragCoord.xy - u.wr.zw) / u.wr.xy).rgb;
+    mediump float bk = u.p.x;
     o = vec4(bk > 0.0 ? g * bk : min(g * -bk, vec3(1.0)), 1.0);
 }
 """)
@@ -864,60 +1434,63 @@ layout(set=0, binding=0, std140) uniform Ubo {
     vec4 lim_tg; // xy = lim, zw = tg
     vec4 glut[32];
 } u;
-layout(set=0, binding=1) uniform sampler2D src;
-layout(location=0) out vec4 o;
+layout(set=0, binding=1) uniform mediump sampler2D src;
+layout(location=0) out mediump vec4 o;
 
 void main() {
     vec2 ts = vec2(textureSize(src, 0));
     vec2 lim = u.lim_tg.xy, tg = u.lim_tg.zw;
     if (u.m.x > 5.5) {
         ivec2 b = ivec2(gl_FragCoord.xy * u.m.z), lm = ivec2(lim * ts);
-        vec3 c = vec3(0.0);
+        mediump vec3 c = vec3(0.0);
         for (int i = 0; i < 4; i++) {
-            vec4 s = texelFetch(src, min(b + ivec2(i & 1, i >> 1), lm), 0);
+            mediump vec4 s = texelFetch(src, min(b + ivec2(i & 1, i >> 1), lm), 0);
             int id = int(s.a * 255.0 + 0.5) & 127;
-            c += s.rgb * u.glut[id >> 2][id & 3];
+            mediump float gw = u.glut[id >> 2][id & 3];
+            c += s.rgb * gw;
         }
         o = vec4(c * 0.25, 1.0); return;
     }
     if (u.m.x > 2.5) {
         vec2 uv = gl_FragCoord.xy / tg, hp = 0.5 / ts;
-        vec3 c;
+        mediump vec3 c;
         if (u.m.x < 3.5) {
             uv = min(gl_FragCoord.xy * u.m.z / ts, lim);
             c = vec3(0.0);
             for (int i = 0; i < 4; i++) c += min(texture(src, min(uv + (vec2(float(i & 1), float(i >> 1)) * 2.0 - 1.0) / ts, lim)).rgb, vec3(1.0));
             c *= 0.25;
-            float l = mix(dot(c, vec3(0.2126, 0.7152, 0.0722)), max(max(c.r, c.g), c.b), 0.5);
-            float s = clamp(l - u.m.y + u.m.w, 0.0, 2.0 * u.m.w); s = s * s / (4.0 * u.m.w + 1e-4);
-            o = vec4(c * (max(s, l - u.m.y) / max(l, 1e-4)), 1.0); return;
+            mediump float l = mix(dot(c, vec3(0.2126, 0.7152, 0.0722)), max(max(c.r, c.g), c.b), 0.5);
+            mediump float my = u.m.y, mw = u.m.w;
+            mediump float s = clamp(l - my + mw, 0.0, 2.0 * mw); s = s * s / (4.0 * mw + 1e-4);
+            o = vec4(c * (max(s, l - my) / max(l, 1e-4)), 1.0); return;
         }
         if (u.m.x < 4.5) {
             c = texture(src, uv).rgb * 4.0 + texture(src, uv - hp).rgb + texture(src, uv + hp).rgb
               + texture(src, uv + vec2(hp.x, -hp.y)).rgb + texture(src, uv - vec2(hp.x, -hp.y)).rgb;
-            o = vec4(c / 8.0, 1.0); return;
+            o = vec4(c * 0.125, 1.0); return;
         }
         c = texture(src, uv + vec2(-2.0 * hp.x, 0.0)).rgb + texture(src, uv + vec2(2.0 * hp.x, 0.0)).rgb
           + texture(src, uv + vec2(0.0, 2.0 * hp.y)).rgb + texture(src, uv + vec2(0.0, -2.0 * hp.y)).rgb;
         c += (texture(src, uv + hp).rgb + texture(src, uv - hp).rgb
             + texture(src, uv + vec2(hp.x, -hp.y)).rgb + texture(src, uv - vec2(hp.x, -hp.y)).rgb) * 2.0;
-        o = vec4(c / 12.0 * u.m.y, 1.0); return;
+        mediump float my = u.m.y;
+        o = vec4(c * (my / 12.0), 1.0); return;
     }
     if (u.m.x < 0.5) {
         vec2 uv = (gl_FragCoord.xy * u.m.z) / ts;
-        vec3 c = vec3(0.0);
+        mediump vec3 c = vec3(0.0);
         for (int i = 0; i < 4; i++) {
             vec2 q = uv + (vec2(float(i & 1), float(i >> 1)) - 0.5) * u.m.z / ts;
             c += texture(src, min(q, lim)).rgb;
         }
         c *= 0.25;
-        float l = max(max(c.r, c.g), c.b);
-        o = vec4(c * smoothstep(u.m.y, u.m.y + 0.2, l), 1.0); return;
+        mediump float l = max(max(c.r, c.g), c.b), my = u.m.y;
+        o = vec4(c * smoothstep(my, my + 0.2, l), 1.0); return;
     }
     vec2 d = (u.m.x < 1.5 ? vec2(1.0, 0.0) : vec2(0.0, 1.0)) / ts;
     vec2 uv = gl_FragCoord.xy / ts;
-    const float w[5] = float[5](0.227, 0.195, 0.122, 0.054, 0.016);
-    vec3 c = texture(src, uv).rgb * w[0];
+    const mediump float w[5] = float[5](0.227, 0.195, 0.122, 0.054, 0.016);
+    mediump vec3 c = texture(src, uv).rgb * w[0];
     for (int i = 1; i < 5; i++) c += (texture(src, uv + d * float(i) * 1.5).rgb + texture(src, uv - d * float(i) * 1.5).rgb) * w[i];
     o = vec4(c, 1.0);
 }
@@ -932,6 +1505,8 @@ layout(constant_id = 2) const bool AT_PAN = true;
 layout(constant_id = 3) const bool AT_HAZE = true;
 layout(constant_id = 4) const bool AT_SPK = true;
 layout(constant_id = 5) const bool AT_FLARE = true;
+layout(constant_id = 6) const bool AT_MAIN = false;
+layout(constant_id = 7) const bool AT_AUX = false;
 
 layout(set=0, binding=0, std140) uniform Ubo {
     vec4 fbb;
@@ -1114,68 +1689,81 @@ vec3 rain(vec2 p, vec3 c, bool fg, float ts, vec3 E, vec3 d, vec3 P, vec3 N, flo
     return c;
 }
 
+mediump float mp1(float x) { return x; }
+mediump vec3 mp3(vec3 x) { return x; }
 void main() {
-    int md = int(u.am.x + 0.5); vec2 p = gl_FragCoord.xy;
-    if (md == 6) { if (!wmask(p)) discard; o = vec4(0.0, 0.0, 0.0, 1.0); return; }
-    if (md == 5) {
-        vec2 ts = vec2(textureSize(aux, 0)), c = p * u.am.yz; vec3 acc = vec3(0.0);
-        for (int i = 0; i < 4; i++) { vec2 q = c + vec2(float(i & 1), float(i >> 1)) * 2.0 - 1.0; vec4 s = texture(aux, q / ts); acc += s.rgb * (sky(q) ? 1.0 : u.gp.z); }
-        o = vec4(acc * 0.25, 1.0); return;
-    }
-    if (md == 0) {
-        if (p.x > 1.0) {
-            vec4 ps = texelFetch(st, ivec2(1, 0), 0); vec3 a = vec3(0.0); float n = 0.0;
-            if (u.ck.x > 0.0 && ps.a > 0.5) { o = ps; return; }
+    vec2 p = gl_FragCoord.xy;
+    if (!AT_MAIN) {
+        int md = int(u.am.x + 0.5);
+        if (md == 6) { if (!wmask(p)) discard; o = vec4(0.0, 0.0, 0.0, 1.0); return; }
+        if (md == 5) {
+            vec2 ts = vec2(textureSize(aux, 0)), c = p * u.am.yz; vec3 acc = vec3(0.0);
+            for (int i = 0; i < 4; i++) { vec2 q = c + vec2(float(i & 1), float(i >> 1)) * 2.0 - 1.0; vec4 s = texture(aux, q / ts); acc += s.rgb * (sky(q) ? 1.0 : u.gp.z); }
+            o = vec4(acc * 0.25, 1.0); return;
+        }
+        if (md == 0) {
+            if (p.x > 1.0) {
+                vec4 ps = texelFetch(st, ivec2(1, 0), 0); vec3 a = vec3(0.0); float n = 0.0;
+                if (u.ck.x > 0.0 && ps.a > 0.5) { o = ps; return; }
+                for (int i = 0; i < 24; i++) for (int j = 0; j < 14; j++) {
+                    vec2 q = (vec2(float(i), float(j)) + 0.5) * u.vw.xy / vec2(24.0, 14.0);
+                    if (sky(q)) { a += texelFetch(src, ivec2(q), 0).rgb; n += 1.0; }
+                }
+                o = n > 0.0 ? vec4(ps.a > 0.5 ? mix(ps.rgb, a / n, 1.0 - exp(-u.gp.y * 1.5)) : a / n, 1.0) : ps; return;
+            }
+            float vis = 0.0;
+            if (u.sun.z > 0.5) for (int i = -2; i <= 2; i++) for (int j = -2; j <= 2; j++) {
+                vec2 q = u.sun.xy + vec2(float(i), float(j)) * u.sun.w;
+                if (q.x < 0.0 || q.y < 0.0 || q.x >= u.vw.x || q.y >= u.vw.y || sky(q) || dist(q) > 4000.0) vis += 1.0 / 25.0;
+            }
+            vec4 pv = texelFetch(st, ivec2(0, 0), 0);
+            float m = 1e9;
             for (int i = 0; i < 24; i++) for (int j = 0; j < 14; j++) {
                 vec2 q = (vec2(float(i), float(j)) + 0.5) * u.vw.xy / vec2(24.0, 14.0);
-                if (sky(q)) { a += texelFetch(src, ivec2(q), 0).rgb; n += 1.0; }
+                if (fighter(texelFetch(src, ivec2(q), 0).a) && !sky(q)) m = min(m, dist(q));
             }
-            o = n > 0.0 ? vec4(ps.a > 0.5 ? mix(ps.rgb, a / n, 1.0 - exp(-u.gp.y * 1.5)) : a / n, 1.0) : ps; return;
+            float fz = m < 1e8 ? (pv.y > 0.0 ? mix(pv.y, m, 1.0 - exp(-u.gp.y * 0.7)) : m) : pv.y;
+            o = vec4(mix(pv.x, vis, 1.0 - exp(-u.gp.y * 10.0)), fz, 0.0, 1.0); return;
         }
-        float vis = 0.0;
-        if (u.sun.z > 0.5) for (int i = -2; i <= 2; i++) for (int j = -2; j <= 2; j++) {
-            vec2 q = u.sun.xy + vec2(float(i), float(j)) * u.sun.w;
-            if (q.x < 0.0 || q.y < 0.0 || q.x >= u.vw.x || q.y >= u.vw.y || sky(q) || dist(q) > 4000.0) vis += 1.0 / 25.0;
+        if (md == 1) {
+            vec2 ts = vec2(textureSize(aux, 0)), c = p * u.am.yz;
+            o = vec4(0.25 * (texture(aux, (c + vec2(-1.0, -1.0)) / ts).rgb + texture(aux, (c + vec2(1.0, -1.0)) / ts).rgb
+                           + texture(aux, (c + vec2(-1.0, 1.0)) / ts).rgb + texture(aux, (c + vec2(1.0, 1.0)) / ts).rgb), 1.0); return;
         }
-        vec4 pv = texelFetch(st, ivec2(0, 0), 0);
-        float m = 1e9;
-        for (int i = 0; i < 24; i++) for (int j = 0; j < 14; j++) {
-            vec2 q = (vec2(float(i), float(j)) + 0.5) * u.vw.xy / vec2(24.0, 14.0);
-            if (fighter(texelFetch(src, ivec2(q), 0).a) && !sky(q)) m = min(m, dist(q));
+        if (md == 4) {
+            vec2 ts = vec2(textureSize(aux, 0)), uv = p / ts;
+            o = vec4(0.5 * texture(aux, uv).rgb + 0.5 * texture(aux, uv + u.am.y * 0.5 / ts).rgb, 1.0); return;
         }
-        float fz = m < 1e8 ? (pv.y > 0.0 ? mix(pv.y, m, 1.0 - exp(-u.gp.y * 0.7)) : m) : pv.y;
-        o = vec4(mix(pv.x, vis, 1.0 - exp(-u.gp.y * 10.0)), fz, 0.0, 1.0); return;
-    }
-    if (md == 1) {
-        vec2 ts = vec2(textureSize(aux, 0)), c = p * u.am.yz;
-        o = vec4(0.25 * (texture(aux, (c + vec2(-1.0, -1.0)) / ts).rgb + texture(aux, (c + vec2(1.0, -1.0)) / ts).rgb
-                       + texture(aux, (c + vec2(-1.0, 1.0)) / ts).rgb + texture(aux, (c + vec2(1.0, 1.0)) / ts).rgb), 1.0); return;
-    }
-    if (md == 4) {
-        vec2 ts = vec2(textureSize(aux, 0)), uv = p / ts;
-        o = vec4(0.5 * texture(aux, uv).rgb + 0.5 * texture(aux, uv + u.am.y * 0.5 / ts).rgb, 1.0); return;
-    }
-    if (md == 2) {
-        vec2 q = p * u.am.yz, dl = (u.sun.xy - q) / 40.0 * 0.9; vec3 acc = vec3(0.0); float wt = 1.0;
-        for (int i = 0; i < 40; i++) {
-            if (q.x >= 0.0 && q.y >= 0.0 && q.x < u.vw.x && q.y < u.vw.y && dist(q) > u.zk2.z) {
-                vec3 c = texelFetch(src, ivec2(q), 0).rgb; acc += c * max(lum(c) - 0.35, 0.0) * 2.5 * wt;
+        if (md == 2) {
+            vec2 q = p * u.am.yz, dl = (u.sun.xy - q) / 40.0 * 0.9; vec3 acc = vec3(0.0); float wt = 1.0;
+            for (int i = 0; i < 40; i++) {
+                if (q.x >= 0.0 && q.y >= 0.0 && q.x < u.vw.x && q.y < u.vw.y && dist(q) > u.zk2.z) {
+                    vec3 c = texelFetch(src, ivec2(q), 0).rgb; acc += c * max(lum(c) - 0.35, 0.0) * 2.5 * wt;
+                }
+                wt *= 0.955; q += dl;
             }
-            wt *= 0.955; q += dl;
+            o = vec4(acc / 40.0, 1.0); return;
         }
-        o = vec4(acc / 40.0, 1.0); return;
     }
+    if (AT_AUX) { o = vec4(0.0); return; }
 
-    vec4 s0 = texelFetch(src, ivec2(p), 0);
-    vec3 c = s0.rgb; bool fg = fighter(s0.a); vec2 uv = p / u.vw.xy;
+    mediump vec4 s0 = texelFetch(src, ivec2(p), 0);
+    mediump vec3 c = s0.rgb; bool fg = fighter(s0.a); vec2 uv = p / u.vw.xy;
     float cka = u.cka_v.x;
+    vec4 st0 = texelFetch(st, ivec2(0, 0), 0);
+    float dep0 = texelFetch(dep, ivec2(clamp(p, vec2(0.0), u.vw.xy - 1.0)), 0).r;
+    bool sk0 = dep0 >= 1.0 || dep0 <= 0.0;
+    float dk0 = (dep0 * 65535.0 - u.zk.x) / u.zk.y;
+    float dv0 = (u.zk.w - dk0 * u.zk2.y) / (dk0 * u.zk2.x - u.zk.z);
+    float dist0 = (dv0 != dv0 || dep0 >= 1.0) ? 1e9 : abs(dv0);
+    float kz0 = u.fq.y > 0.0 ? u.fq.y : st0.y > 0.5 ? -u.fq.y / st0.y : 0.0;
 
     if (AT_WAT) {
         if (u.wq[10].y > 0.5 && !C(1)) { if (u.wm.x > 0.5) { if (byt(s0.a) == 126) c = water(p, c, true); } else if (!fg) c = water(p, c, false); }
         if (u.wq[10].y > 0.5 && u.wm.x > 0.5 && u.wq[1].w > u.wq[10].x + 0.2) {
             vec3 E = vec3(u.wq[0].w, u.wq[1].w, u.wq[2].w), d = eray(p); float k, tm = u.wq[10].z; w2v(E + d, k);
-            float ts = k > 1e-4 ? min(dist(p) / k, 3000.0) : 3000.0; bool sf = byt(s0.a) == 126; vec3 P = E + d * ts;
-            if (!sf && !sky(p)) {
+            float ts = k > 1e-4 ? min(dist0 / k, 3000.0) : 3000.0; bool sf = byt(s0.a) == 126; vec3 P = E + d * ts;
+            if (!sf && !sk0) {
                 float dp = max(P.y - u.wq[10].x, 0.0); vec2 x = P.xz * 0.11;
                 float c1 = pow(1.0 - abs(2.0 * vn(x + vec2(tm * 0.21, tm * 0.13)) - 1.0), 7.0);
                 float c2 = pow(1.0 - abs(2.0 * vn(x * 1.37 - vec2(tm * 0.17, -tm * 0.19) + 4.0) - 1.0), 7.0);
@@ -1188,19 +1776,20 @@ void main() {
     }
     if (AT_PAN) {
         if (u.pb.y > 0.0 && !fg && !C(32) && !(u.wm.x > 0.5 && byt(s0.a) == 126)) {
-            float wv = sky(p) ? 1.0 : smoothstep(600.0, 4500.0, dist(p));
+            float wv = sk0 ? 1.0 : smoothstep(600.0, 4500.0, dist0);
             if (wv > 0.001) {
-                vec2 tsz = vec2(textureSize(src, 0)), lo = vec2(0.5), hi = u.vw.xy - 0.5; vec3 acc = c; float n = 1.0;
-                for (int i = 1; i <= 6; i++) { vec2 q = clamp(p + vec2(u.pb.z * float(i) / 6.0, 0.0), lo, hi); vec4 t = texture(src, q / tsz); if (!fighter(texelFetch(src, ivec2(q), 0).a)) { acc += t.rgb; n += 1.0; } }
-                c = mix(c, acc / n, (1.0 - (1.0 - u.pb.y) * (1.0 - u.pb.w)) * wv);
+                vec2 tsz = vec2(textureSize(src, 0)), lo = vec2(0.5), hi = u.vw.xy - 0.5; mediump vec3 acc = c; mediump float n = 1.0;
+                for (int i = 1; i <= 6; i++) { vec2 q = clamp(p + vec2(u.pb.z * float(i) / 6.0, 0.0), lo, hi); mediump vec4 t = texture(src, q / tsz); if (!fighter(texelFetch(src, ivec2(q), 0).a)) { acc += t.rgb; n += 1.0; } }
+                c = mix(c, acc / n, mp1((1.0 - (1.0 - u.pb.y) * (1.0 - u.pb.w)) * wv));
             }
         }
     }
-    int by = u.fq.x > 0.5 ? (fg ? -1 : dby(p)) : fg ? byt(s0.a) : sky(p) ? 255 : 128;
-    if (u.fq.x < 0.5 && u.ap.w > 0.0 && !fg && !C(4)) c = mix(c, texture(hal, uv).rgb, u.ap.w * smoothstep(u.bz.x, u.bz.y, dist(p)));
-    if (u.fq.x > 1.5 && by >= 0 && !C(4)) c = mix(c, texture(fgt, uv).rgb, curve2(by) * u.ap.w);
-    float cv = by < 0 ? 0.0 : curve(by) * u.bz.z * (1.0 - 0.9 * cka * u.ck.x);
-    if (C(4)) {} else if (u.tn.w > 1.5) c = mix(c, u.tb.rgb, cv * u.tb.w); else if (u.tn.w > 0.5) c += floor(cv * u.tn.rgb) / 255.0;
+    int dby0 = kz0 <= 0.0 ? 0 : sk0 ? 255 : int(clamp(floor(255.0 - (u.fq.z / max(dist0 * kz0, 0.3) + u.fq.w) / 256.0), 0.0, 255.0));
+    int by = u.fq.x > 0.5 ? (fg ? -1 : dby0) : fg ? byt(s0.a) : sk0 ? 255 : 128;
+    if (u.fq.x < 0.5 && u.ap.w > 0.0 && !fg && !C(4)) c = mix(c, mp3(texture(hal, uv).rgb), mp1(u.ap.w * smoothstep(u.bz.x, u.bz.y, dist0)));
+    if (u.fq.x > 1.5 && by >= 0 && !C(4)) c = mix(c, mp3(texture(fgt, uv).rgb), mp1(curve2(by) * u.ap.w));
+    mediump float cv = by < 0 ? 0.0 : mp1(curve(by) * u.bz.z * (1.0 - 0.9 * cka * u.ck.x));
+    if (C(4)) {} else if (u.tn.w > 1.5) c = mix(c, mp3(u.tb.rgb), cv * mp1(u.tb.w)); else if (u.tn.w > 0.5) c += floor(cv * mp3(u.tn.rgb)) / 255.0;
     if (AT_HAZE) {
         if (u.hzq.x > 0.5 && by >= 0 && !C(2)) {
             float hw = floor(curve3(by) * 128.0 * u.hzq.y) / 128.0;
@@ -1211,41 +1800,40 @@ void main() {
                 vec2 jo = fx + fy <= 1.0 ? T0 + (T1 - T0) * fx + (T1 - T0) * fy : B1 + (T1 - B1) * (1.0 - fx) + (T1 - B1) * (1.0 - fy);
                 vec2 tsz = vec2(textureSize(src, 0)), q = clamp(p + vec2(jo.x / 16.0 / 512.0 * u.vw.x, -jo.y / 16.0 / 224.0 * u.vw.y), vec2(0.5), u.vw.xy - 0.5), e = vec2(0.0, 0.25 * u.vw.y / 448.0);
                 if (!fighter(texelFetch(src, ivec2(q), 0).a)) {
-                    vec3 h = 0.5 * (texture(src, (q + e) / tsz).rgb + texture(src, (q - e) / tsz).rgb);
-                    if (u.fq.x > 1.5) h = mix(h, texture(fgt, q / u.vw.xy).rgb, curve2(by) * u.ap.w);
-                    if (u.tn.w > 1.5) h = mix(h, u.tb.rgb, cv * u.tb.w); else if (u.tn.w > 0.5) h += floor(cv * u.tn.rgb) / 255.0;
-                    c = mix(c, min(h * u.hzc.rgb, vec3(1.0)), hw);
+                    mediump vec3 h = 0.5 * (texture(src, (q + e) / tsz).rgb + texture(src, (q - e) / tsz).rgb);
+                    if (u.fq.x > 1.5) h = mix(h, mp3(texture(fgt, q / u.vw.xy).rgb), mp1(curve2(by) * u.ap.w));
+                    if (u.tn.w > 1.5) h = mix(h, mp3(u.tb.rgb), cv * mp1(u.tb.w)); else if (u.tn.w > 0.5) h += floor(cv * mp3(u.tn.rgb)) / 255.0;
+                    c = mix(c, min(h * mp3(u.hzc.rgb), vec3(1.0)), mp1(hw));
                 }
             }
         }
     }
-    if (u.ap.x > 0.0 && !sky(p) && !C(4)) {
-        float k = kz();
-        if (k > 0.0) {
-            float f = (1.0 - exp(-max(dist(p) * k - u.ap.y, 0.0) / u.ap.z)) * u.ap.x * (1.0 - 0.9 * cka * u.ck.x);
-            vec4 hz = texelFetch(st, ivec2(1, 0), 0);
-            c = mix(mix(c, vec3(lum(c)), f * 0.3), hz.a > 0.5 ? hz.rgb : u.wq[11].rgb, f);
+    if (u.ap.x > 0.0 && !sk0 && !C(4)) {
+        if (kz0 > 0.0) {
+            mediump float f = mp1((1.0 - exp(-max(dist0 * kz0 - u.ap.y, 0.0) / u.ap.z)) * u.ap.x * (1.0 - 0.9 * cka * u.ck.x));
+            mediump vec4 hz = texelFetch(st, ivec2(1, 0), 0);
+            c = mix(mix(c, vec3(lum(c)), f * 0.3), hz.a > 0.5 ? hz.rgb : mp3(u.wq[11].rgb), f);
         }
     }
     if (AT_RAIN) {
         if (u.rq.x > 0.5) {
             vec3 E = vec3(u.wq[0].w, u.wq[1].w, u.wq[2].w), d = eray(p); float k; w2v(E + d, k);
-            float ts = k > 1e-4 ? dist(p) / k : 1e9; vec3 P = E + d * min(ts, 30000.0);
+            float ts = k > 1e-4 ? dist0 / k : 1e9; vec3 P = E + d * min(ts, 30000.0);
             vec3 N = normalize(cross(dFdx(P), dFdy(P)) + vec3(0.0, 1e-6, 0.0));
             c = rain(p, c, fg, ts, E, d, P, N, length(eray(p + vec2(1.0, 0.0)) - d));
         }
     }
     if (u.ck.x > 0.0 && cka > 0.5) {}
-    else if (u.ck.x > 0.0 && sky(p)) {
-        vec3 sa = texelFetch(st, ivec2(1, 0), 0).rgb, ex = max(c - sa, 0.0), dk = mix(c, vec3(lum(c)) * vec3(0.5, 0.55, 0.8), 0.5) * 0.165;
-        c = mix(c, dk + ex, u.ck.x);
+    else if (u.ck.x > 0.0 && sk0) {
+        mediump vec3 sa = texelFetch(st, ivec2(1, 0), 0).rgb, ex = max(c - sa, 0.0), dk = mix(c, vec3(lum(c)) * vec3(0.5, 0.55, 0.8), 0.5) * 0.165;
+        c = mix(c, dk + ex, mp1(u.ck.x));
     } else if (u.ck.x > 0.0) {
-        float dd = dist(p), fd = fg && dd < u.ck.w * 3.0 ? 0.0 : smoothstep(u.ck.w, u.ck.w * 5.0, dd);
-        c = mix(c, mix(c, vec3(lum(c)) * vec3(0.5, 0.55, 0.8), 0.5) * 0.16, fd * u.ck.x * 0.9);
+        float dd = dist0, fd = fg && dd < u.ck.w * 3.0 ? 0.0 : smoothstep(u.ck.w, u.ck.w * 5.0, dd);
+        c = mix(c, mix(c, vec3(lum(c)) * vec3(0.5, 0.55, 0.8), 0.5) * 0.16, mp1(fd * u.ck.x * 0.9));
     }
     if (AT_SPK) {
         if (u.ck.z > 0.0 && !fg && !C(8) && p.x >= u.fbb.x && p.x <= u.fbb.z && p.y >= u.fbb.y && p.y <= u.fbb.w) {
-            float fa = 0.0, dP = dist(p); vec3 fc = vec3(0.0);
+            float fa = 0.0, dP = dist0; vec3 fc = vec3(0.0);
             for (int i = 0; i < 48; i++) {
                 vec4 f = u.fpt[i]; if (f.z <= 0.0) continue;
                 vec2 Q = vec2(p.x - f.x, f.y - p.y) / f.z; if (abs(Q.x) > 0.6 || Q.y < -0.35 || Q.y > 2.0) continue;
@@ -1259,29 +1847,29 @@ void main() {
                 float fl = (n1 * 0.65 + n2 * 0.45) * (0.6 + 0.6 * env), a = smoothstep(0.42, 0.8, fl) * env * u.skc[sl].w;
                 fa += a; fc += mix(mix(u.skc[sl].rgb, vec3(1.0), 0.3), vec3(1.0), 0.75 * smoothstep(0.6, 1.0, fl)) * a;
             }
-            if (fa > 0.0) { fc /= fa; float k = min(fa, 1.0) * u.ck.z; c = mix(c, fc, k * 0.85) + fc * k * 0.3; }
+            if (fa > 0.0) { fc /= fa; float k = min(fa, 1.0) * u.ck.z; c = mix(c, mp3(fc), mp1(k * 0.85)) + mp3(fc) * mp1(k * 0.3); }
         }
     }
-    float sv = texelFetch(st, ivec2(0, 0), 0).x, gk = u.gp.x + u.am.y * sv;
-    if (gk > 0.0 && !C(16)) c += texture(aux, uv).rgb * gk;
-    float L = sv * u.gp.w * u.am.z;
+    mediump float sv = st0.x, gk = u.gp.x + u.am.y * sv;
+    if (gk > 0.0 && !C(16)) c += mp3(texture(aux, uv).rgb) * gk;
+    mediump float L = sv * mp1(u.gp.w * u.am.z);
     if (AT_FLARE) {
         if (L > 0.001 && !C(16)) {
             vec2 cen = u.vw.xy * 0.5, dv = (p - u.sun.xy) / u.vw.y, ax = cen - u.sun.xy; float r = length(dv), r2 = r * r;
-            float out_ = max(max(-u.sun.x, u.sun.x - u.vw.x), max(-u.sun.y, u.sun.y - u.vw.y)) / u.vw.y; L *= 1.0 - smoothstep(0.0, 0.15, out_);
-            vec3 sc = vec3(1.0, 0.9, 0.75);
-            c += texture(ray, uv).rgb * 0.8 * L;
-            c += sc * L * (1.4 * exp(-r2 / 0.0004) + 0.45 * exp(-r / 0.05) + 0.12 * exp(-r / 0.25));
+            float out_ = max(max(-u.sun.x, u.sun.x - u.vw.x), max(-u.sun.y, u.sun.y - u.vw.y)) / u.vw.y; L *= mp1(1.0 - smoothstep(0.0, 0.15, out_));
+            mediump vec3 sc = vec3(1.0, 0.9, 0.75);
+            c += mp3(texture(ray, uv).rgb) * (0.8 * L);
+            c += sc * L * mp1(1.4 * exp(-r2 / 0.0004) + 0.45 * exp(-r / 0.05) + 0.12 * exp(-r / 0.25));
             float an = atan(dv.y, dv.x);
-            c += sc * L * (0.9 * pow(abs(cos(an * 4.0)), 80.0) * exp(-r / 0.12) + 0.5 * pow(abs(cos(an * 4.0 + 0.39)), 120.0) * exp(-r / 0.07));
+            c += sc * L * mp1(0.9 * pow(abs(cos(an * 4.0)), 80.0) * exp(-r / 0.12) + 0.5 * pow(abs(cos(an * 4.0 + 0.39)), 120.0) * exp(-r / 0.07));
             vec2 sd = normalize(ax + vec2(1e-3)); float al = abs(dot(dv, vec2(-sd.y, sd.x))), ac = dot(dv, sd);
-            c += vec3(1.0, 0.85, 0.6) * L * (0.7 * exp(-al * al / 0.0000025) * exp(-abs(ac) / 0.55) + 0.12 * exp(-al * al / 0.00012) * exp(-abs(ac) / 0.35));
+            c += vec3(1.0, 0.85, 0.6) * L * mp1(0.7 * exp(-al * al / 0.0000025) * exp(-abs(ac) / 0.55) + 0.12 * exp(-al * al / 0.00012) * exp(-abs(ac) / 0.35));
             for (int k = 0; k < 7; k++) {
                 float t = k == 0 ? 0.3 : k == 1 ? 0.55 : k == 2 ? 0.8 : k == 3 ? 1.2 : k == 4 ? 1.45 : k == 5 ? 1.75 : 2.1;
                 float rr = k == 0 ? 0.035 : k == 1 ? 0.09 : k == 2 ? 0.03 : k == 3 ? 0.15 : k == 4 ? 0.055 : k == 5 ? 0.11 : 0.22;
-                vec3 tc = k == 0 ? vec3(1.0, 0.8, 0.55) : k == 1 ? vec3(0.8, 0.7, 0.55) : k == 2 ? vec3(0.6, 0.8, 1.0) : k == 3 ? vec3(0.75, 0.7, 0.6) : k == 4 ? vec3(1.0, 0.75, 0.5) : k == 5 ? vec3(0.65, 0.7, 0.75) : vec3(0.7, 0.62, 0.55);
+                mediump vec3 tc = k == 0 ? vec3(1.0, 0.8, 0.55) : k == 1 ? vec3(0.8, 0.7, 0.55) : k == 2 ? vec3(0.6, 0.8, 1.0) : k == 3 ? vec3(0.75, 0.7, 0.6) : k == 4 ? vec3(1.0, 0.75, 0.5) : k == 5 ? vec3(0.65, 0.7, 0.75) : vec3(0.7, 0.62, 0.55);
                 float d = length(p - (u.sun.xy + ax * t)) / u.vw.y, disk = 1.0 - smoothstep(rr * 0.75, rr, d), ring = exp(-pow((d - rr * 0.96) / (rr * 0.05), 2.0));
-                c += tc * L * (0.07 * disk + 0.12 * ring);
+                c += tc * L * mp1(0.07 * disk + 0.12 * ring);
             }
         }
     }
@@ -1712,6 +2300,96 @@ void main() {
 }
 """)
 
+# ---- Specialized FP16 presentation shaders (3-axis clamp, no 81-tap veil loop) ----
+add("VKSPV_PRES_CR0_FS", "frag", """
+#version 450
+layout(location=0) in vec2 uv;
+layout(set=0, binding=0, std140) uniform Ubo {
+    vec4 off_scale; // xy = tc_off, zw = tc_scale
+    vec4 inv_max;   // xy = inv_tex, zw = tc_max
+    vec4 shp_nit;   // xy = sharp_d, z = nitidez
+} u;
+layout(set=0, binding=1) uniform mediump sampler2D lienzo;
+layout(location=0) out mediump vec4 salida;
+void main() {
+    vec2 tc = u.off_scale.xy + uv * u.off_scale.zw;
+    vec2 p = tc - 0.5; vec2 f = fract(p); vec2 b = floor(p) + 0.5;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+    vec2 w12 = w1 + w2;
+    vec2 invt = u.inv_max.xy, tmx = u.inv_max.zw;
+    vec2 u0 = clamp(b - 1.0, vec2(0.5), tmx) * invt;
+    vec2 u12 = clamp(b + w2 / w12, vec2(0.5), tmx) * invt;
+    vec2 u3 = clamp(b + 2.0, vec2(0.5), tmx) * invt;
+    mediump vec2 mw0 = w0, mw12 = w12, mw3 = w3;
+    mediump vec3 c = (texture(lienzo, vec2(u0.x, u0.y)).rgb * mw0.x + texture(lienzo, vec2(u12.x, u0.y)).rgb * mw12.x + texture(lienzo, vec2(u3.x, u0.y)).rgb * mw3.x) * mw0.y
+                   + (texture(lienzo, vec2(u0.x, u12.y)).rgb * mw0.x + texture(lienzo, vec2(u12.x, u12.y)).rgb * mw12.x + texture(lienzo, vec2(u3.x, u12.y)).rgb * mw3.x) * mw12.y
+                   + (texture(lienzo, vec2(u0.x, u3.y)).rgb * mw0.x + texture(lienzo, vec2(u12.x, u3.y)).rgb * mw12.x + texture(lienzo, vec2(u3.x, u3.y)).rgb * mw3.x) * mw3.y;
+    salida = vec4(clamp(c, 0.0, 1.0), 1.0);
+}
+""")
+
+add("VKSPV_PRES_CR1_FS", "frag", """
+#version 450
+layout(location=0) in vec2 uv;
+layout(set=0, binding=0, std140) uniform Ubo {
+    vec4 off_scale; // xy = tc_off, zw = tc_scale
+    vec4 inv_max;   // xy = inv_tex, zw = tc_max
+    vec4 shp_nit;   // xy = sharp_d, z = nitidez
+} u;
+layout(set=0, binding=1) uniform mediump sampler2D lienzo;
+layout(location=0) out mediump vec4 salida;
+void main() {
+    vec2 tc = u.off_scale.xy + uv * u.off_scale.zw;
+    vec2 p = tc - 0.5; vec2 f = fract(p); vec2 b = floor(p) + 0.5;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+    vec2 w12 = w1 + w2;
+    vec2 invt = u.inv_max.xy, tmx = u.inv_max.zw;
+    vec2 u0 = clamp(b - 1.0, vec2(0.5), tmx) * invt;
+    vec2 u12 = clamp(b + w2 / w12, vec2(0.5), tmx) * invt;
+    vec2 u3 = clamp(b + 2.0, vec2(0.5), tmx) * invt;
+    mediump vec2 mw0 = w0, mw12 = w12, mw3 = w3;
+    mediump vec3 c = (texture(lienzo, vec2(u0.x, u0.y)).rgb * mw0.x + texture(lienzo, vec2(u12.x, u0.y)).rgb * mw12.x + texture(lienzo, vec2(u3.x, u0.y)).rgb * mw3.x) * mw0.y
+                   + (texture(lienzo, vec2(u0.x, u12.y)).rgb * mw0.x + texture(lienzo, vec2(u12.x, u12.y)).rgb * mw12.x + texture(lienzo, vec2(u3.x, u12.y)).rgb * mw3.x) * mw12.y
+                   + (texture(lienzo, vec2(u0.x, u3.y)).rgb * mw0.x + texture(lienzo, vec2(u12.x, u3.y)).rgb * mw12.x + texture(lienzo, vec2(u3.x, u3.y)).rgb * mw3.x) * mw3.y;
+    vec2 sd = u.shp_nit.xy;
+    vec2 sm = clamp(tc - sd, vec2(0.5), tmx) * invt;
+    vec2 sp = clamp(tc + sd, vec2(0.5), tmx) * invt;
+    vec2 sc = clamp(tc, vec2(0.5), tmx) * invt;
+    mediump vec3 n = (texture(lienzo, vec2(sp.x, sc.y)).rgb + texture(lienzo, vec2(sm.x, sc.y)).rgb
+                    + texture(lienzo, vec2(sc.x, sp.y)).rgb + texture(lienzo, vec2(sc.x, sm.y)).rgb) * 0.25;
+    mediump float nit = u.shp_nit.z;
+    salida = vec4(clamp(c + (c - n) * nit, 0.0, 1.0), 1.0);
+}
+""")
+
+add("VKSPV_PRES_BIL_FS", "frag", """
+#version 450
+layout(location=0) in vec2 uv;
+layout(set=0, binding=0, std140) uniform Ubo {
+    vec4 off_scale; // xy = tc_off, zw = tc_scale
+    vec4 inv_max;   // xy = inv_tex, zw = tc_max
+    vec4 shp_nit;   // xy = sharp_d, z = nitidez
+} u;
+layout(set=0, binding=1) uniform mediump sampler2D lienzo;
+layout(location=0) out mediump vec4 salida;
+void main() {
+    vec2 tc = u.off_scale.xy + uv * u.off_scale.zw;
+    vec2 invt = u.inv_max.xy, tmx = u.inv_max.zw;
+    mediump vec3 c = texture(lienzo, tc * invt).rgb;
+    mediump float nit = u.shp_nit.z;
+    if (nit > 0.0) {
+        vec2 sd = u.shp_nit.xy;
+        vec2 sm = clamp(tc - sd, vec2(0.5), tmx) * invt;
+        vec2 sp = clamp(tc + sd, vec2(0.5), tmx) * invt;
+        vec2 sc = clamp(tc, vec2(0.5), tmx) * invt;
+        mediump vec3 n = (texture(lienzo, vec2(sp.x, sc.y)).rgb + texture(lienzo, vec2(sm.x, sc.y)).rgb
+                        + texture(lienzo, vec2(sc.x, sp.y)).rgb + texture(lienzo, vec2(sc.x, sm.y)).rgb) * 0.25;
+        c = clamp(c + (c - n) * nit, 0.0, 1.0);
+    }
+    salida = vec4(c, 1.0);
+}
+""")
+
 add("VKSPV_TOUCH_FS", "frag", """
 #version 450
 layout(location=0) in vec2 uv;
@@ -1760,6 +2438,210 @@ layout(set=0, binding=0, std140) uniform Ubo { vec4 r; vec4 k; } u;
 layout(set=0, binding=1) uniform sampler2D t;
 layout(location=0) out vec4 o;
 void main() { o = texture(t, uv) * vec4(u.k.rgb * u.k.a, u.k.a); }
+""")
+
+# ---- GPU Resident Mesh Transform Compute Shader (exact port of GR_VS, writes VtxGL directly) ----
+add("VKSPV_GR_CS", "comp", """
+#version 450
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PushGr {
+    int tmv;
+    int np;
+    int cbase;
+    int bbase;
+    uint nv;
+    uint gpBase;
+    uint outBase;
+    uint pad2;
+    vec4 tu[6];
+} pc;
+
+layout(set=0, binding=0, std430) readonly buffer GmBuf { vec4 gm[]; };
+layout(set=0, binding=1, std430) readonly buffer GpBuf { vec4 gp[]; };
+layout(set=0, binding=2, std430) writeonly buffer OutBuf { float outV[]; };
+
+vec3 m43(vec4 a, vec4 b, vec4 c, vec3 p, float w) {
+    return vec3(p.x*a.x + p.y*a.w + p.z*b.z + w*c.y,
+                p.x*a.y + p.y*b.x + p.z*b.w + w*c.z,
+                p.x*a.z + p.y*b.y + p.z*c.x + w*c.w);
+}
+vec4 P(int i) { return gp[pc.gpBase + uint(i)]; }
+vec4 C(int i) { return gp[pc.gpBase + uint(i)]; }
+uint pk(vec4 c) { uvec4 u = uvec4(c); return u.x | (u.y << 8) | (u.z << 16) | (u.w << 24); }
+float rh(float f) { return f >= 0.0 ? floor(f + 0.5) : -floor(-f + 0.5); }
+uint pn(vec3 v) {
+    ivec3 i = ivec3(rh(clamp(v.x, -1.0, 1.0) * 127.0),
+                    rh(clamp(v.y, -1.0, 1.0) * 127.0),
+                    rh(clamp(v.z, -1.0, 1.0) * 127.0));
+    return uint(i.x & 255) | (uint(i.y & 255) << 8) | (uint(i.z & 255) << 16);
+}
+uint light(int cb, bool hc, vec4 vc, vec3 w, vec3 n) {
+    vec4 c0 = C(cb); int mu = int(c0.x);
+    vec3 mamb = (hc && (mu & 1) != 0) ? vc.rgb : C(cb + 1).rgb;
+    vec3 mdif = (hc && (mu & 2) != 0) ? vc.rgb : C(cb + 2).rgb;
+    float al = (hc && (mu & 1) != 0) ? vc.a : c0.y;
+    if (c0.z < 0.5) return hc ? pk(vc) : pk(vec4(mamb, al));
+    float nl2 = dot(n, n); bool nn = nl2 < 1e-12; if (!nn) n *= 1.0 / sqrt(nl2); if (c0.w > 0.5) n = -n;
+    vec3 ma = mamb * (1.0 / 255.0), md = mdif * (1.0 / 255.0); vec4 c3 = C(cb + 3);
+    vec3 acc = c3.xyz * ma + C(cb + 4).xyz;
+    for (int l = 0; l < 4; l++) {
+        int b = cb + 9 + 6 * l; vec4 L0 = C(b); if (L0.x < 0.5) continue;
+        vec4 L1 = C(b + 1); vec3 ld = L1.xyz; float ll = 1.0; int ty = int(L0.y);
+        if (ty != 0) { ld -= w; float l2 = dot(ld, ld); if (l2 < 1e-12) continue; ll = sqrt(l2); ld *= 1.0 / ll; }
+        float d = nn ? 1.0 : clamp(dot(n, ld), 0.0, 1.0); float sc = 1.0;
+        if (ty != 0 && c3.w > 0.5) {
+            vec4 L2 = C(b + 2); float den = L2.x + L2.y * ll + L2.z * ll * ll; sc = den > 0.0 ? 1.0 / den : 0.0; sc = sc > 0.0 ? min(sc, 1.0) : 0.0;
+            if (ty == 2) { float sp = L1.w > 0.0 ? dot(C(b + 3).xyz, ld) / L1.w : 0.0; sc *= sp >= L0.w ? (L0.z > 0.0 ? pow(max(sp, 0.0), L0.z) : 1.0) : 0.0; }
+        }
+        acc += sc * (C(b + 4).xyz * ma + d * C(b + 5).xyz * md);
+    }
+    return pk(vec4(floor(clamp(acc, 0.0, 1.0) * 255.0), al));
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= pc.nv) return;
+    int id = int(gid);
+    int lo = 0, hi = pc.np - 1;
+    while (lo < hi) {
+        int mid = (lo + hi + 1) >> 1;
+        if (int(P(mid * 52 + 46).x) <= id) lo = mid; else hi = mid - 1;
+    }
+    vec4 k46 = P(lo * 52 + 46);
+    int pb = lo * 52;
+    int mv = (int(k46.y) + id - int(k46.x)) * 7;
+    vec4 m0 = gm[mv], m1 = gm[mv + 1], mc = gm[mv + 4];
+    vec3 p = m0.xyz, n = m1.xyz;
+    vec3 tn = vec3(0.0); float ts = 0.0;
+    vec2 tuv = vec2(m0.w, m1.w);
+    bool hc = mc.x >= 0.0;
+    bool hn = dot(n, n) > 0.0;
+    vec4 k41 = P(pb + 41); int nw = int(k41.z), cb = pc.cbase + int(k41.w) * 36;
+    vec4 k47 = P(pb + 47);
+    if (k47.x > 0.5) {
+        vec4 m5 = gm[mv + 5];
+        tn = m5.xyz; ts = m5.w;
+    }
+    if (nw > 0) {
+        vec4 w0 = gm[mv + 2], w1 = gm[mv + 3];
+        float ws[8] = float[8](w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w);
+        vec4 a = vec4(0.0), b = vec4(0.0), c = vec4(0.0);
+        for (int i = 0; i < 8; i++) { if (i >= nw) break; float w = ws[i]; if (w == 0.0) continue; a += P(pb + 3 * i) * w; b += P(pb + 3 * i + 1) * w; c += P(pb + 3 * i + 2) * w; }
+        p = m43(a, b, c, p, 1.0); n = m43(a, b, c, n, 0.0);
+        if (k47.x > 0.5) tn = m43(a, b, c, tn, 0.0);
+    } else if (nw < 0) {
+        vec4 w0 = gm[mv + 2], w1 = gm[mv + 3], gi = gm[mv + 6];
+        int gb = pc.bbase + int(k46.z);
+        float ws[8] = float[8](w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w);
+        vec4 a = vec4(0.0), b = vec4(0.0), c = vec4(0.0);
+        for (int i = 0; i < 8; i++) { float w = ws[i]; if (w == 0.0) continue; int pr = int(gi[i >> 1]); int j = gb + 3 * ((i & 1) == 0 ? (pr & 511) : (pr >> 9)); a += P(j) * w; b += P(j + 1) * w; c += P(j + 2) * w; }
+        p = m43(a, b, c, p, 1.0); n = m43(a, b, c, n, 0.0);
+        if (k47.x > 0.5) tn = m43(a, b, c, tn, 0.0);
+    }
+    vec3 wp = m43(P(pb + 24), P(pb + 25), P(pb + 26), p, 1.0);
+    vec3 wn = m43(P(pb + 24), P(pb + 25), P(pb + 26), n, 0.0);
+    uint col = light(cb, hc, mc, wp, wn);
+    vec3 vi = m43(P(pb + 27), P(pb + 28), P(pb + 29), wp, 1.0);
+    vec4 o = P(pb + 30) * vi.x + P(pb + 31) * vi.y + P(pb + 32) * vi.z + P(pb + 33);
+    vec4 k37 = P(pb + 37), k38 = P(pb + 38), k39 = P(pb + 39), k40 = P(pb + 40), k42 = P(pb + 42), k43 = P(pb + 43);
+    o.x *= k37.x; o.y *= k37.y;
+    if (k38.z > 0.5) { o.x = o.x * k37.z + k38.x * o.w; o.y = o.y * k37.w + k38.y * o.w; }
+    if (k38.w > 0.5) { o.x = o.x * k39.x + k39.y * o.w; o.y = o.y * k39.x + k39.z * k39.w * o.w; }
+    vec4 c4 = C(cb + 4), c5 = C(cb + 5), c6 = C(cb + 6), c7 = C(cb + 7), c8 = C(cb + 8);
+    vec2 uv;
+    if (int(c4.w) == 1) {
+        int src = int(c7.w); vec3 q;
+        if (src == 0) q = p; else if (src == 1) q = vec3(tuv, 0.0); else { q = n; if (src == 2) { float l = length(q); if (l > 1e-8) q /= l; } }
+        vec3 g = m43(P(pb + 34), P(pb + 35), P(pb + 36), q, 1.0); float s = g.x, r = g.y;
+        if (pc.tmv != 1 && (g.z > 1e-8 || g.z < -1e-8)) { s /= g.z; r /= g.z; }
+        if (pc.tmv == 2) { s = tuv.x; r = tuv.y; }
+        if (pc.tmv == 3) { s = s * c8.x + c8.z; r = r * c8.y + c8.w; }
+        uv = vec2(s * k41.x, r * k41.y);
+    } else uv = vec2((tuv.x * c8.x + c8.z) * k41.x, (tuv.y * c8.y + c8.w) * k41.y);
+    vec4 o_pos; vec2 o_uv;
+    if (o.w > 1e-4) {
+        float iw = 1.0 / o.w;
+        float sx = (c6.x + c7.x * o.x * iw - c5.x) * c5.z;
+        float sy = (c6.y + c7.y * o.y * iw - c5.y) * c5.z;
+        float sz = c6.z + c7.z * o.z * iw;
+        if (c5.w > 0.0) { int zf = int(c6.w); if (zf == 6 || zf == 7) sz += c5.w; else if (zf == 4 || zf == 5) sz -= c5.w; }
+        float w = (iw > 1e-20 || iw < -1e-20) ? 1.0 / iw : 1.0;
+        o_pos = vec4((2.0 * sx / k40.x - 1.0) * w, (2.0 * sy / k40.y - 1.0) * w, (2.0 * (sz / 65535.0) - 1.0) * w, w);
+        o_uv = vec2((uv.x * iw * w) / k40.z, (uv.y * iw * w) / k40.w);
+    } else {
+        o_pos = vec4((2.0 * k43.x / k40.x - 1.0) * o.w + 2.0 * k42.x / k40.x * o.x,
+                     (2.0 * k43.y / k40.y - 1.0) * o.w + 2.0 * k42.y / k40.y * o.y,
+                     (2.0 * k43.z / 65535.0 - 1.0) * o.w + 2.0 * k42.z / 65535.0 * o.z, o.w);
+        o_uv = vec2(uv.x / k40.z, uv.y / k40.w);
+    }
+    uint o_col = col;
+    float o_tl = -9.0, o_tf = k42.w;
+    uint o_tint = 0u, o_ext = uint(P(pb + 46).w) << 24, o_tp = 0u;
+    vec4 k44 = P(pb + 44);
+    float o_wd = k44.y > 0.5 ? dot(P(pb + 45).xyz, vi) + P(pb + 45).w : -1e4;
+    float o_wc = k44.z, o_wet = k44.x, o_wpad = 0.0;
+    uint o_nrm = 0u, o_lgt = 0u;
+    vec4 o_p = vec4(vi, k43.w);
+    if (k47.x > 0.5) {
+        vec4 k48 = P(pb + 48), k49 = P(pb + 49), k50 = P(pb + 50), k51 = P(pb + 51);
+        o_lgt = uint(k47.w) | (uint(k48.w) << 16);
+        o_tint = uint(k51.x) | (uint(k51.y) << 16);
+        o_tp = uint(k51.z) | (uint(k51.w) << 16);
+        o_tf = -9.0; o_p.w = 0.0;
+        float pl = length(vi); bool ok = pl >= 1e-12; vec3 N = vec3(0.0); vec3 vv = ok ? -vi / pl : vec3(0.0);
+        bool own = false;
+        if (pc.tu[0].y > 0.5 && k47.z > 0.5 && hn) {
+            vec3 q = m43(P(pb + 27), P(pb + 28), P(pb + 29), wn, 0.0); float ql = length(q);
+            if (ql > 1e-9) { q /= ql; N = vec3(rh(clamp(q.x, -1.0, 1.0) * 127.0), rh(clamp(q.y, -1.0, 1.0) * 127.0), rh(clamp(q.z, -1.0, 1.0) * 127.0)) / 127.0; own = true; }
+        }
+        if (!own && ts >= 1.0) {
+            vec3 q = m43(P(pb + 27), P(pb + 28), P(pb + 29), m43(P(pb + 24), P(pb + 25), P(pb + 26), tn, 0.0), 0.0); float ql = length(q);
+            if (ql > 1e-12 && ok) {
+                q /= ql; float d = dot(q, vv), sa = max(ts - 1.0, 1e-3); vec3 la = q - d * vv;
+                N = pc.tu[3].w > 1.5 ? q : pc.tu[3].w > 0.5 ? (d < 0.0 ? -q : q) : la * clamp(d / sa, -1.0, 1.0) + vv * max(abs(d), 0.5 * sa);
+            }
+        }
+        float nl = length(N);
+        if (nl >= 1e-12 && ok) {
+            N /= nl;
+            vec3 l = k48.xyz + pc.tu[0].z * vv; float ll = length(l);
+            o_tl = ll > 1e-6 ? dot(N, l) / ll : 0.0;
+            o_tf = dot(N, vv) + (k47.y > 0.5 ? 4.0 : 0.0);
+            o_nrm = pn(N);
+            vec3 ex = vec3(0.0); float bs = 0.0, vs = 0.0;
+            if (pc.tu[0].x < 0.5 && k49.w > 0.5) { float b = (pc.tu[0].w - dot(N, k49.xyz)) / (1.0 + pc.tu[0].w); if (b > 0.0) { vec3 q = k50.rgb * b * pc.tu[1].x; ex += q; bs += q.r + q.g + q.b; } }
+            if (pc.tu[1].y > 0.0 && pc.tu[0].x < 0.5) { float d = dot(N, pc.tu[2].xyz); if (d > 0.0) { vec3 q = pc.tu[3].rgb * pc.tu[1].y * d; ex += q; vs += q.r + q.g + q.b; } }
+            if (pc.tu[1].z > 0.0) { vec3 dd = pc.tu[4].xyz - vi; float d = length(dd); float wr = d > 1e-6 ? dot(N, dd) / d * 0.5 + 0.5 : 1.0; float at = pc.tu[1].z * wr / (1.0 + d * d / (pc.tu[1].w * pc.tu[1].w)) * (pc.tu[0].x > 0.5 ? pc.tu[2].w : 1.0); vec3 q = pc.tu[5].rgb * at; ex += q; vs += q.r + q.g + q.b; }
+            uvec3 e = uvec3(clamp(ivec3(ex * 255.0 + 0.5), 0, 255)); uint pk2 = e.x | (e.y << 8) | (e.z << 16);
+            if (bs > 0.0) pk2 |= uint(int(bs / (bs + vs) * 255.0 + 0.5)) << 24;
+            o_ext = pk2;
+        }
+    }
+    uint base = (pc.outBase + gid) * 22u;
+    outV[base + 0u]  = o_pos.x;
+    outV[base + 1u]  = o_pos.y;
+    outV[base + 2u]  = o_pos.z;
+    outV[base + 3u]  = o_pos.w;
+    outV[base + 4u]  = o_uv.x;
+    outV[base + 5u]  = o_uv.y;
+    outV[base + 6u]  = uintBitsToFloat(o_col);
+    outV[base + 7u]  = o_tl;
+    outV[base + 8u]  = o_tf;
+    outV[base + 9u]  = uintBitsToFloat(o_tint);
+    outV[base + 10u] = uintBitsToFloat(o_ext);
+    outV[base + 11u] = uintBitsToFloat(o_tp);
+    outV[base + 12u] = o_wd;
+    outV[base + 13u] = o_wc;
+    outV[base + 14u] = o_wet;
+    outV[base + 15u] = o_wpad;
+    outV[base + 16u] = uintBitsToFloat(o_nrm);
+    outV[base + 17u] = uintBitsToFloat(o_lgt);
+    outV[base + 18u] = o_p.x;
+    outV[base + 19u] = o_p.y;
+    outV[base + 20u] = o_p.z;
+    outV[base + 21u] = o_p.w;
+}
 """)
 
 def compile_all():

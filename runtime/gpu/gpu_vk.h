@@ -77,6 +77,16 @@ static const VkImageUsageFlags VKR_DEP_USAGE =
 static const VkImageUsageFlags VKR_TEX_USAGE =
     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 
+// ---- Vulkan optimization A/B toggles (all default 1; re-read live when TTT_AB is active) ----
+static int opt_vk_fast_v = -1, opt_vk_olfuse_v = -1, opt_vk_pmdedup_v = -1, opt_vk_atm_v = -1, opt_vk_tbdr_v = -1, opt_vk_gr_v = -1, opt_vk_tbdr_area_v = -1;
+static bool opt_vk_fast_on()      { if (opt_vk_fast_v < 0 || ab_live())      { const char* e = getenv("TTT_VK_OPT_FAST");      opt_vk_fast_v = e && *e ? atoi(e) : 1; } return opt_vk_fast_v > 0; }
+static bool opt_vk_olfuse_on()    { if (opt_vk_olfuse_v < 0 || ab_live())    { const char* e = getenv("TTT_VK_OPT_OL_FUSE");   opt_vk_olfuse_v = e && *e ? atoi(e) : 1; } return opt_vk_olfuse_v > 0; }
+static bool opt_vk_pmdedup_on()   { if (opt_vk_pmdedup_v < 0 || ab_live())   { const char* e = getenv("TTT_VK_OPT_PM_DEDUP");  opt_vk_pmdedup_v = e && *e ? atoi(e) : 1; } return opt_vk_pmdedup_v > 0; }
+static bool opt_vk_atm_on()       { if (opt_vk_atm_v < 0 || ab_live())       { const char* e = getenv("TTT_VK_OPT_ATM");       opt_vk_atm_v = e && *e ? atoi(e) : 1; } return opt_vk_atm_v > 0; }
+static bool opt_vk_tbdr_on()      { if (opt_vk_tbdr_v < 0 || ab_live())      { const char* e = getenv("TTT_VK_OPT_TBDR");      opt_vk_tbdr_v = e && *e ? atoi(e) : 1; } return opt_vk_tbdr_v > 0; }
+static bool opt_vk_tbdr_area_on() { if (opt_vk_tbdr_area_v < 0 || ab_live()) { const char* e = getenv("TTT_VK_OPT_TBDR_AREA"); opt_vk_tbdr_area_v = e && *e ? atoi(e) : 0; } return opt_vk_tbdr_area_v > 0; }
+static bool opt_vk_gr_on()        { if (opt_vk_gr_v < 0 || ab_live())        { const char* e = getenv("TTT_VK_OPT_GR");        opt_vk_gr_v = e && *e ? atoi(e) : 1; } return opt_vk_gr_v > 0; }
+
 // ---- Persistent Vulkan GPU renderer state ----
 static bool vkr_inited = false;
 static uint32_t vkr_ramp = 0;      // 16x256 TPAL cel ramp
@@ -85,6 +95,23 @@ static uint32_t vkr_copy = 0;      // screen copy texture (ABSDIFF / self-read /
 static int vkr_copy_w = 0, vkr_copy_h = 0;
 static uint32_t vkr_mc_tex[4] = {};
 static int vkr_mc_w[4] = {}, vkr_mc_h[4] = {}, vkr_mc_next = 0;
+// Pixel-mask (pm && !pm_bl) destination snapshot cache: (s & ~m) | (d & m) leaves masked bits unchanged
+static DestGL* vkr_pm_d = nullptr; static uint32_t vkr_pm_mrgb = 0;
+static int vkr_pm_x = 0, vkr_pm_y = 0, vkr_pm_w = 0, vkr_pm_h = 0;
+static uint32_t vkr_pm_tex = 0;
+static inline void vkr_pm_inv(DestGL* d) { if (!d || vkr_pm_d == d) vkr_pm_d = nullptr; }
+
+static inline void vkr_dest_area(const DestGL* d, int needW, int needH, int* outW, int* outH) {
+    int th = vkr_h(d);
+    if (!opt_vk_tbdr_area_on()) { *outW = d->w; *outH = th; return; }
+    int ke = scale_int();
+    int defW = (d->width >= 480 * ke) ? std::min(d->w, 480 * ke) : d->w;
+    int defH = (d->width >= 480 * ke) ? std::min(th, 272 * ke) : std::min(th, std::max(64 * ke, needH));
+    int aw = std::max(defW, std::max(1, needW));
+    int ah = std::max(defH, std::max(1, needH));
+    *outW = std::min(d->w, (aw + 63) & ~63);
+    *outH = std::min(th, (ah + 63) & ~63);
+}
 
 // Soft shadow occupancy map & silhouette pre-blur
 static uint32_t vkr_occ_tex = 0;
@@ -132,6 +159,9 @@ struct VkGeState {
     VkUboGlrFull uFull{};
     VkUboGlrLite uLite{};
     VkUboGlrLitec uLitec{};
+    VkUboGlrFast uFast{};
+    VkUboGlrKi uKi{};
+    VkUboGlrCel uCel{};
     uint32_t tex0 = 0;
     uint32_t pal0 = 0;
     uint32_t dst0 = 0;
@@ -142,6 +172,7 @@ struct VkGeState {
     float biasConst = 0.0f, biasSlope = 0.0f;
     uint32_t stRef = 0, stCmpMask = 0xFF, stWriteMask = 0xFF;
     bool liteOk = false, litecOk = false, softOn = false;
+    bool atNoop = false, blendDual = false;
     bool pendAbs = false, pendSelf = false;
     bool mzbOn = false;
     uint8_t mzbDf = 0;
@@ -211,7 +242,26 @@ static void vkr_fs_draw(uint32_t colId, uint32_t depId, int overrideH,
     if (uboData && uboSize > 0) {
         if (!vk_upload_ubo(rec, uboData, uboSize, &ubuf, &uoff)) return;
     }
-    vk_ensure_pass_tex(rec, colId, depId, overrideH);
+    VkTexObj* ct = colId ? vk_tex_get(colId) : nullptr;
+    VkTexObj* dt = depId ? vk_tex_get(depId) : nullptr;
+    int tw = ct ? ct->w : (dt ? dt->w : 1);
+    int th = overrideH > 0 ? std::min(overrideH, ct ? ct->h : (dt ? dt->h : overrideH)) : (ct ? ct->h : (dt ? dt->h : 1));
+    int needW = std::min(tw, std::max(1, sx + sw));
+    int needH = std::min(th, std::max(1, sy + sh));
+    int aw = opt_vk_tbdr_on() ? std::min(tw, (needW + 63) & ~63) : tw;
+    int ah = opt_vk_tbdr_on() ? std::min(th, (needH + 63) & ~63) : th;
+    bool canDiscardCol = opt_vk_tbdr_on() && colId != 0 && depId == 0 && !blendEn && colorMask == 0xF &&
+                         sx <= 0 && sy <= 0 && sx + sw >= aw && sy + sh >= ah &&
+                         prog != VKP_OL && prog != VKP_BARS0 && prog != VKP_BARS1;
+    if (canDiscardCol && !(rec.inPass && rec.curColTex == colId && rec.curDepTex == 0 && rec.curSwapImg == VK_NULL_HANDLE)) {
+        vk_begin_pass_tex_ex(rec, colId, 0, 2, nullptr, 0, 0, 1.0f, 0, overrideH, aw, ah);
+    } else if (opt_vk_tbdr_on() && colId == 0 && depId != 0 && depthWrite && depthCmp == VK_COMPARE_OP_ALWAYS &&
+               sx <= 0 && sy <= 0 && sx + sw >= aw && sy + sh >= ah &&
+               !(rec.inPass && rec.curColTex == 0 && rec.curDepTex == depId)) {
+        vk_begin_pass_tex_ex(rec, 0, depId, 0, nullptr, 2, 0, 1.0f, 0, overrideH, aw, ah);
+    } else {
+        vk_ensure_pass_tex_ex(rec, colId, depId, overrideH, needW, needH, aw, ah);
+    }
     VkCommandBuffer cmd = rec.slots[rec.slotIdx].cmd;
 
     VkPipeKey pk{};
@@ -230,11 +280,11 @@ static void vkr_fs_draw(uint32_t colId, uint32_t depId, int overrideH,
     pk.depthCmp = depthCmp;
     pk.specMask = specMask;
 
-    VkPipeline pipe = vk_pipe_get(pk, rec.curRp);
+    VkPipeline pipe = vk_pipe_get_rec(rec, pk, rec.curRp);
     if (!pipe) return;
     if (rec.curPipe != pipe) { vkf::vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); rec.curPipe = pipe; rec.curProg = (uint16_t)prog; }
     vk_desc_bind(rec, prog, texIds, nTex, uboSize, uoff, ubuf);
-    vk_bind_dyn_state(cmd, (float)vx, (float)vy, (float)vw, (float)vh, sx, sy, sw, sh);
+    vk_bind_dyn_state_rec(rec, (float)vx, (float)vy, (float)vw, (float)vh, sx, sy, sw, sh);
     vkf::vkCmdDraw(cmd, 3, 1, 0, 0);
 }
 
@@ -328,7 +378,7 @@ static void vkr_upload_chain_vk(const Chain& c, uint32_t t) {
         vk_tex_upload(rec, t, lv + i, 0, 0, c.aw[i], c.ah[i], c.px[i].data(), c.aw[i], false, last);
         PERF_N(PC_TEXPX, (uint64_t)c.aw[i] * c.ah[i]);
     }
-    if (VkTexObj* to = vk_tex_get(t)) to->maxLevel = totalMips - 1;
+    if (VkTexObj* to = vk_tex_get(t)) { to->maxLevel = totalMips - 1; to->cachedSmp = VK_NULL_HANDLE; }
     { static int logs = 0; if (up && logs < 3) { logs++; printf("vk: filtro de texturas %dx en %dx%d\n", 1 << up, c.aw[0], c.ah[0]); } }
 }
 
@@ -352,7 +402,7 @@ static void vkr_upload_async(Chain& c, int slot) {
             VkRec& rec = vk_rec_gpu();
             if (!vk_tex_create(t, w, h, 1, VKF_RGBA8, VKR_TEX_USAGE, 1, false)) return;
             vk_tex_upload(rec, t, 0, 0, 0, w, h, px, w, false, true);
-            if (VkTexObj* to = vk_tex_get(t)) to->maxLevel = 0;
+            if (VkTexObj* to = vk_tex_get(t)) { to->maxLevel = 0; to->cachedSmp = VK_NULL_HANDLE; }
         };
         int w = c.aw[0], h = c.ah[0];
         if (!gl_split_on()) up0(c.px[0].data(), w, h);
@@ -406,7 +456,7 @@ static void vkr_tex_apply() {
                 if (u->up >= 1) vk_tex_upload(rec, t, lv++, 0, 0, w0 * 2, h0 * 2, u->s1.data(), w0 * 2, false, false);
                 for (int i = 0; i < u->nn; i++)
                     vk_tex_upload(rec, t, lv + i, 0, 0, u->aw[i], u->ah[i], u->px[i].data(), u->aw[i], false, i + 1 == u->nn);
-                if (VkTexObj* to = vk_tex_get(t)) to->maxLevel = totalMips - 1;
+                if (VkTexObj* to = vk_tex_get(t)) { to->maxLevel = totalMips - 1; to->cachedSmp = VK_NULL_HANDLE; }
                 { static int logs = 0; if (u->up && logs < 3) { logs++; printf("vk: filtro de texturas %dx en %dx%d\n", 1 << u->up, w0, h0); } }
             });
         }
@@ -509,6 +559,7 @@ static uint32_t vkr_copy_rect(DestGL* d, int x, int y, int w, int h) {
     if (x + w > d->w) w = d->w - x;
     if (y + h > d->h) h = d->h - y;
     if (w > 0 && h > 0) {
+        if (vkr_pm_tex == vkr_mc_tex[k]) vkr_pm_d = nullptr;
         vk_copy_tex_rect(vk_rec_gpu(), d->tex, vkr_mc_tex[k], x, y, x, y, w, h);
         glr_copies++;
         glr_copy_px += (long long)w * h;
@@ -687,18 +738,39 @@ static void vkr_pf_prepare(const TexState& e) {
     vkr_pf_bind = p->tex;
 }
 
-// ---- Render pass attachment clear helper (respects scissor rect) ----
+// ---- Render pass attachment clear helper (uses LOAD_OP_CLEAR + tight renderArea when possible) ----
 static void vkr_clear_rect(DestGL* d, int sx, int sy, int sw, int sh,
                            bool clrCol, const float rgba[4],
                            bool clrDep, float depVal,
                            bool clrSt, uint32_t stVal) {
     if (!d) return;
+    vkr_pm_inv(d);
     int th = vkr_h(d);
     int x0 = std::max(0, sx), y0 = std::max(0, sy);
     int x1 = std::min(d->w, sx + sw), y1 = std::min(th, sy + sh);
     if (x1 <= x0 || y1 <= y0) return;
     VkRec& rec = vk_rec_gpu();
-    vk_ensure_pass_tex(rec, vkr_col(d), vkr_dep(d), th);
+    uint32_t colId = vkr_col(d);
+    bool needDep = clrDep || clrSt;
+    int aw = d->w, ah = th;
+    vkr_dest_area(d, x1, y1, &aw, &ah);
+
+    bool inSameCol = rec.inPass && rec.curColTex == colId && rec.curSwapImg == VK_NULL_HANDLE;
+    if (opt_vk_tbdr_on() && !inSameCol && x0 == 0 && y0 == 0 && x1 >= aw && y1 >= ah) {
+        uint32_t depId = (needDep || (d->fmt == 3 && d->width >= 480 * scale_int())) ? vkr_dep(d) : 0;
+        uint8_t lc = clrCol ? 1 : 0;
+        uint8_t ld = clrDep ? 1 : 0;
+        uint8_t ls = clrSt ? 1 : 0;
+        vk_begin_pass_tex_ex(rec, colId, depId, lc, rgba, ld, ls, depVal, stVal, th, aw, ah);
+        if (d->mfbo) d->dirty = true;
+        return;
+    }
+    uint32_t useDep = vkr_dep(d);
+    if (opt_vk_tbdr_on() && !needDep) {
+        if (inSameCol) useDep = rec.curDepTex;
+        else if (d->fmt != 3 || d->width < 480 * scale_int()) useDep = 0;
+    }
+    vk_ensure_pass_tex_ex(rec, colId, useDep, th, x1, y1, aw, ah);
     VkClearAttachment atts[2]{};
     uint32_t n = 0;
     if (clrCol) {
@@ -830,8 +902,16 @@ static void vkr_state(const TexState& e) {
     vks.dst0 = 0;
     if (pm) {
         vks.uFull.pm_rgb = (int32_t)e.mrgb;
-        vks.dst0 = vkr_copy_rect(d, sx0, sy0, sw, sh);
-    }
+        if (!pm_bl && opt_vk_pmdedup_on() && vkr_pm_d == d && vkr_pm_mrgb == e.mrgb && vkr_pm_tex &&
+            sx0 >= vkr_pm_x && sy0 >= vkr_pm_y && sx0 + sw <= vkr_pm_x + vkr_pm_w && sy0 + sh <= vkr_pm_y + vkr_pm_h) {
+            vks.dst0 = vkr_pm_tex;
+        } else {
+            uint32_t t = vkr_copy_rect(d, sx0, sy0, sw, sh);
+            vks.dst0 = t;
+            if (!pm_bl) { vkr_pm_d = d; vkr_pm_mrgb = e.mrgb; vkr_pm_x = sx0; vkr_pm_y = sy0; vkr_pm_w = sw; vkr_pm_h = sh; vkr_pm_tex = t; }
+            else vkr_pm_inv(d);
+        }
+    } else vkr_pm_inv(d);
 
     // Depth test
     vks.pk.depthClamp = 1;
@@ -861,6 +941,7 @@ static void vkr_state(const TexState& e) {
     } else vks.pendAbs = false;
     vks.uFull.mezcla_prog = prog ? 1 : 0;
 
+    bool blend_noop = false, blend_dual = false;
     if (!cleared && e.blend && !prog && !pm_bl) {
         int fs = e.bmode & 15, fd = (e.bmode >> 4) & 15;
         uint8_t gs = vkr_bl_fac(fs, true, &doubled), gd = vkr_bl_fac(fd, false, &doubled);
@@ -879,15 +960,24 @@ static void vkr_state(const TexState& e) {
         if (st_reemp) {
             vks.pk.srcCol = vkr_s1(gs); vks.pk.dstCol = vkr_s1(gd);
             vks.pk.srcAlp = VK_BLEND_FACTOR_ONE; vks.pk.dstAlp = VK_BLEND_FACTOR_ZERO;
+            blend_dual = (gs == VK_BLEND_FACTOR_SRC_ALPHA || gs == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA ||
+                          gd == VK_BLEND_FACTOR_SRC_ALPHA || gd == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
         } else {
             vks.pk.srcCol = gs; vks.pk.dstCol = gd;
             vks.pk.srcAlp = gs; vks.pk.dstAlp = gd;
+        }
+        if (!e.zwrite && !e.stest && !ma && (eqp == 0 || eqp == 2)) {
+            if ((gs == VK_BLEND_FACTOR_SRC_ALPHA && (gd == VK_BLEND_FACTOR_ONE || gd == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA)) ||
+                (gs == VK_BLEND_FACTOR_ONE && gd == VK_BLEND_FACTOR_ONE))
+                blend_noop = true;
         }
     } else {
         vks.pk.blendEn = 0;
         vks.pk.srcCol = VK_BLEND_FACTOR_ONE; vks.pk.dstCol = VK_BLEND_FACTOR_ZERO; vks.pk.colOp = VK_BLEND_OP_ADD;
         vks.pk.srcAlp = VK_BLEND_FACTOR_ONE; vks.pk.dstAlp = VK_BLEND_FACTOR_ZERO; vks.pk.alpOp = VK_BLEND_OP_ADD;
     }
+    vks.atNoop = blend_noop;
+    vks.blendDual = blend_dual;
 
     // Alpha test & stencil
     vks.uFull.at_on = (!cleared && e.atest) ? 1 : 0;
@@ -984,12 +1074,28 @@ static void vkr_state(const TexState& e) {
     vks.uFull.tf_alfa = (int32_t)((e.tf >> 8) & 1);
     vks.uFull.tf_dbl = (int32_t)((e.tf >> 16) & 1);
 
-    // Mirror shared fields into uLite & uLitec
+    // Mirror shared fields into uLite, uFast, uKi, uCel & uLitec
     vks.uLite.usar_tex = use;
     vks.uLite.tf_modo = vks.uFull.tf_modo; vks.uLite.tf_alfa = vks.uFull.tf_alfa; vks.uLite.tf_dbl = vks.uFull.tf_dbl;
     vks.uLite.at_on = vks.uFull.at_on; vks.uLite.at_fn = vks.uFull.at_fn; vks.uLite.at_ref = vks.uFull.at_ref; vks.uLite.at_msk = vks.uFull.at_msk;
     vks.uLite.st_on = vks.uFull.st_on; vks.uLite.st_ref = vks.uFull.st_ref; vks.uLite.alfa_doble = vks.uFull.alfa_doble;
     vks.uLite.lt_clut = (use == 2) ? 1 : 0;
+
+    vks.uFast.usar_tex = use;
+    vks.uFast.tf_modo = vks.uFull.tf_modo; vks.uFast.tf_alfa = vks.uFull.tf_alfa; vks.uFast.tf_dbl = vks.uFull.tf_dbl;
+    vks.uFast.at_fn = vks.uFull.at_fn; vks.uFast.at_ref = vks.uFull.at_ref; vks.uFast.at_msk = vks.uFull.at_msk;
+    vks.uFast.st_on = vks.uFull.st_on; vks.uFast.alfa_doble = vks.uFull.alfa_doble; vks.uFast.at_on = vks.uFull.at_on;
+    vks.uFast.st_ref = vks.uFull.st_ref;
+
+    vks.uKi.usar_tex = use;
+    vks.uKi.tf_modo = vks.uFull.tf_modo; vks.uKi.tf_alfa = vks.uFull.tf_alfa; vks.uKi.tf_dbl = vks.uFull.tf_dbl;
+    vks.uKi.at_fn = vks.uFull.at_fn; vks.uKi.at_ref = vks.uFull.at_ref; vks.uKi.at_msk = vks.uFull.at_msk;
+    vks.uKi.st_on = vks.uFull.st_on; vks.uKi.alfa_doble = vks.uFull.alfa_doble; vks.uKi.st_ref = vks.uFull.st_ref;
+
+    vks.uCel.usar_tex = use;
+    vks.uCel.tf_modo = vks.uFull.tf_modo; vks.uCel.tf_alfa = vks.uFull.tf_alfa; vks.uCel.tf_dbl = vks.uFull.tf_dbl;
+    vks.uCel.at_on = vks.uFull.at_on; vks.uCel.at_fn = vks.uFull.at_fn; vks.uCel.at_ref = vks.uFull.at_ref; vks.uCel.at_msk = vks.uFull.at_msk;
+    vks.uCel.st_on = vks.uFull.st_on; vks.uCel.alfa_doble = vks.uFull.alfa_doble; vks.uCel.st_ref = vks.uFull.st_ref;
 
     vks.litecOk = (use == 2 && !vks.softOn && !pm && !glr_verlod());
     if (vks.litecOk) {
@@ -1048,28 +1154,111 @@ static void vkr_olb_apply(const TexState& e, int mainw, bool battle) {
     if (p == 1 && olb_clr_f != toon_fno && glr_current) {
         olb_clr_f = toon_fno;
         float z4[4] = {0, 0, 0, 0};
-        vkr_clear_rect(glr_current, 0, 0, glr_current->w, vkr_h(glr_current), true, z4, false, 1.0f, false, 0);
+        int cw = opt_vk_tbdr_on() ? std::min(glr_current->w, mainw + 64) : glr_current->w;
+        int ch = opt_vk_tbdr_on() ? std::min(vkr_h(glr_current), 272 * scale_int() + 64) : vkr_h(glr_current);
+        vkr_clear_rect(glr_current, 0, 0, cw, ch, true, z4, false, 1.0f, false, 0);
     }
     vks.scX = bx0; vks.scY = by0; vks.scW = std::max(0, bx1 - bx0 + 1); vks.scH = std::max(0, by1 - by0 + 1);
     olb_n++;
 }
 
-// ---- Core GE draw submission (handles both unindexed glr_vtx and indexed gv_vtx + kk_rec) ----
-static VkBuffer vkr_gv_vbo = VK_NULL_HANDLE, vkr_gv_ibo = VK_NULL_HANDLE;
-static VkDeviceSize vkr_gv_vbo_off = 0, vkr_gv_ibo_off = 0;
+// ---- Core GE draw submission (handles both unindexed glr_vtx and indexed gv_vtx/gr_out + kk_rec) ----
+static VkBuffer vkr_gv_vbo = VK_NULL_HANDLE, vkr_gv_ibo = VK_NULL_HANDLE, vkr_gr_vbo = VK_NULL_HANDLE;
+static VkDeviceSize vkr_gv_vbo_off = 0, vkr_gv_ibo_off = 0, vkr_gr_vbo_off = 0;
 
-static void vkr_issue_ge_draw(bool indexed, const VtxGL* vdata, size_t vcount, size_t idxBase, size_t idxCount, bool lite, bool litec) {
+struct VkGwMask { size_t ib, ni; int st; bool hgr; };
+static std::vector<VkGwMask> vkr_gw_mask;
+
+static bool vkr_gr_gl_init() {
+    if (gr_ok >= 0) return gr_ok > 0;
+    if (!opt_vk_gr_on()) { gr_ok = 0; return false; }
+    uint32_t mcap = 0, pcap = 0;
+    if (vk_gr_init(&mcap, &pcap)) {
+        gr_mcap = mcap;
+        gr_pcap = pcap;
+        gr_ok = 1;
+        return true;
+    }
+    gr_ok = 0;
+    return false;
+}
+
+static inline void vkr_vtx_plain2(const VtxGL* v, size_t n, bool check_lite, bool check_litec, bool* out_lite, bool* out_litec, bool* out_ki) {
+    bool lk = glr_lite_ki, hk = false, ok_l = check_lite, ok_lc = check_litec;
+    if (!ok_l && !ok_lc) { *out_lite = false; *out_litec = false; *out_ki = false; return; }
+    for (size_t i = 0; i < n; i++) {
+        const VtxGL& g = v[i];
+        if (g.pf > 0.5f && glr_fu.mon) hk = true;
+        bool bad_base = g.tl > -2.0f || g.wet > 0.0f || (g.pf > 0.2f && glr_chg_x > 0.0f) || g.wd > -9000.0f || (g.tf > 0.5f && (glr_bolt_w != 0.0f || g.ext != 0u));
+        if (bad_base) { ok_l = false; ok_lc = false; break; }
+        if (g.pf > 0.5f) {
+            if (!lk) ok_l = false;
+            ok_lc = false;
+            if (!ok_l) break;
+        }
+    }
+    *out_lite = ok_l;
+    *out_litec = !ok_l && ok_lc;
+    *out_ki = ok_l && hk;
+}
+
+static void vkr_issue_ge_draw(bool indexed, const VtxGL* vdata, size_t vcount, size_t idxBase, size_t idxCount, bool lite, bool litec, bool has_ki = false, bool isGr = false) {
     DestGL* d = glr_current;
-    if (!d) return;
+    if (!d || vks.scW <= 0 || vks.scH <= 0) return;
     VkRec& rec = vk_rec_gpu();
 
     VkProgId prog = litec ? VKP_GLR_LITEC : (lite ? VKP_GLR_LITE : VKP_GLR_FULL);
+    uint8_t vtxType = VKV_GE;
+    if (opt_vk_fast_on() && !vks.uFull.pm_on && !glr_verlod()) {
+        if (litec) {
+            if (!vks.blendDual) { prog = VKP_GLR_LITEC_FAST; vtxType = VKV_GE_FAST; }
+        } else if (!vks.uFull.mezcla_prog) {
+            if (lite && vks.uFull.usar_tex <= 1 && !vks.blendDual) {
+                if (glr_mt_n > 1) {
+                    if (!has_ki) { prog = VKP_GLR_FAST_MT; vtxType = VKV_GE_FAST_MT; }
+                } else if (has_ki) {
+                    prog = vks.uFull.at_on ? VKP_GLR_KI_AT : VKP_GLR_KI0;
+                    vtxType = VKV_GE_KI;
+                } else {
+                    prog = !vks.uFull.at_on ? VKP_GLR_FAST0 : (vks.atNoop ? VKP_GLR_FAST_NOOP : VKP_GLR_FAST_AT);
+                    vtxType = VKV_GE_FAST;
+                }
+            } else if (!lite && vks.uFull.usar_tex <= 1 && !vks.softOn && !has_ki && glr_mt_n <= 1) {
+                prog = (!vks.uFull.at_on && !vks.blendDual) ? VKP_GLR_CEL0 : VKP_GLR_CEL_AT;
+                vtxType = VKV_GE;
+            }
+        }
+    }
+
     uint32_t texs[16]{};
     int nTex = 0;
     const void* uboPtr = nullptr;
     size_t uboSz = 0;
 
-    if (prog == VKP_GLR_FULL) {
+    if (prog == VKP_GLR_FAST0 || prog == VKP_GLR_FAST_NOOP || prog == VKP_GLR_FAST_AT) {
+        texs[0] = vks.tex0; nTex = 1;
+        uboPtr = &vks.uFast; uboSz = sizeof(vks.uFast);
+    } else if (prog == VKP_GLR_FAST_MT) {
+        texs[0] = vks.tex0;
+        for (int i = 0; i < 7; i++) texs[1 + i] = vks.texm[i] ? vks.texm[i] : vks.tex0;
+        nTex = 8;
+        uboPtr = &vks.uFast; uboSz = sizeof(vks.uFast);
+    } else if (prog == VKP_GLR_KI0 || prog == VKP_GLR_KI_AT) {
+        texs[0] = vks.tex0; nTex = 1;
+        uboPtr = &vks.uKi; uboSz = sizeof(vks.uKi);
+    } else if (prog == VKP_GLR_CEL0 || prog == VKP_GLR_CEL_AT) {
+        texs[0] = vks.tex0; texs[1] = vkr_ramp; texs[2] = vkr_metal; nTex = 3;
+        uboPtr = &vks.uCel; uboSz = sizeof(vks.uCel);
+    } else if (prog == VKP_GLR_LITEC_FAST || prog == VKP_GLR_LITEC) {
+        texs[0] = vks.tex0; texs[1] = vks.pal0; texs[2] = vks.dst0; nTex = 3;
+        uboPtr = &vks.uLitec; uboSz = sizeof(vks.uLitec);
+    } else if (prog == VKP_GLR_LITE) {
+        texs[0] = vks.tex0;
+        for (int i = 0; i < 7; i++) texs[1 + i] = vks.texm[i] ? vks.texm[i] : vks.tex0;
+        texs[8] = vks.pal0;
+        nTex = 9;
+        uboPtr = &vks.uLite; uboSz = sizeof(vks.uLite);
+    } else {
         texs[0] = vks.tex0;
         for (int i = 0; i < 7; i++) texs[1 + i] = vks.texm[i] ? vks.texm[i] : vks.tex0;
         texs[8]  = vks.pal0;
@@ -1079,52 +1268,50 @@ static void vkr_issue_ge_draw(bool indexed, const VtxGL* vdata, size_t vcount, s
         texs[12] = vks.occ0;
         nTex = 13;
         uboPtr = &vks.uFull; uboSz = sizeof(vks.uFull);
-    } else if (prog == VKP_GLR_LITE) {
-        texs[0] = vks.tex0;
-        for (int i = 0; i < 7; i++) texs[1 + i] = vks.texm[i] ? vks.texm[i] : vks.tex0;
-        texs[8] = vks.pal0;
-        nTex = 9;
-        uboPtr = &vks.uLite; uboSz = sizeof(vks.uLite);
-    } else {
-        texs[0] = vks.tex0;
-        texs[1] = vks.pal0;
-        texs[2] = vks.dst0;
-        nTex = 3;
-        uboPtr = &vks.uLitec; uboSz = sizeof(vks.uLitec);
     }
 
     vk_prepare_sampled(rec, texs, nTex);
 
     VkBuffer ubuf = VK_NULL_HANDLE; uint32_t uoff = 0;
-    if (!vk_upload_ubo(rec, uboPtr, uboSz, &ubuf, &uoff)) return;
+    if (!vk_upload_ubo_dedup(rec, uboPtr, uboSz, &ubuf, &uoff)) return;
 
     VkBuffer vbuf = VK_NULL_HANDLE; VkDeviceSize voff = 0;
     if (indexed) {
-        vbuf = vkr_gv_vbo; voff = vkr_gv_vbo_off;
+        if (isGr) {
+            if (!vkr_gr_vbo) return;
+            vbuf = vkr_gr_vbo; voff = vkr_gr_vbo_off;
+        } else {
+            vbuf = vkr_gv_vbo; voff = vkr_gv_vbo_off;
+        }
     } else {
         if (!vk_upload_vbo(rec, vdata, vcount * sizeof(VtxGL), &vbuf, &voff)) return;
     }
 
+    int needW = std::min(d->w, std::max(1, vks.scX + vks.scW));
+    int needH = std::min(vkr_h(d), std::max(1, vks.scY + vks.scH));
+    int aw = d->w, ah = vkr_h(d);
+    vkr_dest_area(d, needW, needH, &aw, &ah);
+
     auto drawInto = [&](uint32_t colId, uint32_t depId, int h) {
-        vk_ensure_pass_tex(rec, colId, depId, h);
+        vk_ensure_pass_tex_ex(rec, colId, depId, h, needW, needH, aw, ah);
         VkCommandBuffer cmd = rec.slots[rec.slotIdx].cmd;
         VkPipeKey pk = vks.pk;
         pk.prog = (uint16_t)prog;
-        pk.vtxType = VKV_GE;
+        pk.vtxType = vtxType;
         pk.topology = 0;
         pk.colorFmt = (uint8_t)rec.curColFmtId;
         pk.depthFmt = (uint8_t)rec.curDepFmtId;
         pk.samples = (uint8_t)rec.curSamples;
-        VkPipeline pipe = vk_pipe_get(pk, rec.curRp);
+        VkPipeline pipe = vk_pipe_get_rec(rec, pk, rec.curRp);
         if (!pipe) return;
         if (rec.curPipe != pipe) { vkf::vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); rec.curPipe = pipe; rec.curProg = (uint16_t)prog; }
         vk_desc_bind(rec, prog, texs, nTex, uboSz, uoff, ubuf);
-        vk_bind_dyn_state(cmd, 0.0f, 0.0f, (float)d->w, (float)d->h, vks.scX, vks.scY, vks.scW, vks.scH,
-                          vks.blendConst, vks.biasConst, vks.biasSlope, vks.stRef, vks.stCmpMask, vks.stWriteMask);
-        vkf::vkCmdBindVertexBuffers(cmd, 0, 1, &vbuf, &voff);
+        vk_bind_dyn_state_rec(rec, 0.0f, 0.0f, (float)d->w, (float)d->h, vks.scX, vks.scY, vks.scW, vks.scH,
+                              vks.blendConst, vks.biasConst, vks.biasSlope, vks.stRef, vks.stCmpMask, vks.stWriteMask);
+        vk_bind_vbo_rec(rec, vbuf, voff);
         if (indexed) {
-            vkf::vkCmdBindIndexBuffer(cmd, vkr_gv_ibo, vkr_gv_ibo_off + (VkDeviceSize)idxBase * 4, VK_INDEX_TYPE_UINT32);
-            vkf::vkCmdDrawIndexed(cmd, (uint32_t)idxCount, 1, 0, 0, 0);
+            vk_bind_ibo_rec(rec, vkr_gv_ibo, vkr_gv_ibo_off);
+            vkf::vkCmdDrawIndexed(cmd, (uint32_t)idxCount, 1, (uint32_t)idxBase, 0, 0);
         } else {
             vkf::vkCmdDraw(cmd, (uint32_t)vcount, 1, 0, 0);
         }
@@ -1141,10 +1328,10 @@ static void vkr_issue_ge_draw(bool indexed, const VtxGL* vdata, size_t vcount, s
 static void vkr_draw_batch() {
     if (glr_vtx.empty()) return;
     vkr_pend_copy(glr_vtx.data(), nullptr, glr_vtx.size());
-    bool lite = vks.liteOk && glr_lite_on() && glr_vtx_plain(glr_vtx.data(), glr_vtx.size());
-    bool litec = !lite && vks.litecOk && glr_litec_on() && glr_vtx_plain(glr_vtx.data(), glr_vtx.size(), false);
+    bool lite = false, litec = false, has_ki = false;
+    vkr_vtx_plain2(glr_vtx.data(), glr_vtx.size(), vks.liteOk && glr_lite_on(), vks.litecOk && glr_litec_on(), &lite, &litec, &has_ki);
     glr_draw_n++; if (lite) glr_lite_n++; else if (litec) glr_litec_n++;
-    vkr_issue_ge_draw(false, glr_vtx.data(), glr_vtx.size(), 0, 0, lite, litec);
+    vkr_issue_ge_draw(false, glr_vtx.data(), glr_vtx.size(), 0, 0, lite, litec, has_ki, false);
     glr_vtx.clear();
 }
 
@@ -1445,11 +1632,13 @@ static void vkr_atm_pass(DestGL* d, int w, int h) {
 
     // Bindings for VKP_ATM: [src, dep, aux, ray, st, hal, fgt, hzj]
     uint32_t texs[8] = {src, d->dtex, src, src, vkr_at_stex[vkr_at_cur], src, src, 0};
+    uint32_t at_k_aux = opt_vk_atm_on() ? 128u : at_k;
+    uint32_t at_k_main = opt_vk_atm_on() ? (at_k | 64u) : at_k;
 
     // Sub-pass 0: 2x1 state update (sun visibility + nearest fighter Z + smoothed sky)
     int nx = vkr_at_cur ^ 1;
     u.am[0] = 0; u.am[1] = 0; u.am[2] = 0; u.am[3] = 0;
-    vkr_fs_draw(vkr_at_stex[nx], 0, 1, VKP_ATM, &u, sizeof(u), texs, 8, 0, 0, 2, 1, 0, 0, 2, 1, 0xF, false, 1, 0, 0, 1, 0, 0, at_k);
+    vkr_fs_draw(vkr_at_stex[nx], 0, 1, VKP_ATM, &u, sizeof(u), texs, 8, 0, 0, 2, 1, 0, 0, 2, 1, 0xF, false, 1, 0, 0, 1, 0, 0, at_k_aux);
     vkr_at_cur = nx;
     texs[4] = vkr_at_stex[vkr_at_cur];
 
@@ -1459,7 +1648,7 @@ static void vkr_atm_pass(DestGL* d, int w, int h) {
     auto atDraw = [&](int idx, int tw, int th, float mode, float a, float b, uint32_t auxTex) {
         u.am[0] = mode; u.am[1] = a; u.am[2] = b; u.am[3] = 0;
         texs[2] = auxTex;
-        vkr_fs_draw(vkr_at_tex[idx], 0, th, VKP_ATM, &u, sizeof(u), texs, 8, 0, 0, tw, th, 0, 0, tw, th, 0xF, false, 1, 0, 0, 1, 0, 0, at_k);
+        vkr_fs_draw(vkr_at_tex[idx], 0, th, VKP_ATM, &u, sizeof(u), texs, 8, 0, 0, tw, th, 0, 0, tw, th, 0xF, false, 1, 0, 0, 1, 0, 0, at_k_aux);
     };
 
     if (lv == 2 || fon) atDraw(0, hw, hh, 1.0f, (float)w / hw, (float)h / hh, src);
@@ -1534,13 +1723,13 @@ static void vkr_atm_pass(DestGL* d, int w, int h) {
         vkr_fs_draw(vkr_col(d), 0, vkr_h(d), VKP_ATM, &u, sizeof(u), texs, 8,
                     0, 0, d->w, d->h, scX, scY, scW, scH,
                     VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT,
-                    false, 1, 0, 0, 1, 0, 0, at_k);
+                    false, 1, 0, 0, 1, 0, 0, at_k_main);
     }
     if (wenh) {
         u.am[0] = 6.0f; // clear water mask alpha (126 -> 255)
         vkr_fs_draw(vkr_col(d), 0, vkr_h(d), VKP_ATM, &u, sizeof(u), texs, 8,
                     0, 0, d->w, d->h, 0, 0, w, h,
-                    VK_COLOR_COMPONENT_A_BIT, false, 1, 0, 0, 1, 0, 0, at_k);
+                    VK_COLOR_COMPONENT_A_BIT, false, 1, 0, 0, 1, 0, 0, at_k_aux);
     }
     if (wenh || sson) vkr_wse_frame(d, w, h, sfar);
     vk_tex_sampler_set(src, 0, 0, 0, 0, 0, 1.0f, 0.0f, 0);
@@ -1804,7 +1993,213 @@ static void vkr_ol_pass(DestGL* d, DestGL* b) {
     u.olp[0] = ol_A; u.olp[1] = ol_B; u.olp[2] = th;
     u.olr[0] = r; u.olr[1] = (float)vw; u.olr[2] = (float)vh;
     uint32_t texs[3] = {d->tex, d->dtex, mcopy};
-    vkr_fs_draw(b->tex, 0, b->h, VKP_OL, &u, sizeof(u), texs, 3, 0, 0, vw, vh, 0, 0, vw, vh);
+    int sx = 0, sy = 0, sw = vw, sh = vh;
+    if (olb_on() && olb_any) {
+        int m = 8 * scale_int() + 4 + (int)std::ceil(r * 2.0f);
+        int bx0 = std::max(0, (int)std::floor(olb_x0) - m), by0 = std::max(0, (int)std::floor(olb_y0) - m);
+        int bx1 = std::min(vw, (int)std::ceil(olb_x1) + m), by1 = std::min(vh, (int)std::ceil(olb_y1) + m);
+        if (bx1 <= bx0 || by1 <= by0) return;
+        sx = bx0; sy = by0; sw = bx1 - bx0; sh = by1 - by0;
+    }
+    vkr_fs_draw(b->tex, 0, b->h, VKP_OL, &u, sizeof(u), texs, 3, 0, 0, vw, vh, sx, sy, sw, sh);
+}
+
+// ---- Fused single-pass game outline for Vulkan (Pass 1 without ABSDIFF copy + Pass 2 in 1 multiplicative pass) ----
+static size_t vkr_ol_fuse1_try(size_t i, size_t cdk_at, int mainw, bool battle) {
+    if (!opt_vk_olfuse_on() || !battle) return 0;
+    const Job& t0 = queue[i];
+    if (t0.cls != 1) return 0;
+    const TexState& e0 = states[t0.st_tex];
+    if (olb_pass(e0, mainw) != 1 || e0.blend || e0.gltex_rtfmt != 3) return 0;
+    if ((e0.tf & 7) != 3 || !((e0.tf >> 8) & 1) || ((e0.tf >> 16) & 1)) return 0;
+    if (e0.atest || e0.ztest || e0.zwrite || e0.stest || e0.mrgb) return 0;
+    float ax0 = 1e30f, ay0 = 1e30f, ax1 = -1e30f, ay1 = -1e30f; double a_area = 0.0;
+    size_t m = i;
+    while (m < queue.size() && m != cdk_at) {
+        const Job& q = queue[m];
+        if (q.cls != 1 || q.st_tex != t0.st_tex) break;
+        float x0 = q.v[0].x, y0 = q.v[0].y, x1 = q.v[1].x, y1 = q.v[1].y;
+        if (x1 <= x0 || y1 <= y0) return 0;
+        if (std::fabs(q.v[0].u - x0) > 1e-3f || std::fabs(q.v[0].v - y0) > 1e-3f ||
+            std::fabs(q.v[1].u - x1) > 1e-3f || std::fabs(q.v[1].v - y1) > 1e-3f) return 0;
+        ax0 = std::min(ax0, x0); ay0 = std::min(ay0, y0); ax1 = std::max(ax1, x1); ay1 = std::max(ay1, y1);
+        a_area += (double)(x1 - x0) * (double)(y1 - y0);
+        m++;
+    }
+    if (m == i || m >= queue.size() || m == cdk_at) return 0;
+    if (std::fabs(a_area - (double)(ax1 - ax0) * (double)(ay1 - ay0)) > 1.0) return 0;
+    const Job& t1 = queue[m];
+    if (t1.cls != 1) return 0;
+    const TexState& e1 = states[t1.st_tex];
+    if (!e1.blend || ((e1.bmode >> 8) & 7) != 5 || olb_pass(e1, mainw) != 1) return 0;
+    if (e1.f.dir != e0.f.dir || e1.f.width != e0.f.width || e1.f.fmt != e0.f.fmt) return 0;
+    if (e1.gltex != e0.gltex || e1.glpal != e0.glpal || e1.gltex_rtfmt != 3 || e1.clutf != e0.clutf) return 0;
+    if (e1.tf != e0.tf || e1.atest || e1.ztest || e1.zwrite || e1.stest || e1.mrgb) return 0;
+    if (e1.sx0 != e0.sx0 || e1.sy0 != e0.sy0 || e1.sx1 != e0.sx1 || e1.sy1 != e0.sy1) return 0;
+    float bx0 = 1e30f, by0 = 1e30f, bx1 = -1e30f, by1 = -1e30f; double b_area = 0.0;
+    size_t j = m;
+    while (j < queue.size() && j != cdk_at) {
+        const Job& q = queue[j];
+        if (q.cls != 1 || q.st_tex != t1.st_tex) break;
+        float x0 = q.v[0].x, y0 = q.v[0].y, x1 = q.v[1].x, y1 = q.v[1].y;
+        if (x1 <= x0 || y1 <= y0) return 0;
+        bx0 = std::min(bx0, x0); by0 = std::min(by0, y0); bx1 = std::max(bx1, x1); by1 = std::max(by1, y1);
+        b_area += (double)(x1 - x0) * (double)(y1 - y0);
+        j++;
+    }
+    if (j == m || std::fabs(b_area - (double)(bx1 - bx0) * (double)(by1 - by0)) > 1.0) return 0;
+
+    vkr_draw_batch();
+    vkr_state(e0);
+    VkRec& rec = vk_rec_gpu();
+    // Transition sampled source textures BEFORE vkr_olb_apply clears the outline mask so Clear + Fuse1 merge into 1 color-only pass!
+    uint32_t texs[2] = {vks.tex0, vks.pal0};
+    vk_prepare_sampled(rec, texs, 2);
+    vkr_olb_apply(e0, mainw, battle);
+
+    DestGL* d = glr_current;
+    if (!d) return j - i;
+    float sw = (float)e0.f.width, sh = (float)(512 * scale_int());
+    float tw = e0.gltex_w ? (float)e0.gltex_w : 1.0f, th = e0.gltex_h ? (float)e0.gltex_h : 1.0f;
+    auto push_rect = [&](float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1) {
+        if (x1 <= x0 || y1 <= y0) return;
+        glr_push(glr_vtx, x0, y0, 0.0f, 1.0f, u0, v0, 0xFFFFFFFFu, sw, sh, tw, th);
+        glr_push(glr_vtx, x1, y0, 0.0f, 1.0f, u1, v0, 0xFFFFFFFFu, sw, sh, tw, th);
+        glr_push(glr_vtx, x1, y1, 0.0f, 1.0f, u1, v1, 0xFFFFFFFFu, sw, sh, tw, th);
+        glr_push(glr_vtx, x0, y0, 0.0f, 1.0f, u0, v0, 0xFFFFFFFFu, sw, sh, tw, th);
+        glr_push(glr_vtx, x1, y1, 0.0f, 1.0f, u1, v1, 0xFFFFFFFFu, sw, sh, tw, th);
+        glr_push(glr_vtx, x0, y1, 0.0f, 1.0f, u0, v1, 0xFFFFFFFFu, sw, sh, tw, th);
+    };
+    for (size_t k = m; k < j; k++) {
+        const Job& q = queue[k];
+        push_rect(q.v[0].x, q.v[0].y, q.v[1].x, q.v[1].y, q.v[0].u, q.v[0].v, q.v[1].u, q.v[1].v);
+    }
+    float s_u = -1e6f;
+    if (ay0 < by0) push_rect(ax0, ay0, ax1, std::min(ay1, by0), s_u, 0.0f, s_u, 0.0f);
+    if (ay1 > by1) push_rect(ax0, std::max(ay0, by1), ax1, ay1, s_u, 0.0f, s_u, 0.0f);
+    float ym0 = std::max(ay0, by0), ym1 = std::min(ay1, by1);
+    if (ym1 > ym0) {
+        if (ax0 < bx0) push_rect(ax0, ym0, std::min(ax1, bx0), ym1, s_u, 0.0f, s_u, 0.0f);
+        if (ax1 > bx1) push_rect(std::max(ax0, bx1), ym0, ax1, ym1, s_u, 0.0f, s_u, 0.0f);
+    }
+    if (!glr_vtx.empty() && vks.scW > 0 && vks.scH > 0) {
+        VkBuffer vbuf = VK_NULL_HANDLE; VkDeviceSize voff = 0;
+        if (vk_upload_vbo(rec, glr_vtx.data(), glr_vtx.size() * sizeof(VtxGL), &vbuf, &voff)) {
+            int needW = std::min(d->w, std::max(1, vks.scX + vks.scW));
+            int needH = std::min(vkr_h(d), std::max(1, vks.scY + vks.scH));
+            int aw = d->w, ah = vkr_h(d);
+            vkr_dest_area(d, needW, needH, &aw, &ah);
+            uint32_t colId = vkr_col(d);
+            uint32_t useDep = (opt_vk_tbdr_on() && rec.inPass && rec.curColTex == colId && rec.curSwapImg == VK_NULL_HANDLE) ? rec.curDepTex : (opt_vk_tbdr_on() ? 0 : vkr_dep(d));
+            vk_ensure_pass_tex_ex(rec, colId, useDep, vkr_h(d), needW, needH, aw, ah);
+            VkCommandBuffer cmd = rec.slots[rec.slotIdx].cmd;
+            VkPipeKey pk{};
+            pk.prog = VKP_OL_FUSE1; pk.vtxType = VKV_GE_POS_UV; pk.topology = 0;
+            pk.colorFmt = (uint8_t)rec.curColFmtId; pk.depthFmt = (uint8_t)rec.curDepFmtId; pk.samples = (uint8_t)rec.curSamples;
+            pk.colorMask = vks.pk.colorMask;
+            VkPipeline pipe = vk_pipe_get_rec(rec, pk, rec.curRp);
+            if (pipe) {
+                if (rec.curPipe != pipe) { vkf::vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); rec.curPipe = pipe; rec.curProg = VKP_OL_FUSE1; }
+                vk_desc_bind(rec, VKP_OL_FUSE1, texs, 2, 0, 0, VK_NULL_HANDLE);
+                vk_bind_dyn_state_rec(rec, 0.0f, 0.0f, (float)d->w, (float)d->h, vks.scX, vks.scY, vks.scW, vks.scH);
+                vk_bind_vbo_rec(rec, vbuf, voff);
+                vkf::vkCmdDraw(cmd, (uint32_t)glr_vtx.size(), 1, 0, 0);
+            }
+        }
+    }
+    glr_vtx.clear();
+    occ_touch();
+    if (d == ol_last_b) ol_dirty = true;
+    if (d->mfbo) d->dirty = true;
+    glr_draw_n++;
+    return j - i;
+}
+
+static size_t vkr_ol_fuse2_try(size_t i, size_t cdk_at, int mainw, bool battle) {
+    if (!opt_vk_olfuse_on() || !battle) return 0;
+    const Job& t0 = queue[i];
+    if (t0.cls != 1) return 0;
+    const TexState& e0 = states[t0.st_tex];
+    if (olb_pass(e0, mainw) != 2 || !e0.blend || (e0.bmode & 0xFFF) != 0x0A0 || (e0.fixed_b & 0xFFFFFF) != 0 || e0.gltex_rtfmt != 0) return 0;
+    if ((e0.tf & 7) != 3 || !((e0.tf >> 8) & 1) || ((e0.tf >> 16) & 1)) return 0;
+    if (e0.atest || e0.ztest || e0.zwrite || e0.stest || e0.mrgb) return 0;
+    if (!(e0.sbits && keep_alpha()) && e0.ma != 0xFF) return 0;
+    struct Lay { float du, dv, x0, y0, x1, y1; double area; };
+    Lay lay[4]; int nl = 0;
+    size_t j = i;
+    while (j < queue.size() && j != cdk_at) {
+        const Job& q = queue[j];
+        if (q.cls != 1 || q.st_tex != t0.st_tex) break;
+        float x0 = q.v[0].x, y0 = q.v[0].y, x1 = q.v[1].x, y1 = q.v[1].y;
+        float u0 = q.v[0].u, v0 = q.v[0].v, u1 = q.v[1].u, v1 = q.v[1].v;
+        if (x1 <= x0 || y1 <= y0) return 0;
+        if (std::fabs((u1 - u0) - (x1 - x0)) > 1e-3f || std::fabs((v1 - v0) - (y1 - y0)) > 1e-3f) return 0;
+        float du = u0 - x0, dv = v0 - y0;
+        int idx = -1;
+        for (int k = 0; k < nl; k++) if (std::fabs(lay[k].du - du) < 1e-3f && std::fabs(lay[k].dv - dv) < 1e-3f) { idx = k; break; }
+        if (idx < 0) {
+            if (nl >= 4) return 0;
+            idx = nl++;
+            lay[idx] = {du, dv, x0, y0, x1, y1, 0.0};
+        } else {
+            lay[idx].x0 = std::min(lay[idx].x0, x0); lay[idx].y0 = std::min(lay[idx].y0, y0);
+            lay[idx].x1 = std::max(lay[idx].x1, x1); lay[idx].y1 = std::max(lay[idx].y1, y1);
+        }
+        lay[idx].area += (double)(x1 - x0) * (double)(y1 - y0);
+        j++;
+    }
+    if (nl < 2 || j - i < (size_t)nl) return 0;
+    for (int k = 0; k < nl; k++) {
+        if (std::fabs(lay[k].area - (double)(lay[k].x1 - lay[k].x0) * (double)(lay[k].y1 - lay[k].y0)) > 1.0) return 0;
+    }
+
+    vkr_draw_batch();
+    vkr_state(e0);
+    vkr_olb_apply(e0, mainw, battle);
+    DestGL* d = glr_current;
+    if (!d) return j - i;
+    if (vks.scW > 0 && vks.scH > 0) {
+        VkUboOlFuse2 u{};
+        u.u_n = nl;
+        for (int k = 0; k < nl; k++) {
+            u.u_off[k][0] = lay[k].du; u.u_off[k][1] = lay[k].dv;
+            u.u_box[k][0] = lay[k].x0; u.u_box[k][1] = lay[k].y0; u.u_box[k][2] = lay[k].x1; u.u_box[k][3] = lay[k].y1;
+        }
+        VkRec& rec = vk_rec_gpu();
+        uint32_t texs[2] = {vks.tex0, vks.pal0};
+        vk_prepare_sampled(rec, texs, 2);
+        VkBuffer ubuf = VK_NULL_HANDLE; uint32_t uoff = 0;
+        if (vk_upload_ubo(rec, &u, sizeof(u), &ubuf, &uoff)) {
+            int needW = std::min(d->w, std::max(1, vks.scX + vks.scW));
+            int needH = std::min(vkr_h(d), std::max(1, vks.scY + vks.scH));
+            int aw = d->w, ah = vkr_h(d);
+            vkr_dest_area(d, needW, needH, &aw, &ah);
+            auto drawF2 = [&](uint32_t colId, uint32_t depId, int h) {
+                vk_ensure_pass_tex_ex(rec, colId, depId, h, needW, needH, aw, ah);
+                VkCommandBuffer cmd = rec.slots[rec.slotIdx].cmd;
+                VkPipeKey pk{};
+                pk.prog = VKP_OL_FUSE2; pk.vtxType = VKV_NONE; pk.topology = 0;
+                pk.colorFmt = (uint8_t)rec.curColFmtId; pk.depthFmt = (uint8_t)rec.curDepFmtId; pk.samples = (uint8_t)rec.curSamples;
+                pk.colorMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+                pk.blendEn = 1;
+                pk.srcCol = VK_BLEND_FACTOR_DST_COLOR; pk.dstCol = VK_BLEND_FACTOR_ZERO; pk.colOp = VK_BLEND_OP_ADD;
+                pk.srcAlp = VK_BLEND_FACTOR_ONE; pk.dstAlp = VK_BLEND_FACTOR_ZERO; pk.alpOp = VK_BLEND_OP_ADD;
+                VkPipeline pipe = vk_pipe_get_rec(rec, pk, rec.curRp);
+                if (!pipe) return;
+                if (rec.curPipe != pipe) { vkf::vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); rec.curPipe = pipe; rec.curProg = VKP_OL_FUSE2; }
+                vk_desc_bind(rec, VKP_OL_FUSE2, texs, 2, sizeof(u), uoff, ubuf);
+                vk_bind_dyn_state_rec(rec, 0.0f, 0.0f, (float)d->w, (float)d->h, vks.scX, vks.scY, vks.scW, vks.scH);
+                vkf::vkCmdDraw(cmd, 3, 1, 0, 0);
+            };
+            // Keep vkr_dep(d) attached so subsequent 3D transparent VFX merge into the same render pass!
+            drawF2(vkr_col(d), vkr_dep(d), vkr_h(d));
+            if (kk_rec && d == kk_d && vkr_kk_tex && vkr_kk_dep) drawF2(vkr_kk_tex, vkr_kk_dep, d->h);
+        }
+    }
+    occ_touch();
+    if (d->mfbo) d->dirty = true;
+    glr_draw_n++;
+    return j - i;
 }
 
 // ---- Bars behind fighters (marker 0xEF) ----
@@ -2211,6 +2606,7 @@ static void vkr_flush_queue() {
 
     toon_params();
     toon_tune();
+    vkr_pm_inv(nullptr);
 
     // Populate per-flush UBO globals
     vks.uFull.chg_k[0] = chg_k * std::max(0.0f, toon_env("TTT_CHARGE2_DARK", 1.0f));
@@ -2232,6 +2628,14 @@ static void vkr_flush_queue() {
     vks.uFull.toon_bolt[2] = bolt_rgb[2] * bolt_k * TOON_BOLTAMB;
     vks.uFull.toon_bolt[3] = bolt_k * TOON_BOLTMAP;
     glr_bolt_w = vks.uFull.toon_bolt[3];
+    // Mirror per-flush cel fields into vks.uCel
+    memcpy(vks.uCel.chg_k, vks.uFull.chg_k, 16);
+    memcpy(vks.uCel.wet_k, vks.uFull.wet_k, 16);
+    vks.uCel.toon_mode = vks.uFull.toon_mode; vks.uCel.toon_edge = vks.uFull.toon_edge;
+    memcpy(vks.uCel.toon_k, vks.uFull.toon_k, 16); memcpy(vks.uCel.toon_k2, vks.uFull.toon_k2, 16);
+    memcpy(vks.uCel.toon_k3, vks.uFull.toon_k3, 16); memcpy(vks.uCel.toon_k4, vks.uFull.toon_k4, 16);
+    vks.uCel.toon_tphl = vks.uFull.toon_tphl; vks.uCel.toon_tpx = vks.uFull.toon_tpx;
+    memcpy(vks.uCel.toon_bolt, vks.uFull.toon_bolt, 16);
 
     { GvTime g_(2); toon_scene(); }
     { GvTime g_(3); PERF_SUB("cel normales"); toon_normals(); toon_normals_gv(); }
@@ -2269,6 +2673,15 @@ static void vkr_flush_queue() {
         memcpy(vks.uLite.fx_lp, lp, sizeof(lp)); memcpy(vks.uLite.fx_lc, lc, sizeof(lc));
         memcpy(vks.uLite.ki_a, ka, sizeof(ka)); vks.uLite.ki_cut = kcut; memcpy(vks.uLite.ki_q, kq, sizeof(kq));
         memcpy(vks.uLite.toon_px, vks.uFull.toon_px, sizeof(vks.uLite.toon_px));
+
+        memcpy(vks.uKi.fx_lp, lp, sizeof(lp)); memcpy(vks.uKi.fx_lc, lc, sizeof(lc));
+        memcpy(vks.uKi.ki_a, ka, sizeof(ka)); vks.uKi.ki_cut = kcut; memcpy(vks.uKi.ki_q, kq, sizeof(kq));
+        memcpy(vks.uKi.toon_px, vks.uFull.toon_px, sizeof(vks.uKi.toon_px));
+        memcpy(vks.uCel.toon_px, vks.uFull.toon_px, sizeof(vks.uCel.toon_px));
+        glr_fu.mon = mon;
+        memcpy(glr_fu.lp, lp, sizeof(lp));
+        memcpy(glr_fu.ka, ka, sizeof(ka));
+        glr_fu.kcut = kcut;
         glr_lite_ki = true;
     }
 
@@ -2290,6 +2703,8 @@ static void vkr_flush_queue() {
         }
         vks.uFull.water_c[0] = f[0]; vks.uFull.water_c[1] = f[1]; vks.uFull.water_c[2] = f[2]; vks.uFull.water_c[3] = WAT_SUB;
         vks.uFull.water_w[0] = WAT_DARK; vks.uFull.water_w[1] = WAT_SHINE; vks.uFull.water_w[2] = std::max(WAT_SOFT, 0.01f); vks.uFull.water_w[3] = 0.0f;
+        memcpy(vks.uCel.water_c, vks.uFull.water_c, 16);
+        memcpy(vks.uCel.water_w, vks.uFull.water_w, 16);
     }
 
     auto wat_k = [&](const Job& t, float* kq) -> bool {
@@ -2354,6 +2769,7 @@ static void vkr_flush_queue() {
             }
         }
         memcpy(vks.uFull.metal_nf, fq.metal_nf, sizeof(vks.uFull.metal_nf));
+        memcpy(vks.uCel.metal_nf, fq.metal_nf, sizeof(vks.uCel.metal_nf));
     }
 
     bool surf_mask = false, mesh_on = false;
@@ -2372,12 +2788,14 @@ static void vkr_flush_queue() {
         if (hz) cdk_scn_f = toon_fno; else if (f3 != (size_t)-1 && cdk_scn_f == toon_fno) cdk_at = f3;
     }
 
-    // Prepare & upload deferred gv_vtx / gv_idx into Vulkan ring VBO
+    // Prepare & upload deferred gv_vtx / gv_idx + run Vulkan compute resident mesh transform (gr_nv)
+    uint64_t vku0 = perf_clock();
     auto wfig = [](const Job& q) { return q.toon || (patch_water_fig.val && q.fig); };
     const bool mixw = wt_enh && patch_wet_mixed.val && (toon_raw() == 3 || toon_raw() == 4);
     auto wmx = [mixw](const Job& q) { return mixw && !q.toon && q.fig; };
-    vkr_gv_vbo = VK_NULL_HANDLE; vkr_gv_ibo = VK_NULL_HANDLE;
-    if (!gv_vtx.empty()) {
+    const int ke_f = scale_int();
+    vkr_gv_vbo = VK_NULL_HANDLE; vkr_gv_ibo = VK_NULL_HANDLE; vkr_gr_vbo = VK_NULL_HANDLE;
+    if (!gv_vtx.empty() || gr_nv > 0) {
         bool gw_fs = wat_fseen, gw_ss = wat_surfseen;
         if (gw) gw_fl.assign(queue.size(), 0);
         static std::vector<float> gwd;
@@ -2399,6 +2817,7 @@ static void vkr_flush_queue() {
             if (wat_mode == 2 && t.sv < 8 && wat_cam[t.sv]) for (int k = 0; k < nv; k++) wd[k] = -1e4f;
             return fl;
         };
+        const bool kic_en = opt_kicull_on();
         for (size_t qi = 0; qi < queue.size(); qi++) {
             const Job& t = queue[qi];
             if (gw && !t.cls && t.d3 && states[t.st_tex].f.width >= mainw) {
@@ -2412,6 +2831,81 @@ static void vkr_flush_queue() {
                 }
             }
             if (t.cls != 2) continue;
+            if (t.gr >= 0) {
+                const TexState& e = states[t.st_tex];
+                float wetv = (t.toon || wmx(t)) && wt_enh && rn_wet > 0.0f && t.d3 ? rn_wet : 0.0f;
+                if (gw && t.d3 && t.x1 > 0 && e.f.width >= mainw) {
+                    float* P = gr_pt.data() + (size_t)t.gr * GR_PT * 4;
+                    float wc = wat_mode != 2 && t.sv < 8 && wat_cam[t.sv] ? 1.0f : 0.0f;
+                    float kq[4]; bool q = wat_k(t, kq);
+                    uint32_t sn = gr_sn[t.gr]; const float* S = gr_smp.data() + (size_t)gr_so[t.gr] * 4;
+                    gwd.resize((size_t)sn + 1);
+                    float* wd = gwd.data();
+                    for (uint32_t k = 0; k < sn; k++) wd[k] = q ? WAT_SIGN * (kq[0] * S[4 * k] + kq[1] * S[4 * k + 1] + kq[2] * S[4 * k + 2] + kq[3] - wlv) : -1e4f;
+                    float wet = 0.0f;
+                    if (wfig(t)) {
+                        int who = t.who < 9 ? t.who : 0;
+                        wet = wat_wet[who]; gw_fs = true;
+                        if (wt_enh) wet = std::max(wet, rn_wet);
+                        WRing* r = nullptr; float kx[4], kz[4];
+                        if (q && who && wxz_ok) {
+                            r = &wr_f[who];
+                            if (r->f != toon_fno) { *r = {}; r->f = toon_fno; r->y0 = 1e30f; r->y1 = -1e30f; r->x0 = r->z0 = 1e30; r->x1 = r->z1 = -1e30; }
+                            wat_kg(t, gxz[0], kx); wat_kg(t, gxz[1], kz);
+                        }
+                        for (uint32_t k = 0; k < sn; k++) {
+                            const float* g = S + 4 * k; double wv = g[3];
+                            float wy = wd[k] * WAT_SIGN + wlv;
+                            if (r) {
+                                r->y0 = std::min(r->y0, wy); r->y1 = std::max(r->y1, wy);
+                                if (std::fabs(wd[k]) < 2.5f) {
+                                    double x = kx[0] * g[0] + kx[1] * g[1] + kx[2] * g[2] + kx[3], z = kz[0] * g[0] + kz[1] * g[1] + kz[2] * g[2] + kz[3];
+                                    r->sx += x * wv; r->sz += z * wv; r->n += wv; r->x0 = std::min(r->x0, x); r->x1 = std::max(r->x1, x); r->z0 = std::min(r->z0, z); r->z1 = std::max(r->z1, z);
+                                }
+                            }
+                            long iv = (long)(wv + 0.5);
+                            wat_st.fighter += iv; if (wd[k] > 0) wat_st.fsub += iv; if (who) { wat_sub[who][1] += wv; if (wd[k] > 0) wat_sub[who][0] += wv; }
+                            if (q) { wat_st.fy0 = std::min(wat_st.fy0, wy); wat_st.fy1 = std::max(wat_st.fy1, wy); }
+                        }
+                    }
+                    uint8_t fl = gw_tail(t, e, wd, (int)sn, q, wc, gw_mk(t, e));
+                    gw_fl[qi] = fl | 16;
+                    if (fl & 1) { uint32_t nt = (uint32_t)t.y1 / 3; wat_st.surf += nt; if (e.blend) wat_st.surf_bl += nt; if (e.zwrite) wat_st.surf_zw += nt; if (e.ztest) wat_st.surf_zt += nt; if (gw_fs) wat_st.after += nt; else wat_st.before += nt; }
+                    bool use = q && sn && wd[0] != -1e4f;
+                    P[44 * 4 + 1] = use ? 1.0f : 0.0f; P[44 * 4 + 2] = wc;
+                    for (int k = 0; k < 3; k++) P[45 * 4 + k] = WAT_SIGN * kq[k];
+                    P[45 * 4 + 3] = WAT_SIGN * (kq[3] - wlv);
+                    wetv = t.toon || wmx(t) ? wet : 0.0f;
+                }
+                float sc3 = (t.d3 && e.f.width >= 480 * ke_f) ? 1.0f : 0.0f;
+                bool ad = e.blend && ((e.bmode >> 4) & 15) == 10;
+                bool ki_on = mon && t.vh == mvh;
+                if (ki_on && sc3 > 0 && !ad && !t.toon && kic_en && (size_t)t.gr < gr_sn.size() && gr_sn[t.gr] == 8) {
+                    const float* P = gr_pt.data() + (size_t)t.gr * GR_PT * 4;
+                    if (P[41 * 4 + 2] == 0.0f) {
+                        const float* S = gr_smp.data() + (size_t)gr_so[t.gr] * 4;
+                        float mnx = S[0], mxx = S[0], mny = S[1], mxy = S[1], mnz = S[2], mxz = S[2];
+                        for (int c = 1; c < 8; c++) {
+                            float x = S[4 * c], y = S[4 * c + 1], z = S[4 * c + 2];
+                            if (x < mnx) mnx = x; if (x > mxx) mxx = x;
+                            if (y < mny) mny = y; if (y > mxy) mxy = y;
+                            if (z < mnz) mnz = z; if (z > mxz) mxz = z;
+                        }
+                        float kbm = 0.0f;
+                        for (int j = 0; j < 4; j++) {
+                            if (glr_fu.ka[j] <= 0.0f) continue;
+                            float lx = glr_fu.lp[j * 4], ly = glr_fu.lp[j * 4 + 1], lz = glr_fu.lp[j * 4 + 2], rr = glr_fu.lp[j * 4 + 3] * glr_fu.lp[j * 4 + 3];
+                            float dx = lx < mnx ? mnx - lx : (lx > mxx ? lx - mxx : 0.0f);
+                            float dy = ly < mny ? mny - ly : (ly > mxy ? ly - mxy : 0.0f);
+                            float dz = lz < mnz ? mnz - lz : (lz > mxz ? lz - mxz : 0.0f);
+                            kbm += (glr_fu.ka[j] * rr) / (rr + dx * dx + dy * dy + dz * dz);
+                        }
+                        if (kbm < glr_fu.kcut) ki_on = false;
+                    }
+                }
+                gr_job_k(t.gr, sc3, sc3 > 0 && !ad && !t.toon ? (ki_on ? 1.0f : 0.25f) : 0.0f, wetv);
+                continue;
+            }
             if (gw && t.d3 && t.x1 > 0 && states[t.st_tex].f.width >= mainw) {
                 const TexState& e = states[t.st_tex];
                 float wc = wat_mode != 2 && t.sv < 8 && wat_cam[t.sv] ? 1.0f : 0.0f;
@@ -2455,32 +2949,94 @@ static void vkr_flush_queue() {
                 if (t.toon) continue;
             }
             const TexState& e = states[t.st_tex];
-            float scene3d = (t.d3 && e.f.width >= 480 * scale_int()) ? 1.0f : 0.0f;
+            float scene3d = (t.d3 && e.f.width >= 480 * ke_f) ? 1.0f : 0.0f;
             bool ad = e.blend && ((e.bmode >> 4) & 15) == 10;
             float pf = scene3d > 0 && !ad ? (mon && t.vh == mvh ? 1.0f : 0.25f) : 0.0f;
             for (int k = 0; k < t.x1; k++) { VtxGL& g = gv_vtx[t.x0 + k]; g.tf = scene3d; g.pf = pf; }
+        }
+        int32_t bb0 = 0;
+        if (gr_nv > 0) {
+            size_t pn = (size_t)gr_np * GR_PT * 4;
+            gr_pt.resize(pn);
+            gr_pt.insert(gr_pt.end(), gr_ct.begin(), gr_ct.begin() + (size_t)gr_nc * GR_CT * 4);
+            bb0 = (int32_t)(gr_pt.size() / 4);
+            if (!gr_bt.empty()) gr_pt.insert(gr_pt.end(), gr_bt.begin(), gr_bt.end());
+            vk_gr_ensure_slot(rec, gr_pt.size() * 4, gr_nv);
         }
         size_t needBytes = gv_vtx.size() * sizeof(VtxGL) + gv_idx.size() * 4 + 512;
         if (rec.recording && rec.slots[rec.slotIdx].vbo.pos + needBytes > rec.slots[rec.slotIdx].vbo.cap) {
             vk_rec_submit(rec);
             vk_rec_begin(rec);
         }
-        vk_upload_vbo(rec, gv_vtx.data(), gv_vtx.size() * sizeof(VtxGL), &vkr_gv_vbo, &vkr_gv_vbo_off);
-        vk_upload_vbo(rec, gv_idx.data(), gv_idx.size() * 4, &vkr_gv_ibo, &vkr_gv_ibo_off);
+        if (!gv_vtx.empty()) vk_upload_vbo(rec, gv_vtx.data(), gv_vtx.size() * sizeof(VtxGL), &vkr_gv_vbo, &vkr_gv_vbo_off);
+        if (!gv_idx.empty()) vk_upload_vbo(rec, gv_idx.data(), gv_idx.size() * 4, &vkr_gv_ibo, &vkr_gv_ibo_off);
+        if (gr_nv > 0) {
+            if (!gr_up.empty()) {
+                static std::vector<VkGrCopyRegion> ups;
+                ups.resize(gr_up.size());
+                for (size_t k = 0; k < gr_up.size(); k++) ups[k] = {gr_up[k].slot, gr_up[k].n, gr_up[k].off};
+                vk_gr_upload_gm(rec, gr_mstage.data(), gr_mstage.size(), ups.data(), ups.size(), GR_MT);
+            }
+            VkPushGr pc{};
+            pc.tmv = tmap_variant(); pc.np = (int32_t)gr_np; pc.cbase = (int32_t)(gr_np * GR_PT); pc.bbase = bb0;
+            pc.nv = gr_nv;
+            memcpy(pc.tu, gr_tu, sizeof(pc.tu));
+            vkr_gr_vbo = vk_gr_dispatch(rec, gr_pt.data(), gr_pt.size() * 4, pc, &vkr_gr_vbo_off);
+            if (gr_refok && vkr_gr_vbo && gr_ref.size() >= gr_nv) {
+                static std::vector<VtxGL> rb; rb.resize(gr_nv);
+                if (vk_gr_readback(rec, vkr_gr_vbo, vkr_gr_vbo_off, (size_t)gr_nv * sizeof(VtxGL), rb.data())) {
+                    double dp = 0, du = 0, dv = 0; int dc = 0; uint32_t nc = 0, nb = 0;
+                    for (uint32_t j = 0; j < gr_nv; j++) {
+                        const VtxGL &r = gr_ref[j], &g = rb[j];
+                        if (!(r.w > 1e-4f) || !(g.w > 1e-4f)) { if ((r.w > 1e-4f) != (g.w > 1e-4f)) nb++; continue; }
+                        dp = std::max(dp, (double)std::max(std::fabs(r.x / r.w - g.x / g.w), std::max(std::fabs(r.y / r.w - g.y / g.w), std::fabs(r.z / r.w - g.z / g.w))));
+                        du = std::max(du, (double)std::max(std::fabs(r.u - g.u), std::fabs(r.v - g.v)));
+                        float pl = std::fabs(r.px) + std::fabs(r.py) + std::fabs(r.pz) + 1.0f;
+                        dv = std::max(dv, (double)((std::fabs(r.px - g.px) + std::fabs(r.py - g.py) + std::fabs(r.pz - g.pz)) / pl));
+                        int mc = 0; for (int k = 0; k < 4; k++) mc = std::max(mc, std::abs((int)((r.col >> (8 * k)) & 255) - (int)((g.col >> (8 * k)) & 255)));
+                        dc = std::max(dc, mc); if (mc > 1) nc++;
+                    }
+                    gr_st[8]++;
+                    printf("vk gpu_res: verificacion %llu: %u vertices, posicion max %.6f, uv max %.6f, color max %d (%u con mas de 1), vista max %.6f, detras distinto %u\n",
+                           (unsigned long long)gr_st[8], gr_nv, dp, du, dc, nc, dv, nb);
+                    fflush(stdout);
+                    gr_cn++; gr_cnext = sc_frame + 30;
+                }
+            }
+        }
     }
+    uint64_t vku1 = perf_clock();
+    { static int id = perf_sub_id("vaciado: subida"); perf_sub_add(id, vku1 - vku0); }
 
     bool scr_fade = gsn.scr_fade;
     mzb_read(); if (vks.mzbOn) vkr_mzb_set(0);
 
+    // Hoist loop-invariant flags out of the draw queue loop
+    const bool olf_en = opt_vk_olfuse_on();
+    const bool olb_en = olb_on();
+    const bool olb_mg = olb_merge();
+    const bool atm_en = atm_on();
+    const bool afx_en = afx_fig_any();
+    const bool lite_en = glr_lite_on();
+    const bool litec_en = glr_litec_on();
+    const bool a0_en = glr_a0_on();
+    const bool clr_en = glr_clr_on();
+    static int vkr_mgl = -1;
+    if (vkr_mgl < 0) { const char* e = getenv("TTT_MG_LITE"); vkr_mgl = e && *e ? atoi(e) : 1; }
+    const bool glk = glr_lite_ki;
+    const bool fx_base = (FX_BLOOM > 0 && FX_BLOOMK > 0) || fx.rush > 0 || fx.dash > 0 || fx.imode || fx.ab > 0 || fx.lines > 0 || atm_en || afx_en;
+    const bool gfxw_inv = won && wat_mode == 2 && psp_map_gfxw;
+    const float wave_val = won && wat_mode != 2 ? WAT_WAVE : 0.0f;
+
+    uint64_t vkl0 = perf_clock();
     for (size_t i = 0; i < queue.size(); i++) {
         const Job& t = queue[i];
         const TexState& e0 = states[t.st_tex];
         bool rt = e0.texture && ((e0.t.dir >= 0x04000000u && e0.t.dir < 0x04200000u) || is_twin(e0.t.dir) || is_vram_high(e0.t.dir));
         for (int k = 0; k < glr_dest_made && !rt && e0.texture; k++) if ((glr_dest[k].dir & 0x0FFFFFFFu) == (e0.t.dir & 0x0FFFFFFFu)) rt = true;
-        gfxw_now = won && wat_mode == 2 && psp_map_gfxw && wat_cam[0];
-        float wave = won && wat_mode != 2 && wat_cam[0] ? WAT_WAVE : 0.0f;
-        bool fx_any = gfxw_now || wave > 0 || fx.rush > 0 || fx.dash > 0 || fx.imode || fx.ab > 0 || fx.lines > 0 ||
-                      (FX_BLOOM > 0 && FX_BLOOMK > 0) || g3_any || atm_on() || afx_fig_any();
+        gfxw_now = gfxw_inv && wat_cam[0];
+        float wave = wat_cam[0] ? wave_val : 0.0f;
+        bool fx_any = gfxw_now || wave > 0 || fx_base || g3_any;
         bool fx_here = fx_any && battle && !wat_done && !wat_split && !t.d3 && wat_3d &&
                        (e0.texture || (scr_fade && i >= last3d)) && !rt && e0.f.width >= mainw && main_now() &&
                        !(patch_fx_after_back.val && t.back);
@@ -2490,8 +3046,8 @@ static void vkr_flush_queue() {
         if (cdk_d && cdk_d->width >= mainw) {
             vkr_draw_batch();
             PERF_SUB("pase oscuridad");
-            if (afx_fig_any()) vkr_afx_pass(cdk_d, mainw, 272 * scale_int());
-            if ((chg_k <= 0.0f && !afx_black) || vkr_cdk_pass(cdk_d, mainw, 272 * scale_int())) cdk_done_f = toon_fno;
+            if (afx_en) vkr_afx_pass(cdk_d, mainw, 272 * ke_f);
+            if ((chg_k <= 0.0f && !afx_black) || vkr_cdk_pass(cdk_d, mainw, 272 * ke_f)) cdk_done_f = toon_fno;
             st_prev = 0xFFFFFFFFu;
         }
         if (fx_here) {
@@ -2513,6 +3069,11 @@ static void vkr_flush_queue() {
                 ol_last_b = b; ol_dirty = false; vkr_draw_batch(); vkr_ol_pass(dd, b); st_prev = 0xFFFFFFFFu;
             }
         }
+        if (t.cls == 1 && battle && olf_en) {
+            size_t sk = vkr_ol_fuse1_try(i, cdk_at, mainw, battle);
+            if (!sk) sk = vkr_ol_fuse2_try(i, cdk_at, mainw, battle);
+            if (sk) { i += sk - 1; st_prev = 0xFFFFFFFFu; continue; }
+        }
 
         { int gm = (t.gmap && t.d3) ? 1 : 0; if ((gm != 0) != vks.mzbOn) { vkr_draw_batch(); st_prev = 0xFFFFFFFFu; vkr_mzb_set(gm); } }
         if (t.st_tex != st_prev && vkr_mt_try(st_prev, t.st_tex, t, mainw, battle)) st_prev = t.st_tex;
@@ -2528,13 +3089,13 @@ static void vkr_flush_queue() {
         }
 
         const TexState& e = states[t.st_tex];
-        float scene3d = (t.d3 && e.f.width >= 480 * scale_int()) ? 1.0f : 0.0f;
+        float scene3d = (t.d3 && e.f.width >= 480 * ke_f) ? 1.0f : 0.0f;
         bool kmap = mon && scene3d > 0 && !t.toon && !t.cls && t.vh == mvh && !(e.blend && ((e.bmode >> 4) & 15) == 10);
         bool kdk = scene3d > 0 && !t.toon && !t.cls && !(e.blend && ((e.bmode >> 4) & 15) == 10);
         auto olbj = [&](const Job& q) {
-            if (olb_on() && q.d3 && q.cls != 1 && !e.cleared && e.f.width >= mainw &&
+            if (olb_en && q.d3 && q.cls != 1 && !e.cleared && e.f.width >= mainw &&
                 (q.fig || (e.stest && ((ol_ids[((e.stst >> 8) & 0x7F) >> 4] >> (((e.stst >> 8) & 0x7F) & 15)) & 1)))) {
-                float bw = (float)e.f.width, bh = (float)(512 * scale_int());
+                float bw = (float)e.f.width, bh = (float)(512 * ke_f);
                 if (q.cls == 2 && q.ag >= 0) {
                     const GvAg& a = gv_agv[q.ag];
                     if (q.x1 > 0) { if (a.big) { olb_add(-1e8f, -1e8f); olb_add(1e8f, 1e8f); } if (a.b[0] <= a.b[2]) { olb_add(a.b[0], a.b[1]); olb_add(a.b[2], a.b[3]); } }
@@ -2671,32 +3232,59 @@ static void vkr_flush_queue() {
             gst(t);
             vkr_draw_batch();
             size_t ib = (size_t)t.y0, ni = (size_t)t.y1;
+            bool hgr = t.gr >= 0;
+            auto gplain = [&](const Job& q) {
+                if (q.gr < 0 || q.toon || q.fig || vkr_mgl <= 0) return false;
+                const float* P = gr_pt.data() + (size_t)q.gr * GR_PT * 4;
+                float tf = P[42 * 4 + 3], pf = P[43 * 4 + 3], wet = P[44 * 4], wu = P[44 * 4 + 1];
+                return !(wet > 0.0f || (pf > 0.5f && !glk) || (pf > 0.2f && glr_chg_x > 0.0f) || wu > 0.5f || (tf > 0.5f && glr_bolt_w != 0.0f));
+            };
+            auto gki = [&](const Job& q) {
+                if (q.gr < 0 || !glr_fu.mon) return false;
+                const float* P = gr_pt.data() + (size_t)q.gr * GR_PT * 4;
+                return P[43 * 4 + 3] > 0.5f;
+            };
+            bool gpl = hgr && gplain(t);
+            bool gr_ki = hgr && gki(t);
             while (i + 1 < queue.size() && i + 1 != cdk_at) {
                 const Job& q = queue[i + 1];
-                if (q.cls != 2 || q.st_tex != t.st_tex || q.sv != t.sv || (size_t)q.y0 != ib + ni) break;
-                if (olb_merge()) olbj(q);
+                if (q.cls != 2 || (q.gr >= 0) != hgr || q.st_tex != t.st_tex || q.sv != t.sv || (size_t)q.y0 != ib + ni) break;
+                if (hgr) { gpl = gpl && gplain(q); if (gki(q)) gr_ki = true; }
+                if (olb_mg) olbj(q);
                 gst(q);
                 ni += (size_t)q.y1; i++;
             }
-            vkr_pend_copy(gv_vtx.data(), gv_idx.data() + ib, ni);
-            bool lite = vks.liteOk && glr_lite_on() && glr_vtx_plain(gv_vtx.data() + t.x0, (size_t)(queue[i].x0 + queue[i].x1 - t.x0));
-            bool litec = !lite && vks.litecOk && glr_litec_on() && glr_vtx_plain(gv_vtx.data() + t.x0, (size_t)(queue[i].x0 + queue[i].x1 - t.x0), false);
+            if (hgr) {
+                if ((glr_pend_abs || glr_pend_self) && glr_current) vkr_copy_box(glr_current, 0, 0, (float)glr_current->w, (float)glr_current->h);
+                glr_pend_abs = glr_pend_self = false;
+            } else {
+                vkr_pend_copy(gv_vtx.data(), gv_idx.data() + ib, ni);
+            }
+            bool lite = false, litec = false, has_ki = false;
+            if (hgr) {
+                lite = vks.liteOk && lite_en && gpl;
+                litec = false;
+                has_ki = lite && gr_ki;
+            } else {
+                vkr_vtx_plain2(gv_vtx.data() + t.x0, (size_t)(queue[i].x0 + queue[i].x1 - t.x0),
+                               vks.liteOk && lite_en, vks.litecOk && litec_en, &lite, &litec, &has_ki);
+            }
             glr_draw_n++; if (lite) glr_lite_n++; else if (litec) glr_litec_n++;
             bool wmask = wat_enh && psp_map_wimm && t.wsf && !t.sv && t.d3 && e.f.width >= mainw;
-            if (wmask) { gw_mask.push_back({ib, ni, (int)t.st_tex}); wsf_frame += (int)(ni / 3); }
+            if (wmask) { vkr_gw_mask.push_back({ib, ni, (int)t.st_tex, hgr}); wsf_frame += (int)(ni / 3); }
             if (!(wmask && toon_fno - wat_enh_ok <= 2u)) {
-                vkr_issue_ge_draw(true, nullptr, 0, ib, ni, lite, litec);
+                vkr_issue_ge_draw(true, nullptr, 0, ib, ni, lite, litec, has_ki, hgr);
             }
             gv_draws++;
             continue;
         }
 
         // Loose triangles & 2D sprites
-        float sw = (float)e.f.width, sh = (float)(512 * scale_int());
+        float sw = (float)e.f.width, sh = (float)(512 * ke_f);
         float tw = e.texture && e.gltex_w ? (float)e.gltex_w : 1.0f;
         float th = e.texture && e.gltex_h ? (float)e.gltex_h : 1.0f;
         if (!t.d3 && t.cls != 2 && !e.cleared && e.blend && (e.bmode & 0xFFF) == 0x032 && !e.zwrite &&
-            !(e.stest && e.szpass == 2) && glr_a0_on() && !(e.texture && (e.tf & 7) == 3 && ((e.tf >> 8) & 1))) {
+            !(e.stest && e.szpass == 2) && a0_en && !(e.texture && (e.tf & 7) == 3 && ((e.tf >> 8) & 1))) {
             bool a0 = (t.cls == 1 || !e.gouraud) ? (t.col_flat >> 24) == 0
                     : ((t.v[0].color >> 24) == 0 && (t.v[1].color >> 24) == 0 && (t.v[2].color >> 24) == 0);
             if (a0) {
@@ -2706,7 +3294,7 @@ static void vkr_flush_queue() {
             }
         }
         // Fast full-scissor clear collapsing (only when colorMask is all-or-none so vkCmdClearAttachments is 100% exact!)
-        if (t.cls == 1 && e.cleared && glr_clr_on() && (vks.pk.colorMask == 0 || vks.pk.colorMask == 0xF)) {
+        if (t.cls == 1 && e.cleared && clr_en && (vks.pk.colorMask == 0 || vks.pk.colorMask == 0xF)) {
             int sx0 = e.sx0 < 0 ? 0 : e.sx0, sy0 = e.sy0 < 0 ? 0 : e.sy0;
             float x0 = std::min(t.v[0].x, t.v[1].x), x1 = std::max(t.v[0].x, t.v[1].x), y0 = std::min(t.v[0].y, t.v[1].y), y1 = std::max(t.v[0].y, t.v[1].y);
             float ex = (float)(e.sx1 + 1), ey = (float)(e.sy1 + 1);
@@ -2775,11 +3363,13 @@ static void vkr_flush_queue() {
             }
         }
     }
+    uint64_t vkl1 = perf_clock();
+    { static int id = perf_sub_id("vaciado: bucle"); perf_sub_add(id, vkl1 - vkl0); }
     if (vks.mzbOn) { vkr_draw_batch(); vkr_mzb_set(0); }
     vkr_draw_batch();
 
     // Enhanced water mask redraw (alpha only, id 0x7E)
-    bool wk_now = (!glr_wvtx.empty() && wst >= 0) || !gw_mask.empty();
+    bool wk_now = (!glr_wvtx.empty() && wst >= 0) || !vkr_gw_mask.empty();
     if (!glr_wvtx.empty() && wst >= 0) {
         vkr_state(states[wst]);
         vks.pk.colorMask = VK_COLOR_COMPONENT_A_BIT;
@@ -2790,9 +3380,9 @@ static void vkr_flush_queue() {
         glr_vtx.swap(glr_wvtx); vkr_draw_batch(); glr_wvtx.clear();
         ol_bg[0x7E >> 4] |= (uint16_t)(1u << (0x7E & 15));
     }
-    if (!gw_mask.empty()) {
+    if (!vkr_gw_mask.empty()) {
         int cst = -1;
-        for (const GwMask& m : gw_mask) {
+        for (const VkGwMask& m : vkr_gw_mask) {
             if (m.st != cst) {
                 vkr_state(states[m.st]); cst = m.st;
                 vks.pk.colorMask = VK_COLOR_COMPONENT_A_BIT;
@@ -2800,14 +3390,15 @@ static void vkr_flush_queue() {
                 vks.uFull.st_on = 1; vks.uFull.st_ref = 126.0f / 255.0f;
                 vks.liteOk = false; vks.litecOk = false;
             }
-            vkr_issue_ge_draw(true, nullptr, 0, m.ib, m.ni, false, false);
+            vkr_issue_ge_draw(true, nullptr, 0, m.ib, m.ni, false, false, false, m.hgr);
         }
         ol_bg[0x7E >> 4] |= (uint16_t)(1u << (0x7E & 15));
-        gw_mask.clear();
+        vkr_gw_mask.clear();
     }
     if (wk_now && patch_water_mask_keep.val && glr_current && glr_current->width >= mainw) vkr_wk_save(glr_current);
     glr_wvtx.clear();
     gv_vtx.clear(); gv_idx.clear(); gv_x.clear(); gv_agv.clear();
+    gr_fq_clear();
 }
 
 // ---- Readbacks, blank, twin, report, present ----

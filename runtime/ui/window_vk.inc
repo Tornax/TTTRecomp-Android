@@ -45,6 +45,13 @@ static void vk_win_upload_bgra_pm(uint32_t* texId, const uint32_t* bgra, int w, 
     vk_tex_upload(vk_rec_win(), *texId, 0, 0, 0, w, h, pm.data(), w, false, true);
 }
 
+static bool opt_vk_pres_on() {
+    static int abv = -1, v = -1;
+    if (abv < 0) { const char* e = getenv("TTT_AB"); abv = e && *e ? 1 : 0; }
+    if (v < 0 || abv) { const char* e = getenv("TTT_VK_OPT_PRES"); v = e && *e ? atoi(e) : 1; }
+    return v > 0;
+}
+
 // Present a game frame texture (or software canvas) onto the current swapchain / headless render pass.
 static void vk_pres_draw(uint32_t texId, int tw, int th, float su, float sv,
                          int dx, int dy, int dw, int dh, int cw, int ch,
@@ -63,23 +70,43 @@ static void vk_pres_draw(uint32_t texId, int tw, int th, float su, float sv,
     vk_ensure_pass_swap(rec);
     if (!rec.inPass) return;
 
-    VkUboPres u{};
-    u.esc_uv[0] = su; u.esc_uv[1] = sv;
-    u.tam_tex[0] = (float)std::max(1, tw); u.tam_tex[1] = (float)std::max(1, th);
-    u.razon[0] = su * u.tam_tex[0] * tramo1 / (float)dw;
-    u.razon[1] = sv * u.tam_tex[1] / (float)dh;
-    u.tramo[0] = tramo0; u.tramo[1] = tramo1;
-    u.nitidez = sharp;
-    u.velo = veil;
-    u.modo = filtroModo;
-    u.bgr = bgr ? 1 : 0;
+    float ftw = (float)std::max(1, tw), fth = (float)std::max(1, th);
+    float rx = su * ftw * tramo1 / (float)dw;
+    float ry = sv * fth / (float)dh;
 
+    VkProgId prog = VKP_PRES;
     VkBuffer uboBuf = VK_NULL_HANDLE;
     uint32_t uboOff = 0;
-    if (!vk_upload_ubo(rec, &u, sizeof(u), &uboBuf, &uboOff)) return;
+    size_t uboSz = 0;
+
+    bool fastOk = opt_vk_pres_on() && veil <= 0.0f && !bgr && (filtroModo < 2 || (rx <= 1.25f && ry <= 1.25f));
+    if (fastOk) {
+        prog = (filtroModo < 2) ? VKP_PRES_BIL : (sharp > 0.0f ? VKP_PRES_CR1 : VKP_PRES_CR0);
+        VkUboPresFast uf{};
+        uf.tc_off[0] = tramo0 * su * ftw; uf.tc_off[1] = 0.0f;
+        uf.tc_scale[0] = tramo1 * su * ftw; uf.tc_scale[1] = sv * fth;
+        uf.inv_tex[0] = 1.0f / ftw; uf.inv_tex[1] = 1.0f / fth;
+        uf.tc_max[0] = su * ftw - 0.5f; uf.tc_max[1] = sv * fth - 0.5f;
+        uf.sharp_d[0] = std::max(rx, 1.0f); uf.sharp_d[1] = std::max(ry, 1.0f);
+        uf.nitidez = sharp;
+        uboSz = sizeof(uf);
+        if (!vk_upload_ubo(rec, &uf, uboSz, &uboBuf, &uboOff)) return;
+    } else {
+        VkUboPres u{};
+        u.esc_uv[0] = su; u.esc_uv[1] = sv;
+        u.tam_tex[0] = ftw; u.tam_tex[1] = fth;
+        u.razon[0] = rx; u.razon[1] = ry;
+        u.tramo[0] = tramo0; u.tramo[1] = tramo1;
+        u.nitidez = sharp;
+        u.velo = veil;
+        u.modo = filtroModo;
+        u.bgr = bgr ? 1 : 0;
+        uboSz = sizeof(u);
+        if (!vk_upload_ubo(rec, &u, uboSz, &uboBuf, &uboOff)) return;
+    }
 
     VkPipeKey pk{};
-    pk.prog = VKP_PRES;
+    pk.prog = (uint16_t)prog;
     pk.vtxType = VKV_NONE;
     pk.topology = 0;
     pk.colorFmt = (uint8_t)rec.curColFmtId;
@@ -88,19 +115,19 @@ static void vk_pres_draw(uint32_t texId, int tw, int th, float su, float sv,
     pk.colorMask = 0xF;
     pk.blendEn = 0;
 
-    VkPipeline pipe = vk_pipe_get(pk, rec.curRp);
+    VkPipeline pipe = vk_pipe_get_rec(rec, pk, rec.curRp);
     if (!pipe) return;
     VkCommandBuffer cmd = rec.slots[rec.slotIdx].cmd;
     if (rec.curPipe != pipe) {
         vkf::vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
         rec.curPipe = pipe;
-        rec.curProg = VKP_PRES;
+        rec.curProg = (uint16_t)prog;
     }
-    vk_desc_bind(rec, VKP_PRES, &texId, 1, sizeof(u), uboOff, uboBuf);
+    vk_desc_bind(rec, prog, &texId, 1, uboSz, uboOff, uboBuf);
     int sx = std::max(0, dx), sy = std::max(0, dy);
     int sw = std::min(cw, dx + dw) - sx, sh = std::min(ch, dy + dh) - sy;
     if (sw < 1 || sh < 1) return;
-    vk_bind_dyn_state(cmd, (float)dx, (float)dy, (float)dw, (float)dh, sx, sy, sw, sh);
+    vk_bind_dyn_state_rec(rec, (float)dx, (float)dy, (float)dw, (float)dh, sx, sy, sw, sh);
     vkf::vkCmdDraw(cmd, 3, 1, 0, 0);
 }
 
