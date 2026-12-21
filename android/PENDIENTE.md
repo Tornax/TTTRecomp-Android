@@ -1,7 +1,20 @@
 # Pendiente (lista para retomar)
 
-Actualizado: 2026-12-10. Rama `android-port`: commits locales (sin push desde la fase 6). Detalle de cada tema en `PLAN_HILO_GE.md`, `NOTAS.md` y
+Actualizado: 2026-12-21. Ramas `android-port` (OpenGL) y `android-vulkan` (la que se compila), las dos en el fork. Detalle de cada tema en `PLAN_HILO_GE.md`, `NOTAS.md` y
 `ROADMAP_ANDROID.md`. Orden sugerido de arriba abajo.
+
+## 000000000. Merge con upstream 133f922 (2026-12-21)
+
+Diez commits de upstream: Power Impact con animaciones y cámara de Sparking Zero, personajes nuevos de mods, voz al elegir
+personaje, arreglos de PD y CMAN de técnicas. Un solo conflicto (`gpu.cpp`, `psp_gpu_fig_body`). Merge en `android-port`
+(c4d5545) y de ahí a `android-vulkan` (fb6e377).
+- `recomp.txt` cambia: hay que repetir `recompiler/generator.py` (salen distintos `f_12`, `f_15` y `f_23`).
+- Datos: cambian `games/` y el selector de modos de `menu_multiplayer` (`assets/`). Ya copiados a `/sdcard/TTTRecomp`.
+- Probado en Termux con el driver del teléfono (`--benchmark`, x4): Vulkan y OpenGL a 60 fps, sin errores en el registro.
+  Trabajo por cuadro 4,0-5,1 ms antes y 4,3-6,0 después (Vulkan, 2 y 3 pasadas, algunas con otra carga a la vez): dentro
+  del ruido, no demuestra ni mejora ni pérdida.
+- `android-port` solo se ha comprobado con `-fsyntax-only`.
+- [ ] Teléfono: Power Impact, Batalla PD y voz al elegir personaje no se han jugado.
 
 ## 00000000. Vulkan revisado + preajustes gráficos (2026-12-10)
 
