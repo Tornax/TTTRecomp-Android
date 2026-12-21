@@ -41,7 +41,7 @@ static int sc_slot(uint32_t ent) {   // fighter marker of a scene model: its sid
 }
 static int sc_lip_sys(uint32_t ent) {
     if (!sc_on) return -1;
-    for (int k = 0; k < SC_N; k++) if (sc_s[k].mem == sm_voice_k && sc_s[k].cur.obj >= 0 && cv_objp(sc_s[k].cur.obj) == ent) return sc_s[k].cur.sys;
+    for (int k = 0; k < SC_N; k++) if ((sc_s[k].mem == sm_voice_k || k < sc_lay) && sc_s[k].cur.obj >= 0 && cv_objp(sc_s[k].cur.obj) == ent) return sc_s[k].cur.sys;
     return -1;
 }
 static bool sc_lv1(uint32_t ent) {

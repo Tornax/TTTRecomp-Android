@@ -3,7 +3,9 @@
 // 0x0E -> 0x11 -> 0x1D, survival's): the gate 0x088581F8 opens it while the KO'd team has a living bench member, which the port
 // writes into the team's reserve slot (member + 2: entry +0xC, variant +0x80, gauge +0x5C, copied by state 0x1D to the fighter).
 // Bench: BT3 1:1, +100 life (up to the bar it is in) and +1000 ki per second. Members from the select (select_menu.inc sm_pd_publish)
-struct PdMem { uint32_t ch, co, g[21]; bool dead, gone; };   // gone: absorbed by a fusion (not listed on the bench)
+#include <thread>
+#include <chrono>
+struct PdMem { uint32_t ch, co, g[21]; bool dead, gone, l1 = false, dk = false; uint8_t dl = 0; };   // dl: costume chosen in the select (0 normal, 1 / 2 damaged), l1: level 1 textures on, dk: level 2 model checked   // gone: absorbed by a fusion (not listed on the bench)
 struct PdTeam { int n, act, pend, sec, sw_to, sw_st, sw_n, gauge, rate, tgt, flip, flip_n, fzc, fzk, fzcls, fzcpu, fzm, fzmi, fzoch, fzoco, fzfl_n; float fzt; uint32_t fzog[21], fzfl_vb; PdMem m[5]; uint32_t f; };   // fzm: member holding a Metamoru fusion, fzt: its time left on the bench   // fzc: bench member of the fusion being set up, fzk: fused Metamoru partner   // tgt: BT3 switch target (+0x9A0); flip: last candidate move (-1 prev, 1 next), flip_n counts them for the HUD
 static PdTeam pd_t[2];
 static bool pd_live = false, pd_init[2];
@@ -40,6 +42,7 @@ static bool pd_mode_ok() { uint32_t md = psp_l32(0x08B48A28u); return md != 3 &&
 static bool pd_net_on() { return pd_nroom && psp_l32(0x08B48A28u) == 11; }
 static int pd_sel_n[2] = {0, 0}, pd_sel_m0[2] = {-1, -1}, pd_sel_mi[2][5] = {{-1, -1, -1, -1, -1}, {-1, -1, -1, -1, -1}};   // mi: select menu number of each member (HUD faces)
 static uint32_t pd_sel_ch[2][4], pd_sel_co[2][4];
+static int pd_sel_dmg[2][5];
 static int pd_bench_cfg(int t, uint32_t* ch, uint32_t* co) {
     int n = std::min(std::max(pd_sel_n[t], 0), 4);
     for (int i = 0; i < n; i++) { ch[i] = pd_sel_ch[t][i]; co[i] = pd_sel_co[t][i]; }
@@ -87,7 +90,7 @@ static void pd_start(int t, uint32_t f) {
     T.n = 1 + nb; T.act = 0; T.pend = -1; T.sec = 0; T.f = f; T.sw_to = -1; T.sw_st = 0; T.gauge = 0; T.tgt = 1; T.flip = 0; T.flip_n = 0; T.fzc = T.fzk = -1; T.fzcpu = 0; T.fzm = T.fzmi = -1; T.fzt = -1; T.fzfl_n = 0;
     T.rate = pd_rate(f, 100000 / (20 * 30));
     if (pd_ability(f, 0x1B)) T.gauge = 100000;
-    T.m[0].ch = psp_l32(mb + 0xC); T.m[0].co = psp_l32(mb + 0x10); T.m[0].dead = false;
+    T.m[0].ch = psp_l32(mb + 0xC); T.m[0].co = psp_l32(mb + 0x10); T.m[0].dead = false; T.m[0].l1 = false; T.m[0].dk = true; T.m[0].dl = 0;
     for (int k = 0; k < 21; k++) T.m[0].g[k] = psp_l32(f + 0x1A34 + 4 * k);
     char s[256];
     int o = snprintf(s, sizeof(s), "pd: equipo %d (modo %u, barra %.1f s) miembro 0 = %u/%u (seleccion %d) vida %d/%d ki %d/%d", t, psp_l32(0x08B48A28u), 100000.0f / (T.rate * 30.0f), T.m[0].ch, T.m[0].co, pd_sel_m0[t],
@@ -97,7 +100,7 @@ static void pd_start(int t, uint32_t f) {
         memcpy(M.g, T.m[0].g, sizeof(M.g));
         uint32_t lf, kx;
         pd_rec(ch[i], &lf, &kx);
-        M.ch = ch[i]; M.co = co[i]; M.dead = M.gone = false;
+        M.ch = ch[i]; M.co = co[i]; M.dead = M.gone = false; M.l1 = M.dk = false; M.dl = pd_nroom ? 0 : (uint8_t)std::min(std::max(pd_sel_dmg[t][1 + i], 0), 2);
         if ((int)lf > 0) { M.g[0] = M.g[1] = lf; }
         else { M.g[0] = M.g[1]; }
         if ((int)kx > 0) M.g[3] = std::min(kx, M.g[4]);   // record +4 = starting ki (the maximum stays the fighter's)
@@ -133,7 +136,7 @@ static void pd_reserve(int t, uint32_t f, int k) {
     uint32_t base = psp_l32(f + 0x9D0), idx = psp_l32(f + 8), a = base + 0xA8u * idx, r = base + 0xA8u * (idx + 2);
     for (uint32_t o = 0xC; o < 0xA8; o += 4) psp_s32(r + o, psp_l32(a + o));
     psp_s32(r + 0xC, M.ch); psp_s32(r + 0x10, M.co);
-    psp_s8(r + 0x80, 0); psp_s8(r + 0x84, 0);
+    psp_s8(r + 0x80, (uint8_t)(M.g[9] & 0xFF)); psp_s8(r + 0x84, 0);
     for (int i = 0; i < 21; i++) psp_s32(r + 0x5C + 4 * i, M.g[i]);
 }
 static void pd_reset() {
@@ -753,5 +756,35 @@ static bool pd_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
         return true;
     }
     if (dir == 0x088581F8u) { pd_gate(c, orig); return true; }
+    if (dir == 0x089982C4u) {   // team defeated test: the game lets the gate save only team 1 (survival's rivals); PD asks the bench for both
+        int t = (int)c.r[4];
+        orig(c);
+        if (c.r[2] && t >= 0 && t < 2 && pd_has_bench(t)) {
+            c.r[2] = 0;
+            static int logs = 0;
+            if (logs++ < 4) printf("pd: equipo %d derrotado para el juego con banca viva: el combate sigue\n", t);
+        } else if (c.r[2] && t >= 0 && t < 2 && pd_live && pd_init[t] && pd_t[t].n > 1) {
+            static int logs = 0;
+            if (logs++ < 6) {
+                const PdTeam& T = pd_t[t];
+                printf("pd: equipo %d derrotado (ra 0x%08X): %d miembros, activo %d, relevo %d, cambio %d, fusion %d |", t, c.r[31] - 8, T.n, T.act, T.pend, T.sw_to, T.fzk);
+                for (int i = 0; i < T.n; i++) printf(" %d: %u vida %d%s%s", i, T.m[i].ch, (int)T.m[i].g[0], T.m[i].dead ? " caido" : "", T.m[i].gone ? " fuera" : "");
+                printf("\n"); fflush(stdout);
+            }
+        }
+        return true;
+    }
+    if (dir == 0x08A5DDE0u) {   // the game's abort(): the call chain once, then the thread stops (it would loop _exit for ever)
+        printf("aborto del juego: ra 0x%08X, sp 0x%08X, pd %d, escena %u, llamadas:", c.r[31] - 8, c.r[29], pd_live ? 1 : 0, psp_l32(0x08B48A28u));
+        int n = 0;
+        for (uint32_t a = c.r[29]; n < 32 && a < c.r[29] + 0xC00u && guest_ptr(a); a += 4) {
+            uint32_t w = psp_l32(a);
+            if (w < 0x08804008u || w >= 0x08B40000u || (w & 3) || !guest_ptr(w - 8)) continue;
+            uint32_t op = psp_l32(w - 8);
+            if ((op >> 26) == 3 || ((op >> 26) == 0 && (op & 0x3F) == 9)) { printf(" 0x%08X", w - 8); n++; }
+        }
+        printf("\n"); fflush(stdout);
+        for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
     return false;
 }

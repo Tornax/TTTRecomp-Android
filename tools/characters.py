@@ -397,10 +397,10 @@ def exacto(base, abierto):
 
 
 # pak del manifiesto dentro de un mod: se abre como en assets si assets lo tiene abierto y el resultado es exacto
-def abrir_pak_mod(raiz, rel, ent, base, ctx):
+def abrir_pak_mod(raiz, rel, ent, base, ctx, nuevo=False):
     ruta = os.path.join(raiz, rel)
     carpeta_base = os.path.join(base, ent[:-4])
-    if not os.path.isdir(carpeta_base):
+    if not nuevo and not os.path.isdir(carpeta_base):
         return 0, []
     with open(ruta, 'rb') as f:
         d = f.read()
@@ -416,8 +416,10 @@ def abrir_pak_mod(raiz, rel, ent, base, ctx):
         borrar(tmp)
         return 0, [rel + ' no se pudo abrir']
     _, problemas = ap.abrir_anidados(tmp, ent, ctx)
+    if nuevo:
+        problemas = [x.replace(ent, rel) for x in problemas]
     ap.abrir_tex_pendientes(tmp)
-    if not exacto(carpeta_base, tmp):
+    if not nuevo and not exacto(carpeta_base, tmp):
         borrar(tmp)
         return 0, [rel + ' queda como .pak: sus partes no coinciden con las de assets']
     if os.path.isdir(os.path.join(carpeta, '1_p_dmg')):   # damaged costume of this colour: kept next to the opened pak
@@ -507,6 +509,20 @@ def fijar_tamanos(raiz, nuevos, tamanos):
 
 
 # carpetas (relativas a Packfile) de los archivos que cambiaron: solo ahi hay trabajo
+# pak of a new character (no manifest entry): opened with the names of the same pak of an original character
+def donante(assets, rel):
+    x = os.path.basename(rel).lower()
+    k = re.match(r'color_(\d+)\.pak$', x)
+    if not rel.lower().startswith('characters/') or not (k or x == 'sfx.pak'):
+        return None
+    filas = leer_lista('LISTA_CHARS_TTT.txt')
+    if not filas:
+        return None
+    i = filas[0][1][0] + (min(int(k.group(1)), 4) - 1 if k else 4)
+    e = manifiesto(assets).get(i)
+    return os.path.dirname(e) + '/' + x if e else None
+
+
 def zonas_de(raiz, lista):
     zonas = set()
     for linea in open(lista, encoding='utf-8'):
@@ -545,10 +561,13 @@ def normalizar_mod(assets, mod, solo=None):
     avisos = []
     for rel in archivos_en(raiz, zonas):
         ent = ents.get(rel.lower())
+        nuevo = not ent
+        if nuevo:
+            ent = donante(assets, rel)
         if not ent:
             continue
         if ent.lower().endswith('.pak'):
-            n, p = abrir_pak_mod(raiz, rel, ent, base, ctx)
+            n, p = abrir_pak_mod(raiz, rel, ent, base, ctx, nuevo)
             paks += n
             avisos += p
         elif ent.lower().endswith('.txt1') and os.path.isdir(os.path.join(base, ent)):

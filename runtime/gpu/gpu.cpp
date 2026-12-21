@@ -8886,7 +8886,10 @@ void psp_gpu_fig_time(int native, uint64_t cyc) {
     if (native > 0) { nf_n[0]++; nf_n[4] += cyc; } else { nf_n[5] += native == 0; nf_n[7] += cyc; }
     nf_report();
 }
+uint32_t psp_c6_ent = 0; int psp_c6_calls = 0; uint32_t psp_sup_ent = 0; int psp_sup_calls = 0;   // TTT_C6_LOG: body submissions of the class 6 model object
 int psp_gpu_fig_body(uint32_t pc0, uint32_t stop, uint32_t* gbase, uint32_t* words, uint32_t ent) {
+    if (ent && ent == psp_c6_ent) psp_c6_calls++;
+    if (ent && ent == psp_sup_ent) psp_sup_calls++;
 #if TTT_HAS_GL   // upstream: _WIN32 (GL path: also SDL here)
     if (nf_mode() <= 0) return 0;
     static int lg = -1;

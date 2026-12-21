@@ -470,14 +470,19 @@ static int pwc_t = 0;
 static float pwc_side = 0.0f;
 static bool pwc_on = false;
 static bool pwc_arm = false;
+static int pwc_t0 = -1;
+static const float PW_SEP = 20.4f;   // root separation the power_in / power_loop animations were made for
+static uint32_t pw_opp[4], pw_own = 0;
+static float pw_mid[2], pw_dir[2];
+static bool pw_midok = false;
 static uint32_t pwf_v[4][8];   // pose at the start of the struggle: position +0x40..+0x48, facing +0x50..+0x58, direction +0xD0 / +0xD4
 static const uint32_t PWF_OFF[8] = {0x40, 0x44, 0x48, 0x50, 0x54, 0x58, 0xD0, 0xD4};
 // rush clash struggle (action 0x109, Power Impact included): the mash button is Triangle, as in the beam clash, instead of Circle
 static void pw_button(uint32_t cb, uint32_t k) {
     if (psp_l32(cb + 0x984) != 0x109u || psp_l8(cb + 0x1690)) return;
     // input condition 0x33 reads +0x780 bit 0x2000000, raised by a press of any face button; pressed word +0x778: Triangle
-    // 0x10900004, Circle 0x04100001 (measured s206)
-    uint32_t tri = psp_l32(cb + 0x778) & 0x10900004u, w = psp_l32(cb + 0x780);
+    // 0x10900004, Circle 0x04100001 (measured s206): 0x100000 comes with both, so only Triangle's own bits count
+    uint32_t tri = psp_l32(cb + 0x778) & SP_TRI, w = psp_l32(cb + 0x780);
     if (!tri) psp_s32(cb + 0x780, w & ~0x2000000u);
     static int blogs = 0;
     if (tri && blogs < 12) { blogs++; printf("power: lado %u pulsa triangulo en el forcejeo (marcador %d)\n", k, (int)psp_l32(cb + 0xB64)); }
@@ -497,9 +502,25 @@ static void pw_throw(Ctx& c, void (*orig)(Ctx&)) {
     if (pw_logs < 40) { pw_logs++; printf("power: tick %u, agarre del lado %u contra %u que tambien agarra (ataque 0x%X, por la espalda %u)\n", pw_tk, ka, kb, id, behind); }
     if (id != 0x55u || behind) { orig(c); return; }
     pw_flag(a, 0x85); pw_flag(b, 0x85);
-    pwc_arm = true;
+    pwc_arm = true; pwc_t0 = -1; pw_midok = false; pw_opp[ka] = b; pw_opp[kb] = a;
     pw_st[ka] = pw_st[kb] = 1; pw_wait[ka] = pw_wait[kb] = 0; pw_win[ka] = pw_win[kb] = false; pw_inph[ka] = pw_inph[kb] = true;
     c.r[2] = 1;
+}
+static void pw_place(uint32_t cb, uint32_t k) {
+    uint32_t o = pw_opp[k];
+    if (!guest_ptr(o)) return;
+    FReg x, z, ox, oz; x.u = pwf_v[k][0]; z.u = pwf_v[k][2]; ox.u = psp_l32(o + 0x40); oz.u = psp_l32(o + 0x48);
+    if (!pw_midok) {
+        float dx = ox.f - x.f, dz = oz.f - z.f, l = sqrtf(dx * dx + dz * dz);
+        if (l < 0.01f) return;
+        pw_mid[0] = (x.f + ox.f) * 0.5f; pw_mid[1] = (z.f + oz.f) * 0.5f; pw_dir[0] = dx / l; pw_dir[1] = dz / l; pw_own = k; pw_midok = true;
+        printf("power: tick %u, lado %u entra al forcejeo, separacion %.2f -> %.2f\n", pw_tk, k, l, PW_SEP);
+    }
+    float sg = k == pw_own ? -0.5f : 0.5f;
+    x.f = pw_mid[0] + pw_dir[0] * PW_SEP * sg; z.f = pw_mid[1] + pw_dir[1] * PW_SEP * sg;
+    pwf_v[k][0] = x.u; pwf_v[k][2] = z.u;
+    psp_s32(cb + 0x40, x.u); psp_s32(cb + 0x48, z.u);
+    if (pwc_t0 < 0) pwc_t0 = pwc_on ? pwc_t : 0;
 }
 static void pw_tick(Ctx& c, uint32_t cb, uint32_t k) {
     uint32_t a = psp_l32(cb + 0x984), an = psp_l32(cb + 0x9B0);
@@ -510,7 +531,7 @@ static void pw_tick(Ctx& c, uint32_t cb, uint32_t k) {
     if (pw_st[k] && a != pw_last[k] && pw_logs < 40) { pw_logs++; printf("power: lado %u accion 0x%X -> 0x%X (anim 0x%X, estado %d)\n", k, pw_last[k], a, an, pw_st[k]); }
     pw_last[k] = a;
     if (pw_st[k] == 1) {
-        if (a == 0x109u) { pw_st[k] = 2; for (int i = 0; i < 8; i++) pwf_v[k][i] = psp_l32(cb + PWF_OFF[i]); }
+        if (a == 0x109u) { pw_st[k] = 2; for (int i = 0; i < 8; i++) pwf_v[k][i] = psp_l32(cb + PWF_OFF[i]); pw_place(cb, k); }
         else if (++pw_wait[k] > 30) { pw_st[k] = 0; if (pw_logs < 40) { pw_logs++; printf("power: lado %u no entro al forcejeo (accion 0x%X, bloqueo %u)\n", k, a, psp_l8(cb + 0x9AC)); } }
     } else if (pw_st[k] == 2) {
         uint32_t ent = entity_of(cb);

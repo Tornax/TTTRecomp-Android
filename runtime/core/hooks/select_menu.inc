@@ -186,6 +186,7 @@ static bool sm_new() { int s = sm_style(); return s == 1 || s == 2; }   // 1 BT3
 struct MzRow { int kind, idx; };   // rules tab: 0 time, 1 senzu (team), 2 team header, 3 CPU level (index)
 struct MzState { bool on = false, done = false, train = false; int tab = 1, cur[3] = {}, top[3] = {}, song = 0, tsel = 0, sz[2] = {}, ncpu = 0, crow[4] = {}, cteam[4] = {}, cnum[4] = {}, lv[4] = {}, lock = 0, pm = -1, tdir = 0, adir = 0; float t0 = 0, mt = -99, tt = -99, at = -99, nt = -99, xt = -1, ftop[3] = {}; std::vector<int> cells; std::vector<std::vector<int>> vars; std::vector<int> vsel; std::vector<MzRow> rules; };
 static MzState mz;
+static bool sm_gen_host() { return sm.on && !mz.on && !mp.vis && !sn.on; }   // characters of the BT3 / Sparking select, not in a net room
 struct McState { int k = -1, lock = 0, kd = 0, top = 0; uint32_t gv = 0; float t0 = 0, kt = -99, mt = -99, ht = -1, ftop = 0, go = -1; bool rel = false, all = false, glow = false, d3 = false; };   // go: Start held, the battle loads   // Sparking character select: k = the active slot
 static McState mc;
 static int mz_map() { int k = mz.cur[1]; return k < (int)mz.cells.size() ? mz.vars[(size_t)k][(size_t)mz.vsel[(size_t)k]] : 0; }
@@ -213,6 +214,7 @@ static bool sm_open(int pos) {
     int m = sm_cell(pos).ids[0];
     uint32_t s = psp_l32(0x08A7F708u);
     if (m == RO_RANDOM || !sm_gp(s)) return true;
+    if (int f = ro_force(m)) return f > 0;   // a new character: Unlocked in the mod creator (on or off)
     return (psp_l32(s + 0x184 + (m >> 5) * 4) >> (m & 31)) & 1;
 }
 static int sm_ncol(int menu) {
@@ -334,9 +336,11 @@ static void sm_back_out(Ctx& c) {
 static bool sm_forms(const SmSide& d) { const RosterCell& cl = sm_cell(d.pos); return d.st >= SM_FORM && cl.n > 1 && !sm_random(d.pos); }
 static void sm_sel_voice(int k, int ost) {   // item 79: the character's voice when his colour opens, as the original
     const SmSide& d = sm.s[k];
-    if (d.st != SM_COLOR || ost >= SM_COLOR) return;
-    const RosterCell& cl = sm_cell(d.pos);
-    int sy = s3d_sys_of_menu(cl.ids[d.form < cl.n ? d.form : 0]);
+    if ((d.st != SM_COLOR && d.st != SM_DONE) || ost >= SM_COLOR) return;   // also Start on the grid or the form (straight to done)
+    bool rd = sm_random(d.pos) && d.rp >= 0;
+    if (sm_random(d.pos) && !rd) return;
+    const RosterCell& cl = sm_cell(rd ? d.rp : d.pos);
+    int f = rd ? d.rf : d.form, sy = s3d_sys_of_menu(cl.ids[f < cl.n ? f : 0]);
     if (sy >= 0) { sv_req = sy; sm_voice_k = k; }
 }
 static void mc_input(Ctx& c);
@@ -595,6 +599,7 @@ static void sm_pd_publish(Ctx& c) {   // the bench for pd_battle.inc; the game's
             int f = rd ? m.rf : m.form;
             int sys = s3d_sys_of_menu(cl.ids[f < cl.n ? f : 0]), col = rd ? 0 : m.col;
             pd_sel_mi[t][i] = cl.ids[f < cl.n ? f : 0];
+            pd_sel_dmg[t][i] = rd ? 0 : m.dmg;
             if (i) { pd_sel_ch[t][i - 1] = (uint32_t)(sys < 0 ? 0 : sys); pd_sel_co[t][i - 1] = (uint32_t)col; }
             else pd_sel_m0[t] = sys;
             if (o < (int)sizeof b - 24) o += snprintf(b + o, sizeof b - o, "%s%d/%d", i ? ", " : t ? " ; " : " ", sys, col);
@@ -1493,6 +1498,19 @@ static bool sn_all_out(uint32_t w) {   // every human row's cursor left for the 
     }
     return n > 0;
 }
+// original select: Start on the grid (state 1) or the form (2) takes the fighter without opening the colour: his voice (item 79)
+static void sm_orig(Ctx& c, void (*orig)(Ctx&)) {
+    uint32_t o = c.r[4], w = psp_l32(o + 0x12C);
+    int st = (int)psp_l32(o + 0x78), nx = (int)psp_l32(o + 0x7C), f = (int)psp_l32(o + 0x88), p = (int)psp_l32(o + 0x80);
+    bool sk = (st == 1 || st == 2) && st == nx && p >= 0 && p < 4 && f >= 0 && f < 4 && sm_gp(w) && (psp_l32(0x08B4E990u + 0x58u * (uint32_t)p + 0x30) & 0x1000u);
+    orig(c);
+    if (!sk) return;
+    int n2 = (int)psp_l32(o + 0x7C), f2 = (int)psp_l32(o + 0x88);
+    int s = n2 != st || f2 != f ? s3d_sys_of_menu((int)(psp_l32(psp_l32(o + 0x68) + 0x1B4u + 0x18u * (uint32_t)f + 4) & 0xFF)) : -1;
+    static int logs = 0;
+    if (logs < 12) { logs++; printf("seleccion: Start en el estado %d (siguiente %d, luchador %d -> %d): voz del personaje %d\n", st, n2, f, f2, s); }
+    if (s >= 0) sv_req = s;
+}
 static void sn_cursor(Ctx& c, void (*orig)(Ctx&)) {
     uint32_t o = c.r[4], w = psp_l32(o + 0x12C);
     static uint32_t ao_f = 0xFFFFFFFFu;   // all rows out for 3 frames (a free battle passes one frame through -1 on its way to the stage page)
@@ -1505,13 +1523,13 @@ static void sn_cursor(Ctx& c, void (*orig)(Ctx&)) {
         if (sm.on && sm.w == w && sm_style() == 2) { mc.go = sm_now; mc.gv = psp_l32(0x08A78E14u); mc.d3 = sc_ready(); }
         if (sm.on && sm.w == w) sm.on = false;
     }
-    if (!pl_net()) { if (sn.on && !sn.mdone) sn_end("sin el lockstep del port", w); orig(c); return; }   // after the stage confirm the lockstep ends while the battle loads: the pages stay hidden
+    if (!pl_net()) { if (sn.on && !sn.mdone) sn_end("sin el lockstep del port", w); sm_orig(c, orig); return; }   // after the stage confirm the lockstep ends while the battle loads: the pages stay hidden
     uint32_t drv = sm_cu(w, 0);
     if (o == drv) sn_frame(c, w, drv);
     int r = (int)psp_l32(o + 0x80), st = (int)psp_l32(o + 0x78), nx = (int)psp_l32(o + 0x7C);
     if (sn.on && sn.w == w && st == nx && nx >= 1 && nx <= 4 && r >= 0 && r < 4 && sn.sty[r] != 0) return;   // held: its choice comes by command
     if (sn.on && sn.w == w && st == nx && nx >= 7 && nx <= 11 && r == 0 && (sn.map || sn.sty[0] == 1)) return;   // the host's stage: confirmed by command (sn_stage); BT3 host: his map phase decides
-    orig(c);
+    sm_orig(c, orig);
 }
 static void sn_tick() {   // local, every vblank: the select stopped drawing (battle load) -> its textures go
     if (!sn.on || !sn.drawn) return;
@@ -1557,7 +1575,7 @@ static void sm_cursor(Ctx& c, void (*orig)(Ctx&)) {
         return;
     }
     if (!sm.on && mp_cursor(c)) { if (sm_probe_on()) sm_probe(o); return; }
-    orig(c);
+    sm_orig(c, orig);
     if (sm_probe_on()) sm_probe(o);
     if (sm_gp(w) && !sm.on && o == sm_cu(w, 0)) {
         int rows[2][2], cnt[2];
