@@ -1960,9 +1960,12 @@ static uint32_t tk_cam(uint32_t ent) {   // 0x089AAC48 (event camera 036): the k
 static void psp_wrap_body(uint32_t dir, Ctx& c, void (*orig)(Ctx&));
 // game message boxes (0x08A2EBFC class): progress boxes of the savedata ("... No apagues el sistema PSP") are never opened, so
 // the game's waits on "closed" resolve at once (EBOOT_TTT 23.2); the box text is recorded by the set-messages hook 0x08A2F7CC
-static std::map<uint32_t, uint32_t> box_id;
+// the game frees the boxes and reuses their addresses (the chapter list landed on a freed save box and never opened: story
+// softlock after a chapter), so an entry only counts while the object still has the box's class (vtable at +0x40)
+struct BoxNote { uint32_t id, vt; };
+static std::map<uint32_t, BoxNote> box_id;
 static std::set<uint32_t> box_skip;
-static void box_note(uint32_t box, uint32_t slots) { if (box && slots) box_id[box] = psp_l32(slots + 4); }
+static void box_note(uint32_t box, uint32_t slots) { if (box && slots) box_id[box] = {psp_l32(slots + 4), psp_l32(box + 0x40)}; }
 
 static bool box_progress(const Ctx& c, uint32_t id) {
     uint32_t t = mpm_call(c, 0x0883EE74u, id, 0xFFFFFFFFu);
@@ -1976,15 +1979,21 @@ static bool box_wrap(uint32_t dir, Ctx& c, void (*orig)(Ctx&)) {
     uint32_t box = c.r[4];
     auto it = box_id.find(box);
     if (it == box_id.end()) return false;
+    if (psp_l32(box + 0x40) != it->second.vt) {
+        static int stale = 0;
+        if (stale++ < 30) printf("caja de mensaje: 0x%08X ya es otro objeto, aviso %u olvidado (desde 0x%08X)\n", box, it->second.id, c.r[31] - 8);
+        box_id.erase(it); box_skip.erase(box);
+        return false;
+    }
     if (dir == 0x089D161Cu) {
         if (!box_skip.count(box)) return false;
         box_skip.erase(box);
         return true;
     }
-    if (!box_progress(c, it->second)) { box_skip.erase(box); return false; }
+    if (!box_progress(c, it->second.id)) { box_skip.erase(box); return false; }
     box_skip.insert(box);
     static int logs = 0;
-    if (logs++ < 30) printf("caja de mensaje: aviso de guardado %u omitido (desde 0x%08X)\n", it->second, c.r[31] - 8);
+    if (logs++ < 30) printf("caja de mensaje: aviso de guardado %u omitido (desde 0x%08X)\n", it->second.id, c.r[31] - 8);
     return true;
 }
 

@@ -1,7 +1,22 @@
 # Pendiente (lista para retomar)
 
-Actualizado: 2026-12-21. Ramas `android-port` (OpenGL) y `android-vulkan` (la que se compila), las dos en el fork. Detalle de cada tema en `PLAN_HILO_GE.md`, `NOTAS.md` y
+Actualizado: 2026-12-23. Ramas `android-port` (OpenGL) y `android-vulkan` (la que se compila), las dos en el fork. Detalle de cada tema en `PLAN_HILO_GE.md`, `NOTAS.md` y
 `ROADMAP_ANDROID.md`. Orden sugerido de arriba abajo.
+
+## 0000000000. Bloqueo del modo historia (2026-12-23)
+
+- Capítulo 3 (y toda selección de compañero de la historia): «Confirm Character» se quedaba en «No». El campo sigue
+  actualizándose debajo, `psp_input_context` daba «historia» y las flechas del teclado y el stick no llegaban al menú (la
+  cruceta del mando sí). Sondas nuevas en `recomp.txt` (4 estados de la pantalla) y `psp_story_select_vb`: contexto «menús».
+- `analyzer.py`: 7 funciones del overlay 13933 no se traducían (van detrás de un bucle infinito `b .`). `08A88114` se llama
+  en los capítulos 1 a 3; las que guardan el estado de un personaje antes de un combate no se han visto fallar jugando.
+- Hay que repetir `analyzer.py` y `generator.py`. Capítulos 1 (binario viejo), 2 y 3 (con arreglo) completados en Termux.
+- Al acabar un capítulo, «Caminante Dragón» se quedaba sin lista: `box_id` (avisos de guardado omitidos) recordaba direcciones
+  de cajas ya destruidas y la lista nueva caía en una. Ahora se compara la clase del objeto (+0x40). Con el fallo, los
+  finales de los capítulos 2 y 3 en Termux también se habían quedado ahí; con el arreglo, el 2 vuelve a la lista.
+- Volver del segundo plano cerraba el juego con Vulkan: SDL manda `SDL_RENDER_DEVICE_RESET` porque no hay contexto GL. Se
+  ignora si `vk_ready()`. Probado en Termux repitiendo los eventos; con OpenGL sigue parando si se pierde el contexto.
+- [x] Teléfono: APK probada por el usuario. [ ] Capítulos 4 a 31 sin recorrer. [x] Pasado al repo RPG (merge).
 
 ## 000000000. Merge con upstream 133f922 (2026-12-21)
 

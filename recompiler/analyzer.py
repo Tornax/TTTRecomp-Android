@@ -69,12 +69,14 @@ def barrer_jal(img):
 
 
 def es_entrada(img, va):
-    # prologo, o instruccion que sigue al final de la funcion anterior (jr $ra / j + hueco de retardo)
+    # prologo, o instruccion que sigue al final de la funcion anterior (jr $ra / j / bucle infinito 'b .' + hueco de retardo)
     if es_prologo(img, va):
         return True
     w = img.u32(va - 8)
     if w is None:
         return False
+    if w == 0x1000FFFF:   # 'b .' closes the functions that end in a noreturn call
+        return True
     ins = mips.decode(w, va - 8)
     return ins is not None and ((ins.name == 'jr' and ins.rs == 31) or ins.name == 'j')
 

@@ -1024,7 +1024,9 @@ static bool eventos() {
         }
         // Android restores the window's context after the pause; when the driver lost it SDL makes a new one that does not
         // share anything with the game's contexts (textures, buffers): nothing drawn would show, so say it and stop cleanly
+        // (with Vulkan there is no GL context to restore: SDL sends it on every return and vk_surface_resume already did the job)
         case SDL_RENDER_DEVICE_RESET:
+            if (vk_ready()) break;
             printf("ciclo: el driver perdio el contexto GL al volver; hay que reiniciar el juego\n"); fflush(stdout);
             abierta = false;
             break;

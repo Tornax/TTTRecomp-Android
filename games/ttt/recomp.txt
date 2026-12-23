@@ -146,6 +146,7 @@
 [probes]
 0x08831F68 0x088320CC 0x08832530 0x08832DC4 0x08834574 0x08835E10  # font engine strings (TTT_TEXT_LOG)
 0x08AADCF8  # story field update: story menus context
+0x08AC2150 0x08AC513C 0x08AC2AC4 0x08AC2CBC  # story character select states (enter, choose, confirm, undo): the field keeps updating under it
 0x08831FCC 0x08832600 0x08832E04 0x08833E70 0x088345BC 0x088356C8 0x08835E70 0x088366C4  # glyph metric table sites (command combos)
 
 # result of these instructions replaced right after they run (psp_after)

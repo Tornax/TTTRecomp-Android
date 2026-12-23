@@ -42,7 +42,7 @@ static uint32_t battle_tick = 0;
 static uint32_t battle_frame = 0xFFFFFF00u;
 static bool battle_active() { return psp_l32(0x08A78E14u) - battle_frame <= 2u; }
 // input context for the action layer: 1 battle, 2 story field (overlay 13933_366D outside battle), 0 menus
-extern uint32_t psp_story_field_vb;
+extern uint32_t psp_story_field_vb, psp_story_select_vb;
 static uint32_t walker_vb = 0xFFFFFF00u, anim_vb = 0xFFFFFF00u;
 static bool guest_ptr(uint32_t p) { return p >= 0x08800000u && p < 0x10000000u; }
 // clash events (beam, rush and the others of the manager 0x0893BD50): its state word is not 0
@@ -191,8 +191,9 @@ int psp_input_context() {
     static int last = -2;
     if (b != last) { last = b; printf("input: banco activo %s\n", b >= 0 ? BANKS[b].nombre : "ninguno"); }
     if (b < 0 || BANKS[b].indice != 13932) return 0;
-    // story menus (pause, dragon walker, character select): no animation events or no field update
-    return patch_story_menus.val && (vb - anim_vb > 20u || vb - psp_story_field_vb > 20u) ? 0 : 2;
+    // story menus (pause, dragon walker): no animation events or no field update. The character select keeps both running
+    // under it: without its own check the arrows never reach it and "Confirm Character" cannot leave "No"
+    return patch_story_menus.val && (vb - psp_story_select_vb <= 8u || vb - anim_vb > 20u || vb - psp_story_field_vb > 20u) ? 0 : 2;
 }
 // WLAN sync: phase 14/13 compares the rand call count between players (0x089C044C, counter at 0x08A7E8B4)
 static uint32_t tick_local = 0;

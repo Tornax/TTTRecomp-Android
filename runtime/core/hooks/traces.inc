@@ -114,7 +114,7 @@ static void win_fn(uint32_t dir) {
 static const char* GLYPH_N[31] = {"+", "START", "SELECT", "cir", "squ", "tri", "cro", "L", "R", "stick", "stick_up", "stick_down",
     "stick_right", "stick_left", "cir2", "squ2", "tri2", "cro2", "squ_hold", "tri_hold", "up", "down", "right", "left",
     "x", "g26", "g27", "g28", "g29", "g30", "g31"};
-uint32_t psp_story_field_vb = 0xFFFFFF00u;
+uint32_t psp_story_field_vb = 0xFFFFFF00u, psp_story_select_vb = 0xFFFFFF00u;
 uint32_t icons_text(uint32_t s);
 uint32_t icons_glyph_table();
 static std::string text_show(uint32_t s, uint64_t* hash, bool* glyph) {
@@ -139,6 +139,12 @@ static bool text_probe(uint32_t pc, Ctx& c) {
         case 0x08AADCF8u: {
             int b = psp_bank_current();
             if (b >= 0 && BANKS[b].indice == 13932) psp_story_field_vb = psp_l32(0x08A78E14u);
+            return true;
+        }
+        // story character select, one of its four states runs every frame (overlay 13933)
+        case 0x08AC2150u: case 0x08AC513Cu: case 0x08AC2AC4u: case 0x08AC2CBCu: {
+            int b = psp_bank_current();
+            if (b >= 0 && BANKS[b].indice == 13932) psp_story_select_vb = psp_l32(0x08A78E14u);
             return true;
         }
         // glyph metric table (lui 0x08A8 + addiu -0x74F8): the port's 57-entry copy
